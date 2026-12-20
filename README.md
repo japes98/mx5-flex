@@ -2,18 +2,26 @@
 
 Run Flex Prime firmware on your HeadRush MX5.
 
-> ### ⚠️ Unofficial. At your own risk. Tested on one MX5.
+> ### ⚠️ Unofficial. Not affiliated with HeadRush. At your own risk.
 >
-> This is a community tool. It is **not** made or supported by HeadRush or inMusic.
-> It has been installed and run on **exactly one MX5**.
+> **This is an independent community project.** It is not made, endorsed or supported
+> by HeadRush or inMusic. HeadRush, MX5 and Flex Prime are their trademarks, used here
+> only to say what this works with.
 >
-> **Changing firmware can brick a device.** If something about your MX5 is
-> different, the tool is designed to **stop** rather than guess. It can also put the
-> original MX5 2.7 firmware back, and that has worked every time on the MX5 we
-> tested, but there are **no guarantees**.
+> **Changing firmware can brick your MX5 and may void your warranty.** HeadRush's
+> license terms may not allow it either. Whether to do it is your decision, and you're
+> responsible for any damage or lost data. There is no warranty of any kind.
 >
-> It contains **no HeadRush firmware**. You download HeadRush's two official
-> updaters yourself, and everything is built on your own computer.
+> **It has been installed on exactly one MX5.** If something about yours is different,
+> the tool is designed to stop rather than guess. It can also put the original MX5 2.7
+> firmware back. That has worked every time on the MX5 we tested, but it's not
+> guaranteed.
+>
+> **Please don't ask HeadRush for help with this firmware.** Put the original firmware
+> back first, or [open an issue here](https://github.com/japes98/mx5-flex/issues).
+>
+> **There's no HeadRush firmware in this project.** You download HeadRush's two
+> official updaters yourself, and everything is built on your own computer.
 >
 > **Only go ahead if you accept the risk.**
 
