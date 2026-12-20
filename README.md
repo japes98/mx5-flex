@@ -224,11 +224,11 @@ guided path, or `inspect` / `build-stage1` / `verify-stage1` / `flash-rootfs` fo
 the individual steps. See [docs/](docs/) for the detail: `PORTABILITY.md`,
 `GATES.md`, `BACKUP.md`, `RECON.md`.
 
-## Credits
+## See also
 
-Built on the groundwork of the community project
 [lolgab/mods-for-legacy-headrush](https://github.com/lolgab/mods-for-legacy-headrush)
-(installer rebuilding, root/eMMC access, the footswitch recovery path).
+is a separate project that keeps the original MX5 firmware and adds NAM to it. We
+used its public notes as a reference. No code is shared.
 
 ## Tests
 
