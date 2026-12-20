@@ -8,6 +8,9 @@ Run Flex Prime firmware on your HeadRush MX5.
 > by HeadRush or inMusic. HeadRush, MX5 and Flex Prime are their trademarks, used here
 > only to say what this works with.
 >
+> **MX5 only.** Don't use this on a Gigboard, Pedalboard or any other HeadRush pedal.
+> The tool can't tell them apart yet, and it could brick them.
+>
 > **Changing firmware can brick your MX5 and may void your warranty.** HeadRush's
 > license terms may not allow it either. Whether to do it is your decision, and you're
 > responsible for any damage or lost data. There is no warranty of any kind.
