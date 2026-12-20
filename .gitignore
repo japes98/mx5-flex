@@ -1,0 +1,30 @@
+# never commit firmware, installers, build artifacts, backups or receipts
+*.img
+stock-rootfs.img
+*.exe
+*.zip
+*.xz
+*.nam
+*.hrkit
+*.m4a
+out/
+out_*/
+flash/
+stock/
+work/
+work_*/
+cache/
+cache_*/
+# flash-ready sidecars, verify receipts, and raw device backups
+*.hrflash.json
+# build image sidecars (e.g. live.img.json, live.img.rootfs.img.json)
+*.img.json
+receipts/
+*.receipt.json
+mx5-emmc-*.img
+mx5-boot*.img
+*backup*.img
+__pycache__/
+.pytest_cache/
+*.pyc
+.DS_Store

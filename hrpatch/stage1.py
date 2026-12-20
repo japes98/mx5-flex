@@ -1,0 +1,564 @@
+"""
+Stage 1 for the full slim Flex hybrid. Two images are produced from ONE slimmed base
+(build.build_stage1): a DIAGNOSTIC image and a LIVE image, each with its own sidecar KIND, hash,
+review and flash gate (the author's v7.0 review, final decision). Everything runs in place via debugfs,
+non-root; the base is the proven slim + neutralise + boot-inject + data-isolate pipeline (Flex
+6.1 kernel + HG04 DTB), with the one extra ext4 feature stripped to match stock's layout.
+
+Shared (both images):
+  * usb.img 256 MiB CAP in /usr/Evil/Scripts/create_usb_img (groundwork §5).
+  * FREE-SPACE START GATE az01-hybrid-usb-guard (groundwork §5/flag 4): refuses to start the app
+    when create_usb_img would (re)create usb.img and (free + space the old image would release)
+    < 756 MiB — so it can't spin in the losetup loop. It accounts for runevil deleting usb.img
+    when new_usb_flag is missing (v7.0 review item 4).
+  * OVERLAY FRESHENER az01-hybrid-overlay-fresh: wipes the /etc,/var overlay upper/work dirs when
+    the image's build-id changes, so the diagnostic boot's overlays can't bleed into the live
+    boot or a later build (v7.0 review item 6).
+  * ext4 feature parity: metadata_csum_seed (the only feature Flex has that stock/0b lacked) is
+    stripped, so U-Boot sees the feature set it has already booted. (256-byte inodes remain — see
+    docs; the first diagnostic flash is also the first U-Boot test of 256-byte inodes.)
+  * Controller-flash block (no *.rbin; az01-update / az01-data-mkfs / az01config stubbed).
+
+DIAGNOSTIC image (kind stage1-diag-rootfs): the app (evil.service) is HELD (enable link dropped)
+so it can't grab the USB gadget; the read-only eMMC backup gadget owns the UDC and exposes the
+extended Stage 1 probe (/dev/mali0, /dev/fb0, Mali gpuinfo, /proc/asound/seq/clients, the
+evil.service journal, display/DRM dmesg) as a second read-only LUN. The data partition is LEFT
+MOUNTED and reported DATA-LIVE (nothing is unmounted — v7.0 review item 3). The probe bounded-
+waits for the HG04 card + the seq port before reading (independent-review item b).
+
+LIVE image (kind stage1-live-rootfs): the app is ENABLED and owns the USB gadget from the start;
+NO backup gadget, NO probe. A persistent, size-capped systemd journal is configured so that if
+the app hangs or the screen stays black, the journal survives — read it by flashing the
+diagnostic image back (its read-only backup gadget exposes /var/log/journal on the data
+partition). See docs.
+"""
+from __future__ import annotations
+import os, re, subprocess, hashlib
+from . import slim, hybrid, neutralize, backup, stage0
+
+ASSETS = os.path.join(os.path.dirname(__file__), "assets")
+
+# the official Flex Prime 5.2.0 rootfs (carved from the official installer) — the baseline the
+# flash gate rebuilds the reference from. (Matches the Stage 1 groundwork report.)
+KNOWN_FLEX_ROOTFS_SHA256 = "4190eafbbdbc7b72cd2e013a927c474ae2324b380bd7909a6dc16c26bebbafa7"
+
+# --- usb.img cap --------------------------------------------------------------------
+CREATE_USB_IMG = "/usr/Evil/Scripts/create_usb_img"
+USB_CAP_MIB = 256
+_CAP_ANCHOR_RE = re.compile(r"^\s*img_mb_size=\$\(expr\s+\$total_free\s*-\s*500\)")
+_CAP_LINE = f'[ "$img_mb_size" -gt {USB_CAP_MIB} ] && img_mb_size={USB_CAP_MIB}   # hybrid cap (hrpatch Stage 1)'
+_CAP_MARK = f"img_mb_size={USB_CAP_MIB}   # hybrid cap"
+
+# --- free-space start gate ----------------------------------------------------------
+USB_GUARD_PATH = "/usr/local/sbin/az01-hybrid-usb-guard.sh"
+USB_GUARD_ASSET = "az01-hybrid-usb-guard.sh"
+USB_GUARD_SERVICE = "az01-hybrid-usb-guard.service"
+FREE_FLOOR_MIB = 756
+APP_UNIT = "evil.service"
+GUARD_DROPIN = f"/etc/systemd/system/{APP_UNIT}.d/10-az01-usb-guard.conf"
+
+# --- overlay freshener (both images) ------------------------------------------------
+OVL_FRESH_PATH = "/usr/local/sbin/az01-hybrid-overlay-fresh.sh"
+OVL_FRESH_ASSET = "az01-hybrid-overlay-fresh.sh"
+OVL_FRESH_SERVICE = "az01-hybrid-overlay-fresh.service"
+BUILD_ID_PATH = "/usr/lib/az01/hybrid-build-id"
+
+# --- diagnostic probe + backup gadget LUN -------------------------------------------
+STAGE1_PROBE_PATH = "/usr/local/sbin/az01-stage1-probe.sh"
+STAGE1_PROBE_ASSET = "az01-stage1-probe.sh"
+STAGE1_PROBE_SERVICE = "az01-stage1-probe.service"
+PROBE_LUN_FILE = stage0.PROBE_LUN_FILE
+BACKUP_SERVICE = stage0.BACKUP_SERVICE
+STAGE1_PROBE_DROPIN = f"/etc/systemd/system/{BACKUP_SERVICE}.d/10-az01-stage1-probe.conf"
+
+# --- live persistent journal --------------------------------------------------------
+JOURNALD_DROPIN = "/etc/systemd/journald.conf.d/10-az01-stage1.conf"
+JOURNAL_MAX_MIB = 32
+_JOURNALD_DROPIN_BODY = (
+    "# Stage 1 LIVE: keep a persistent, size-capped journal so a hung app / black screen still\n"
+    "# leaves a record. Read it by flashing the diagnostic image back (its read-only backup\n"
+    "# gadget exposes /var/log/journal on the data partition).\n"
+    "[Journal]\n"
+    "Storage=persistent\n"
+    f"SystemMaxUse={JOURNAL_MAX_MIB}M\n"
+    "RuntimeMaxUse=16M\n"
+    "MaxRetentionSec=0\n"
+)
+
+# ext4 features stock/0b carried; anything beyond this (Flex adds metadata_csum_seed) is stripped
+STOCK_EXT4_FEATURES = frozenset({
+    "dir_index", "dir_nlink", "ext_attr", "extent", "extra_isize", "filetype", "flex_bg",
+    "huge_file", "large_file", "metadata_csum", "resize_inode", "sparse_super"})
+
+MODES = ("diag", "live")
+
+
+# ---------------------------------------------------------------- usb.img cap
+def cap_usb_img(img: str, report: dict, cap_mib: int = USB_CAP_MIB):
+    """Insert the hybrid usb.img cap line into create_usb_img, right after the
+    `img_mb_size=$(expr $total_free - 500)` line. Idempotent. FAILS if create_usb_img or its
+    anchor line is absent — the cap must not silently no-op."""
+    if not hybrid._exists(img, CREATE_USB_IMG):
+        raise RuntimeError(f"usb.img cap: {CREATE_USB_IMG} not found in the Flex rootfs.")
+    body = hybrid._cat(img, CREATE_USB_IMG)
+    if _CAP_MARK in body:
+        report.setdefault("changes", []).append(f"usb.img cap: already present in {CREATE_USB_IMG}")
+        report["usb_cap_mib"] = cap_mib
+        return
+    out, inserted = [], False
+    for line in body.splitlines():
+        out.append(line)
+        if not inserted and _CAP_ANCHOR_RE.match(line):
+            indent = line[:len(line) - len(line.lstrip())]
+            out.append(indent + _CAP_LINE)
+            inserted = True
+    if not inserted:
+        raise RuntimeError(f"usb.img cap: could not find the `img_mb_size=$(expr $total_free - 500)` "
+                           f"anchor in {CREATE_USB_IMG} — the script changed; refusing to build.")
+    meta = slim.capture_metadata(img)
+    uid, gid, mode = meta[CREATE_USB_IMG]
+    hybrid._write_file(img, CREATE_USB_IMG, "\n".join(out) + "\n", mode=mode, uid=uid, gid=gid)
+    report.setdefault("changes", []).append(f"usb.img cap: {cap_mib} MiB added to {CREATE_USB_IMG}")
+    report["usb_cap_mib"] = cap_mib
+
+
+def assert_usb_img_capped(img: str, cap_mib: int = USB_CAP_MIB):
+    body = hybrid._cat(img, CREATE_USB_IMG)
+    lines = body.splitlines()
+    for i, line in enumerate(lines):
+        if _CAP_ANCHOR_RE.match(line):
+            tail = "\n".join(lines[i + 1:i + 3])
+            if f"-gt {cap_mib}" in tail and f"img_mb_size={cap_mib}" in tail:
+                return
+            raise RuntimeError(f"usb.img cap: the cap line (img_mb_size capped at {cap_mib}) does not "
+                               f"follow the $total_free-500 line in {CREATE_USB_IMG}.")
+    raise RuntimeError(f"usb.img cap: the $total_free-500 anchor is missing from {CREATE_USB_IMG}.")
+
+
+# ---------------------------------------------------------------- free-space start gate
+_GUARD_SERVICE_BODY = (
+    "[Unit]\n"
+    "Description=Stage 1: refuse to start the app when create_usb_img would (re)create usb.img and free space is below the floor\n"
+    "DefaultDependencies=no\n"
+    f"After={hybrid.BIND_SERVICE} local-fs.target\n"
+    f"Before={APP_UNIT}\n"
+    "[Service]\n"
+    "Type=oneshot\n"
+    "RemainAfterExit=yes\n"
+    "Environment=AZ01_DATA_MP={data_mp}\n"
+    "Environment=AZ01_USB_IMG={usb_img}\n"
+    "Environment=AZ01_USB_FLAG={usb_flag}\n"
+    f"Environment=AZ01_FREE_FLOOR_MIB={FREE_FLOOR_MIB}\n"
+    f"ExecStart={USB_GUARD_PATH}\n"
+    "TimeoutStartSec=20\n"
+    "TimeoutStopSec=5\n"
+)
+_GUARD_DROPIN_BODY = (
+    "[Unit]\n"
+    f"Requires={USB_GUARD_SERVICE}\n"
+    f"After={USB_GUARD_SERVICE}\n"
+)
+
+
+def install_usb_guard(img: str, data_mp: str, report: dict):
+    usb_img = data_mp.rstrip("/") + "/Evil/usb.img"
+    usb_flag = data_mp.rstrip("/") + "/Evil/new_usb_flag"
+    guard = open(os.path.join(ASSETS, USB_GUARD_ASSET)).read()
+    hybrid._write_file(img, USB_GUARD_PATH, guard, mode=0o100755)
+    hybrid._write_file(img, f"/etc/systemd/system/{USB_GUARD_SERVICE}",
+                       _GUARD_SERVICE_BODY.format(data_mp=data_mp, usb_img=usb_img, usb_flag=usb_flag))
+    hybrid._mkdir_p(img, os.path.dirname(GUARD_DROPIN))
+    hybrid._write_file(img, GUARD_DROPIN, _GUARD_DROPIN_BODY)
+    report.setdefault("changes", []).append(
+        f"usb guard: {USB_GUARD_SERVICE} (Before {APP_UNIT}; floor {FREE_FLOOR_MIB} MiB on {data_mp})")
+
+
+def assert_usb_guard(img: str):
+    meta = slim.capture_metadata(img)
+    paths = set(meta)
+    for p in (USB_GUARD_PATH, f"/etc/systemd/system/{USB_GUARD_SERVICE}", GUARD_DROPIN):
+        if p not in paths:
+            raise RuntimeError(f"usb guard: missing {p}.")
+    svc = hybrid._cat(img, f"/etc/systemd/system/{USB_GUARD_SERVICE}")
+    if f"Before={APP_UNIT}" not in svc or USB_GUARD_PATH not in svc:
+        raise RuntimeError("usb guard: the guard service does not run Before evil.service / ExecStart the script.")
+    drop = hybrid._cat(img, GUARD_DROPIN)
+    if f"Requires={USB_GUARD_SERVICE}" not in drop or f"After={USB_GUARD_SERVICE}" not in drop:
+        raise RuntimeError("usb guard: evil.service drop-in does not Requires=/After= the guard.")
+
+
+# ---------------------------------------------------------------- overlay freshener + build id
+_OVL_FRESH_SERVICE_BODY = (
+    "[Unit]\n"
+    "Description=Stage 1: wipe stale /etc,/var overlay dirs when the image build-id changes\n"
+    "DefaultDependencies=no\n"
+    f"After={hybrid.BIND_SERVICE}\n"
+    # BEFORE the overlay setup + mounts so it wipes before they are (re)created
+    "Before=overlayfs-setup.service etc.mount var.mount local-fs.target\n"
+    "[Service]\n"
+    "Type=oneshot\n"
+    "RemainAfterExit=yes\n"
+    "Environment=AZ01_DATA_MP={data_mp}\n"
+    f"ExecStart={OVL_FRESH_PATH}\n"
+    "TimeoutStartSec=30\n"
+    "TimeoutStopSec=5\n"
+    "[Install]\n"
+    "WantedBy=local-fs.target\n"
+)
+
+
+def write_build_id(img: str, build_id: str, report: dict):
+    hybrid._mkdir_p(img, os.path.dirname(BUILD_ID_PATH))
+    hybrid._write_file(img, BUILD_ID_PATH, build_id + "\n", mode=0o100644)
+    report["build_id"] = build_id
+
+
+def install_overlay_freshener(img: str, data_mp: str, report: dict):
+    fresh = open(os.path.join(ASSETS, OVL_FRESH_ASSET)).read()
+    hybrid._write_file(img, OVL_FRESH_PATH, fresh, mode=0o100755)
+    hybrid._write_file(img, f"/etc/systemd/system/{OVL_FRESH_SERVICE}",
+                       _OVL_FRESH_SERVICE_BODY.format(data_mp=data_mp))
+    hybrid._mkdir_p(img, "/etc/systemd/system/local-fs.target.wants")
+    hybrid._symlink(img, f"/etc/systemd/system/local-fs.target.wants/{OVL_FRESH_SERVICE}",
+                    f"../{OVL_FRESH_SERVICE}")
+    report.setdefault("changes", []).append(
+        f"overlay freshener: {OVL_FRESH_SERVICE} (After {hybrid.BIND_SERVICE}, Before the overlays; "
+        f"wipes /etc,/var overlay dirs on a build-id change)")
+
+
+def assert_overlay_freshener(img: str):
+    meta = set(slim.capture_metadata(img))
+    for p in (OVL_FRESH_PATH, f"/etc/systemd/system/{OVL_FRESH_SERVICE}",
+              f"/etc/systemd/system/local-fs.target.wants/{OVL_FRESH_SERVICE}", BUILD_ID_PATH):
+        if p not in meta:
+            raise RuntimeError(f"overlay freshener: missing {p}.")
+    svc = hybrid._cat(img, f"/etc/systemd/system/{OVL_FRESH_SERVICE}")
+    if f"After={hybrid.BIND_SERVICE}" not in svc or "Before=" not in svc:
+        raise RuntimeError("overlay freshener: not ordered After the data bind and Before the overlays.")
+
+
+# ---------------------------------------------------------------- ext4 feature parity (item 9)
+def match_stock_ext4_features(img: str, report: dict):
+    """Strip every ext4 feature the stock/0b rootfs did NOT carry (in practice just
+    metadata_csum_seed) so U-Boot sees the feature set it has already booted. 256-byte inodes
+    remain (inode size is read from the superblock, not a feature flag; can't be changed without a
+    rebuild that would collapse the 712 hardlinks). Runs e2fsck after and verifies parity."""
+    slim._ensure_tools_path()
+    import shutil as _sh
+    if not _sh.which("tune2fs"):
+        raise RuntimeError("tune2fs not found (brew install e2fsprogs) — needed to match stock's ext4 features.")
+    cur = slim.ext4_features(img)
+    extra = sorted(cur - STOCK_EXT4_FEATURES)
+    # the author's check 1: remove via tune2fs (NOT by editing the flag) so checksums stay valid.
+    for feat in extra:
+        r = subprocess.run(["tune2fs", "-O", f"^{feat}", img], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"ext4 feature parity: could not strip {feat!r}:\n{r.stdout}\n{r.stderr}")
+    # then require a CLEAN read-only check (e2fsck -fn, rc 0) ...
+    rc = subprocess.run(["e2fsck", "-fn", img], capture_output=True, text=True)
+    if rc.returncode != 0:
+        raise RuntimeError(f"ext4 feature parity: e2fsck -fn not clean after stripping {extra} "
+                           f"(rc={rc.returncode}):\n{rc.stdout[-400:]}")
+    # ... and an EXACT match to stock's feature list.
+    now = slim.ext4_features(img)
+    if now != set(STOCK_EXT4_FEATURES):
+        raise RuntimeError(f"ext4 feature parity: feature set does not match stock exactly after "
+                           f"stripping. extra={sorted(now - STOCK_EXT4_FEATURES)} "
+                           f"missing={sorted(set(STOCK_EXT4_FEATURES) - now)}.")
+    report.setdefault("changes", []).append(
+        f"ext4 feature parity: stripped {extra or '(none)'} via tune2fs; e2fsck -fn clean; feature "
+        f"set == stock (inode size kept at {slim.ext4_inode_size(img)}).")
+    report["ext4_features"] = sorted(now)
+    report["ext4_stripped"] = extra
+
+
+def assert_ext4_feature_parity(img: str):
+    """the author's check 1 (verify side): the feature set EXACTLY matches stock's (not merely a subset)."""
+    now = slim.ext4_features(img)
+    if now != set(STOCK_EXT4_FEATURES):
+        raise RuntimeError(f"ext4 feature parity: feature set != stock. "
+                           f"extra={sorted(now - STOCK_EXT4_FEATURES)} "
+                           f"missing={sorted(set(STOCK_EXT4_FEATURES) - now)} "
+                           f"(U-Boot 2016.05 may refuse an unknown incompat feature).")
+
+
+# ---------------------------------------------------------------- controller-flash block (+ az01config)
+def assert_controller_flash_blocked(img: str):
+    """Re-assert the controller-flash safety: NO *.rbin, and az01-update / az01-data-mkfs /
+    az01config stubbed (az01config writes board config to an eMMC partition that is U-Boot on the
+    MX5 — independent-review item a). Any present-but-unstubbed one fails the build."""
+    neutralize.assert_no_rbin(img)
+    meta = slim.capture_metadata(img)
+    for stem in ("az01-update", "az01-data-mkfs", "az01config"):
+        for p in [p for p in meta if os.path.basename(p) == stem and (meta[p][2] & 0o170000) == 0o100000]:
+            data = subprocess.run(["debugfs", "-R", f'cat "{p}"', img],
+                                  capture_output=True, text=True).stdout
+            if "neutralised by hrpatch" not in data:
+                raise RuntimeError(f"Stage 1 controller block: {p} is not stubbed (expected the hrpatch no-op).")
+
+
+# ---------------------------------------------------------------- diagnostic image
+_STAGE1_PROBE_SERVICE_BODY = (
+    "[Unit]\n"
+    "Description=Stage 1 diagnostic: collect GPU/display/ALSA-seq/journal diagnostics into the probe LUN\n"
+    "DefaultDependencies=no\n"
+    "After=local-fs.target sysinit.target\n"
+    "[Service]\n"
+    "Type=oneshot\n"
+    f"ExecStart={STAGE1_PROBE_PATH}\n"
+    # the probe bounded-waits for the late card/seq, so give it room; still no `timeout` command.
+    "TimeoutStartSec=180\n"
+    "TimeoutStopSec=5\n"
+)
+_STAGE1_PROBE_DROPIN_BODY = (
+    "[Unit]\n"
+    f"Wants={STAGE1_PROBE_SERVICE}\n"
+    f"After={STAGE1_PROBE_SERVICE}\n"
+    "[Service]\n"
+    f"Environment=AZ01_EXTRA_LUN_FILE={PROBE_LUN_FILE}\n"
+    # the Flex data partition is LEFT MOUNTED (nothing is unmounted); report DATA-LIVE honestly.
+    "Environment=AZ01_FORCE_DATA_LIVE=1\n"
+)
+
+
+def _install_backup_gadget(img: str, report: dict):
+    for dst, _a, _m in backup.ADDED_FILES:
+        if hybrid._exists(img, dst):
+            raise RuntimeError(f"Stage 1 diagnostic: {dst} already present — refusing to overwrite.")
+    for d in backup.MAYBE_DIRS:
+        hybrid._mkdir_p(img, d)
+    for dst, asset, mode in backup.ADDED_FILES:
+        text = open(os.path.join(backup.ASSETS, asset)).read()
+        hybrid._write_file(img, dst, text, mode=0o100000 | mode)
+    lrel, ltarget = backup.ADDED_SYMLINK
+    hybrid._mkdir_p(img, os.path.dirname(lrel))
+    hybrid._symlink(img, lrel, ltarget)
+    report.setdefault("changes", []).append(
+        f"backup gadget injected: {[d for d,_a,_m in backup.ADDED_FILES]} + enable link {lrel}")
+
+
+def install_diagnostic(img: str, report: dict):
+    """DIAGNOSTIC image: hold the app, inject the read-only backup gadget, install the extended
+    probe + the backup-service LUN drop-in (DATA-LIVE forced, nothing unmounted)."""
+    removed = stage0.drop_app_enable_link(img, report)
+    if not removed:
+        report.setdefault("changes", []).append("app enable link: none found to drop (evil.service was not enabled)")
+    report["app_enable_links_dropped"] = removed
+    _install_backup_gadget(img, report)
+    probe = open(os.path.join(ASSETS, STAGE1_PROBE_ASSET)).read()
+    hybrid._write_file(img, STAGE1_PROBE_PATH, probe, mode=0o100755)
+    hybrid._write_file(img, f"/etc/systemd/system/{STAGE1_PROBE_SERVICE}", _STAGE1_PROBE_SERVICE_BODY)
+    hybrid._mkdir_p(img, os.path.dirname(STAGE1_PROBE_DROPIN))
+    hybrid._write_file(img, STAGE1_PROBE_DROPIN, _STAGE1_PROBE_DROPIN_BODY)
+    report.setdefault("changes", []).append(
+        f"Stage 1 probe: {STAGE1_PROBE_SERVICE} + LUN drop-in on {BACKUP_SERVICE} (reads mali0/fb0/"
+        f"gpuinfo/seq-clients/evil-journal; bounded-waits for card+seq; DATA-LIVE forced)")
+
+
+def _evil_enable_links(meta):
+    return [p for p, (_u, _g, m) in meta.items()
+            if os.path.basename(p) == APP_UNIT and (m & 0o170000) == 0o120000
+            and (".wants/" in p or ".requires/" in p)]
+
+
+def _batch_cat(img, paths):
+    """Read several files from the image in ONE debugfs process (v7.0 review item 13).
+    Returns {path: text}. Keys on debugfs's own `debugfs: cat "<path>"` command echo (its `echo`
+    builtin prints nothing to stdout, so an echo delimiter never appeared — v7.2 fix)."""
+    return {p: "\n".join(lines) for p, lines in backup._debugfs_batch(img, "cat", paths).items()}
+
+
+def assert_diagnostic(img: str):
+    """FAIL unless the diagnostic image is safe: the app is HELD (no evil.service enable link in
+    .wants/ OR .requires/, no other unit pulls it via Wants/Requires/BindsTo/Upholds — v7.0 review
+    item 8), the read-only backup gadget is present, and the probe + LUN drop-in (DATA-LIVE +
+    AZ01_EXTRA_LUN_FILE) are wired."""
+    meta = slim.capture_metadata(img)
+    paths = set(meta)
+    # app held: no enable links
+    bad = _evil_enable_links(meta)
+    if bad:
+        raise RuntimeError(f"Stage 1 diagnostic: evil.service enable link(s) remain ({bad}) — the app "
+                           f"must be held so it can't grab the USB gadget.")
+    # app held: no other unit pulls evil.service via a start dependency
+    pull_keys = ("Wants", "Requires", "BindsTo", "Upholds", "Requisite")
+    unit_files = [p for p in paths
+                  if "/systemd/system" in p and (meta[p][2] & 0o170000) == 0o100000
+                  and p.endswith((".service", ".target", ".socket", ".timer", ".path", ".mount"))]
+    for up, body in _batch_cat(img, unit_files).items():
+        for line in body.splitlines():
+            s = line.strip()
+            if "=" not in s or s.startswith(("#", ";")):
+                continue
+            k, v = s.split("=", 1)
+            if k.strip() in pull_keys and APP_UNIT in v.split():
+                raise RuntimeError(f"Stage 1 diagnostic: {up} pulls {APP_UNIT} via {k.strip()}= — the "
+                                   f"app would start. Remove it.")
+    # backup gadget + probe wired
+    for dst, _a, _m in backup.ADDED_FILES:
+        if dst not in paths:
+            raise RuntimeError(f"Stage 1 diagnostic: backup gadget file {dst} missing.")
+    if backup.ADDED_SYMLINK[0] not in paths:
+        raise RuntimeError(f"Stage 1 diagnostic: backup gadget enable link {backup.ADDED_SYMLINK[0]} missing.")
+    for p in (STAGE1_PROBE_PATH, f"/etc/systemd/system/{STAGE1_PROBE_SERVICE}", STAGE1_PROBE_DROPIN):
+        if p not in paths:
+            raise RuntimeError(f"Stage 1 diagnostic: missing {p}.")
+    drop = hybrid._cat(img, STAGE1_PROBE_DROPIN)
+    if f"Wants={STAGE1_PROBE_SERVICE}" not in drop or "AZ01_EXTRA_LUN_FILE=" not in drop \
+       or "AZ01_FORCE_DATA_LIVE=1" not in drop:
+        raise RuntimeError("Stage 1 diagnostic: the backup-service drop-in must expose the probe LUN "
+                           "AND force DATA-LIVE.")
+
+
+# ---------------------------------------------------------------- live image
+def install_live(img: str, report: dict):
+    """LIVE image: keep evil.service ENABLED (the app owns the USB from the start), ship NO backup
+    gadget / NO probe, and configure a persistent, size-capped systemd journal."""
+    meta = slim.capture_metadata(img)
+    # keep the app enabled: ensure an enable link exists (Flex ships one; assert it)
+    if not _evil_enable_links(meta):
+        raise RuntimeError("Stage 1 live: evil.service has no enable link — the app would not start.")
+    hybrid._mkdir_p(img, os.path.dirname(JOURNALD_DROPIN))
+    hybrid._write_file(img, JOURNALD_DROPIN, _JOURNALD_DROPIN_BODY)
+    hybrid._mkdir_p(img, "/var/log/journal")   # presence makes journald persist immediately
+    report.setdefault("changes", []).append(
+        f"live: evil.service kept enabled; persistent journal capped at {JOURNAL_MAX_MIB} MiB "
+        f"({JOURNALD_DROPIN}); NO backup gadget / probe")
+
+
+def assert_live(img: str):
+    """FAIL unless the live image runs the app and ships NO diagnostic gadget: evil.service is
+    enabled, the journald cap drop-in is present, and neither the backup gadget nor the probe is
+    present (the app owns the USB)."""
+    meta = slim.capture_metadata(img)
+    paths = set(meta)
+    if not _evil_enable_links(meta):
+        raise RuntimeError("Stage 1 live: evil.service is not enabled — the app would not start.")
+    if JOURNALD_DROPIN not in paths:
+        raise RuntimeError(f"Stage 1 live: missing the persistent-journal drop-in {JOURNALD_DROPIN}.")
+    jd = hybrid._cat(img, JOURNALD_DROPIN)
+    if "Storage=persistent" not in jd or "SystemMaxUse=" not in jd:
+        raise RuntimeError("Stage 1 live: the journal is not persistent + size-capped.")
+    for dst, _a, _m in backup.ADDED_FILES:
+        if dst in paths:
+            raise RuntimeError(f"Stage 1 live: the backup gadget ({dst}) must NOT be present — the app owns the USB.")
+    if STAGE1_PROBE_PATH in paths or f"/etc/systemd/system/{STAGE1_PROBE_SERVICE}" in paths:
+        raise RuntimeError("Stage 1 live: the diagnostic probe must NOT be present.")
+
+
+# ---------------------------------------------------------------- command-existence gate (mode-aware)
+def assert_stage1_scripts_stock(img: str, mode: str):
+    """Run the command-existence gate over exactly the Stage 1 shell assets + units that this mode
+    installs, PLUS the data-bind and (diagnostic) backup scripts + their units read FROM THE IMAGE
+    (v7.0 review items 2, 5/7). Checks against the Flex rootfs's own busybox + PATH."""
+    data_mp = "/data"
+    items = [
+        (USB_GUARD_ASSET, open(os.path.join(ASSETS, USB_GUARD_ASSET)).read(), "shell"),
+        (OVL_FRESH_ASSET, open(os.path.join(ASSETS, OVL_FRESH_ASSET)).read(), "shell"),
+        (USB_GUARD_SERVICE, _GUARD_SERVICE_BODY.format(
+            data_mp=data_mp, usb_img=data_mp + "/Evil/usb.img", usb_flag=data_mp + "/Evil/new_usb_flag"), "unit"),
+        (OVL_FRESH_SERVICE, _OVL_FRESH_SERVICE_BODY.format(data_mp=data_mp), "unit"),
+    ]
+    # the data-bind script + unit, read from the image (always present after isolation)
+    for p, kind in ((hybrid.BIND_SCRIPT, "shell"),
+                    (f"/etc/systemd/system/{hybrid.BIND_SERVICE}", "unit")):
+        if hybrid._exists(img, p):
+            items.append((os.path.basename(p), hybrid._cat(img, p), kind))
+    if mode == "diag":
+        items.append((STAGE1_PROBE_ASSET, open(os.path.join(ASSETS, STAGE1_PROBE_ASSET)).read(), "shell"))
+        items.append((STAGE1_PROBE_SERVICE, _STAGE1_PROBE_SERVICE_BODY, "unit"))
+        # the injected backup gadget script + unit, read from the image
+        for p, kind in (("/usr/local/sbin/az01-backup.sh", "shell"),
+                        (f"/etc/systemd/system/{BACKUP_SERVICE}", "unit")):
+            if hybrid._exists(img, p):
+                items.append((os.path.basename(p), hybrid._cat(img, p), kind))
+    stage0.assert_scripts_use_only_stock_commands(img, items)
+
+
+# ---------------------------------------------------------------- orchestration
+def build_id_for(mode: str, flex_rootfs_sha: str) -> str:
+    """Deterministic per (mode, Flex rootfs) so the diagnostic and live images differ (the overlay
+    freshener wipes on the diag->live change) and a rebuild of the same image reproduces it."""
+    return f"{mode}-" + hashlib.sha256(f"{mode}:{flex_rootfs_sha}".encode()).hexdigest()[:12]
+
+
+# ---------------------------------------------------------------- optional boot/lock logo swap
+# The MX5's power-on splash is on the stock `splash`/`recoverysplash` PARTITIONS, drawn by the
+# bootloader — those are NEVER touched (not in the rootfs). The ONLY logo that lives in the rootfs
+# is the Flex lock-screen logo below. Swapping it is an OPT-IN, enumerated Stage 1 change that the
+# flash gate accounts for (the reference is rebuilt with the SAME swap, so the trees still match).
+# The replacement is a file BUNDLED IN THE TOOLKIT (not user-supplied firmware), like the injected
+# boot script — so a sidecar that merely claims the swap can only pull in a known toolkit asset.
+LOGO_PATH = "/usr/Evil/Resources/LockScreenLogo.png"
+LOGO_ASSET = "mx5-flex-logo.png"
+
+
+def bundled_logo() -> str:
+    return os.path.join(ASSETS, LOGO_ASSET)
+
+
+def swap_lockscreen_logo(img: str, report: dict, logo_png: str | None = None):
+    """Replace the rootfs lock-screen logo with the bundled mx5-flex placeholder (or a caller-
+    supplied PNG), preserving root:0 0644. In place via debugfs."""
+    src = logo_png or bundled_logo()
+    if not os.path.isfile(src):
+        raise RuntimeError(f"logo swap: replacement PNG not found: {src!r}")
+    stat = subprocess.run(["debugfs", "-R", f'stat "{LOGO_PATH}"', img],
+                          capture_output=True, text=True).stdout
+    if "File not found" in stat or not stat.strip():
+        raise RuntimeError(f"logo swap: {LOGO_PATH} not present in the Flex rootfs — refusing.")
+    slim._run_debugfs_script(img, [
+        f'rm "{LOGO_PATH}"', f'write {src} "{LOGO_PATH}"',
+        f'sif "{LOGO_PATH}" mode 0100644', f'sif "{LOGO_PATH}" uid 0', f'sif "{LOGO_PATH}" gid 0'])
+    report.setdefault("changes", []).append(f"logo: {LOGO_PATH} <- {os.path.basename(src)}")
+
+
+def assert_logo_swapped(img: str, logo_png: str | None = None):
+    """The in-image lock-screen logo must be byte-identical to the bundled (or supplied) PNG."""
+    src = logo_png or bundled_logo()
+    want = hashlib.sha256(open(src, "rb").read()).hexdigest()
+    got = backup._dump_sha256(img, LOGO_PATH)
+    if got != want:
+        raise RuntimeError(f"logo swap: {LOGO_PATH} content {got[:16]}… != expected {want[:16]}….")
+
+
+def apply_stage1(img: str, data_mp: str, mode: str, flex_rootfs_sha: str,
+                 report: dict | None = None, swap_logo: bool = False,
+                 logo_png: str | None = None) -> dict:
+    """Apply the shared Stage 1 pieces (cap, guard, overlay freshener, build-id) + the mode image
+    (diagnostic or live) to the slimmed+neutralised+isolated+feature-stripped base IN PLACE. The
+    caller runs e2fsck afterwards and then the asserts. Returns the report.
+
+    swap_logo (opt-in): also replace the rootfs lock-screen logo with the bundled mx5-flex PNG."""
+    if mode not in MODES:
+        raise ValueError(f"unknown Stage 1 mode {mode!r} (expected one of {MODES})")
+    report = report if report is not None else {}
+    report["mode"] = mode
+    cap_usb_img(img, report)
+    install_usb_guard(img, data_mp, report)
+    write_build_id(img, build_id_for(mode, flex_rootfs_sha), report)
+    install_overlay_freshener(img, data_mp, report)
+    if mode == "diag":
+        install_diagnostic(img, report)
+    else:
+        install_live(img, report)
+    if swap_logo:
+        swap_lockscreen_logo(img, report, logo_png)
+    report["logo_swapped"] = bool(swap_logo)
+    return report
+
+
+def assert_stage1(img: str, mode: str, swap_logo: bool = False, logo_png: str | None = None):
+    """Every Stage 1 gate for the given mode."""
+    assert_usb_img_capped(img)
+    assert_usb_guard(img)
+    assert_overlay_freshener(img)
+    assert_ext4_feature_parity(img)
+    assert_controller_flash_blocked(img)
+    assert_stage1_scripts_stock(img, mode)
+    if swap_logo:
+        assert_logo_swapped(img, logo_png)
+    if mode == "diag":
+        assert_diagnostic(img)
+    else:
+        assert_live(img)

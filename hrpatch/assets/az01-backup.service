@@ -1,0 +1,20 @@
+[Unit]
+Description=AZ01 read-only eMMC backup gadget (recon rootfs)
+# Needs configfs (for the USB gadget) and the base system up. Runs BEFORE the
+# HeadRush app and Conflicts with it so the app can't grab the USB controller or
+# mount the data partition while we expose the eMMC read-only.
+After=local-fs.target sys-kernel-config.mount
+Before=evil.service
+Conflicts=evil.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/az01-backup.sh
+# the gadget persists in configfs after the script exits; keep the unit "active"
+RemainAfterExit=yes
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target
