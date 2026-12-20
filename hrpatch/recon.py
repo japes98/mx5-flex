@@ -197,12 +197,18 @@ def _assert_safe_fastboot(args):
 
 def _fb_run(*args, serial=None, timeout=10):
     """Run fastboot, returning (returncode, output). returncode 255 on an exception
-    (fastboot missing, timeout, etc.). The guard runs first, as always."""
+    (fastboot missing, timeout, etc.). The guard runs first, as always.
+
+    start_new_session=True puts fastboot in its OWN process group/session, so a Ctrl-C typed
+    in the terminal (delivered to the foreground process GROUP) does NOT reach fastboot — an
+    interrupted write is the one thing that can brick the unit. The front-end also installs a
+    SIGINT handler for the whole flash; this is the belt to that braces."""
     _assert_safe_fastboot(args)
     fb = shutil.which("fastboot") or "fastboot"
     cmd = [fb] + (["-s", serial] if serial else []) + list(args)
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           start_new_session=True)
         return p.returncode, (p.stdout + p.stderr).strip()
     except Exception as e:
         return 255, f"<error: {e}>"
@@ -398,6 +404,27 @@ def devices_masked():
     """The connected serials with each masked for display/sharing (keep a short
     suffix). Use this anywhere the list is printed; use devices() only to target."""
     return [_redact_serial(s) for s in devices()]
+
+def classify_devices():
+    """Classify what `fastboot devices` currently shows, for the install/restore wait
+    loop — WITHOUT ever de-duplicating (flash_rootfs still demands exactly one entry).
+
+      ('none', [])              nothing in update mode yet
+      ('one', [serial])         exactly one entry — ready
+      ('dup_same', [s, s, …])   the SAME serial listed more than once: a known macOS
+                                USB glitch (one MX5, a flaky cable/port). Explain and
+                                keep waiting; do NOT collapse to one and proceed.
+      ('multi_different', [...]) two or more DIFFERENT serials: more than one device —
+                                ask the user to connect only the MX5.
+    Serials are never shown to the user; callers use the count/kind only."""
+    ds = devices()
+    if not ds:
+        return ("none", ds)
+    if len(ds) == 1:
+        return ("one", ds)
+    if len(set(ds)) == 1:
+        return ("dup_same", ds)
+    return ("multi_different", ds)
 
 def _redact_serial(value: str) -> str:
     """Mask a device serial so the report is safe to paste/share, keeping only a

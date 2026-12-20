@@ -93,6 +93,18 @@ def extract_stock_rootfs(mx5_installer: str, out_path: str, work=None):
         f.write(raw)
     return hashlib.sha256(raw).hexdigest(), len(raw)
 
+def _dump_bytes(img, path) -> bytes:
+    """Raw contents of a regular file inside an ext4 image (via debugfs dump)."""
+    fd, tmp = tempfile.mkstemp(prefix="hrwalk-"); os.close(fd)
+    try:
+        subprocess.run(["debugfs", "-R", f'dump "{path}" {tmp}', img], capture_output=True, text=True)
+        with open(tmp, "rb") as f:
+            return f.read()
+    finally:
+        try: os.unlink(tmp)
+        except OSError: pass
+
+
 def _dump_sha256(img, path):
     """SHA-256 of a regular file's contents inside an ext4 image (via debugfs dump)."""
     fd, tmp = tempfile.mkstemp(prefix="hrwalk-"); os.close(fd)

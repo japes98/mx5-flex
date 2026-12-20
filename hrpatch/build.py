@@ -283,9 +283,10 @@ def build_stage1(flex_installer, mx5_installer, out_diag, out_live, *, work=None
     """Build BOTH Stage 1 images from one slimmed base. Returns {'diag': ..., 'live': ...,
     'base': ..., 'timings': [...]}. Requires the MX5 installer (for the boot files + identity).
 
-    swap_logo (opt-in): replace the rootfs lock-screen logo with the bundled mx5-flex PNG (or
-    logo_png). It is an enumerated change the flash gate accounts for; default OFF leaves the
-    images byte-tree-identical to a no-logo build."""
+    swap_logo: replace the rootfs lock-screen logo with the bundled mx5-flex PNG (or logo_png) and
+    inject the release-notes notice. It is an enumerated change the flash gate accounts for. The
+    mx5-flex commands (build-stage1, the wizard and the ./mx5-flex front-end) always pass True as of
+    v7.7; the low-level default stays OFF so a plain no-logo reference build is still possible."""
     if not mx5_installer:
         raise ValueError("Stage 1 needs the MX5 installer (for the boot files + HG04 identity).")
     work = work or tempfile.mkdtemp(prefix="hrstage1-")
@@ -300,6 +301,30 @@ def build_stage1(flex_installer, mx5_installer, out_diag, out_live, *, work=None
                         timer=timer, swap_logo=swap_logo, logo_png=logo_png)
     return {"diag": diag, "live": live, "base_from_cache": ctx.get("from_cache", False),
             "flex_sha": ctx["flex_sha"], "timings": timer.report()}
+
+
+def build_one(flex_installer, mx5_installer, out_img, mode, *, work=None,
+              include_optional=False, make_update_img=False, cache_dir=None, print_timings=False,
+              swap_logo=True, logo_png=None):
+    """Build ONE Stage 1 image (just the slim base + the given mode) and return its report.
+    Same pipeline and gates as build_stage1, but only the one mode is finished — the usability
+    front-end uses this to build ONLY the live image for a normal install, and the
+    diagnostic image for the diagnose flow. swap_logo defaults True: the MX5-flex lock-screen
+    logo is always installed. Nothing is flashed."""
+    if mode not in _stage1.MODES:
+        raise ValueError(f"unknown Stage 1 mode {mode!r}")
+    if not mx5_installer:
+        raise ValueError("Stage 1 needs the MX5 installer (for the boot files + HG04 identity).")
+    work = work or tempfile.mkdtemp(prefix="hrstage1-")
+    timer = _Timer(enabled=print_timings)
+    base_img, ctx = _build_base(flex_installer, mx5_installer, work,
+                                include_optional=include_optional, strip_features=True,
+                                cache_dir=cache_dir, timer=timer)
+    rep = _finish_mode(base_img, out_img, ctx, mode, make_update_img=make_update_img,
+                       timer=timer, swap_logo=swap_logo, logo_png=logo_png)
+    rep["base_from_cache"] = ctx.get("from_cache", False)
+    rep["flex_sha"] = ctx["flex_sha"]
+    return rep
 
 
 # ------------------------------------------------------------------ flash gate (item 1)

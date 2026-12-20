@@ -34,6 +34,23 @@ def _verify_az0x(ai):
         raise ValueError(f"SHA-256 mismatch in section(s): {', '.join(bad)} — "
                          f"the installer is corrupt or truncated; refusing to use it")
 
+def _require_logo_and_notice(img):
+    """v7.7 item 20: a Stage 1 image MUST carry the mx5-flex lock-screen logo AND the release-notes
+    notice. verify-stage1 and flash-rootfs call this and REFUSE an image missing either — whatever
+    the sidecar says. Raises ValueError with a plain message if either is absent."""
+    from . import stage1 as S1
+    try:
+        S1.assert_logo_swapped(img)
+    except Exception as e:
+        raise ValueError("this Stage 1 image is missing the mx5-flex lock-screen logo "
+                         f"(logo + release-notes notice are required): {e}")
+    try:
+        S1.assert_release_notes_notice(img)
+    except Exception as e:
+        raise ValueError("this Stage 1 image is missing the mx5-flex release-notes notice "
+                         f"(logo + release-notes notice are required): {e}")
+
+
 def _hp(b):  # human bytes
     for u in ("B","KiB","MiB","GiB"):
         if b < 1024: return f"{b:.0f} {u}"
@@ -111,6 +128,10 @@ def main(argv=None):
     if argv and argv[0] == "wizard":
         from . import wizard
         return wizard.run(argv[1:])
+    if argv and argv[0] in ("install", "restore", "diagnose"):
+        # the plain-language, one-command front-end (what `./mx5-flex` runs)
+        from . import app as A
+        return {"install": A.install, "restore": A.restore, "diagnose": A.diagnose}[argv[0]](list(argv[1:]))
     if len(argv)>=2 and argv[0]=="inspect": return inspect(argv[1])
     if len(argv)>=3 and argv[0]=="unpack":  return unpack(argv[1], argv[2])
     if len(argv)>=4 and argv[0]=="build":
@@ -133,14 +154,16 @@ def main(argv=None):
         make_update_img = True
         cache_dir = None
         print_timings = True
-        swap_logo = False
+        # v7.7 item 20: the mx5-flex lock-screen logo AND the release-notes notice are ALWAYS part
+        # of a Stage 1 image now — never optional. (To use your own lock-screen art, replace
+        # hrpatch/assets/mx5-flex-logo.png before building.) --logo is accepted for back-compat.
+        swap_logo = True
         if "--skip-update-img" in rest:     # item 12: skip xz + Update.img wrap (raw rootfs only)
             make_update_img = False; rest.remove("--skip-update-img")
         if "--no-timings" in rest:
             print_timings = False; rest.remove("--no-timings")
-        if "--logo" in rest:                # opt-in: swap the rootfs lock-screen logo with the
-            swap_logo = True; rest.remove("--logo")   # bundled mx5-flex PNG (to use your own art,
-                                            # replace hrpatch/assets/mx5-flex-logo.png, then --logo)
+        if "--logo" in rest:
+            rest.remove("--logo")           # no-op now; logo is always included
         if "--cache" in rest:               # item 11: cache the slimmed base
             i = rest.index("--cache")
             if i+1 >= len(rest):
@@ -148,7 +171,7 @@ def main(argv=None):
             cache_dir = rest[i+1]; del rest[i:i+2]
         if len(rest) < 4:
             print("build-stage1 <flex-installer> <mx5-installer> <out-diag.img> <out-live.img> "
-                  "[--skip-update-img] [--cache <dir>] [--no-timings] [--logo]"); return 2
+                  "[--skip-update-img] [--cache <dir>] [--no-timings]"); return 2
         r=B.build_stage1(rest[0], rest[1], rest[2], rest[3], swap_logo=swap_logo,
                          make_update_img=make_update_img, cache_dir=cache_dir,
                          print_timings=print_timings)
@@ -335,10 +358,12 @@ def main(argv=None):
         print(f"Stage 1 {mode}: {why}", flush=True)
         print(f"Proving {img} == official Flex rootfs + only the enumerated {mode} changes "
               f"(a few minutes)…", flush=True)
-        _swap_logo = bool((side or {}).get("logo_swapped"))
+        # v7.7 item 20: refuse a Stage 1 image without the logo + notice, whatever the sidecar says,
+        # and always prove against a reference that INCLUDES them (swap_logo=True).
         try:
+            _require_logo_and_notice(img)
             B.assert_stage1_matches_reference(img, flex_installer, stock_installer, mode,
-                                              progress=True, swap_logo=_swap_logo)
+                                              progress=True, swap_logo=True)
         except Exception as e:
             print(f"*** VERIFY FAILED (no receipt saved): {e} ***"); return 1
         rp = RC.save_receipt(img, mode, flex_installer, stock_installer)
@@ -395,6 +420,13 @@ def main(argv=None):
             # previous full pass (receipts live in a fixed user dir keyed by the image SHA-256, and
             # every field is recomputed; a receipt shipped in a zip / next to the image is ignored).
             from . import receipt as RC
+            # v7.7 item 20: the logo + notice are mandatory. Check them FIRST — before any receipt
+            # shortcut — so a receipt from an older build can never let a logo-less image through.
+            try:
+                _require_logo_and_notice(img)
+            except Exception as e:
+                print(f"*** REFUSING: {e} ***")
+                return 2
             ok, why, _ish, _isz = RC.check_receipt(img, mode, flex_installer, stock_installer)
             if ok:
                 print(f"*** STAGE 1 {mode.upper()}: {why} — skipping the full re-proof. The final "
@@ -405,8 +437,7 @@ def main(argv=None):
                       "minutes)…", flush=True)
                 try:
                     B.assert_stage1_matches_reference(img, flex_installer, stock_installer, mode,
-                                                      progress=True,
-                                                      swap_logo=bool((side or {}).get("logo_swapped")))
+                                                      progress=True, swap_logo=True)
                 except Exception as e:
                     print(f"*** REFUSING: {e} ***")
                     return 2

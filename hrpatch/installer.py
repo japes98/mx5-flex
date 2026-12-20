@@ -13,15 +13,180 @@ raw scan for the FDT (d00dfeed) or AZ0x magic across the file. The raw scan is
 enough to lift the payload we care about even with no 7-Zip installed.
 """
 from __future__ import annotations
-import os, zipfile, subprocess, shutil, tempfile, struct
+import os, zipfile, subprocess, shutil, tempfile, struct, hashlib
 
 FDT_MAGIC = b"\xd0\x0d\xfe\xed"
 AZ0X_MAGIC = b"AZ0x"
+
+
+class Identity:
+    """What an installer IS, decided from its CONTENTS (never its filename).
+
+      product : 'mx5' | 'flex' | 'other' | None
+      label   : human string for the screen, e.g. 'Flex Prime 5.2.0', 'MX5 2.7',
+                'a HeadRush HG12 installer (not the MX5)', 'not a HeadRush installer'
+      version : '2.7' | '5.2.0' | 'unknown' | ''
+      ok      : True only for a usable, recognised official installer of a known product
+      problem : None | 'not_installer' | 'damaged' | 'wrong_product' | 'unknown_version'
+      rootfs_sha256 : set only when deep=True (needs decompression)
+      detail  : one-line plain explanation for the user
+    """
+    def __init__(self, product=None, label="", version="", ok=False,
+                 problem=None, rootfs_sha256="", detail=""):
+        self.product = product; self.label = label; self.version = version
+        self.ok = ok; self.problem = problem; self.rootfs_sha256 = rootfs_sha256
+        self.detail = detail
+    def __repr__(self):
+        return f"Identity(product={self.product!r}, version={self.version!r}, ok={self.ok}, problem={self.problem!r})"
+
+
+def identify(path: str, work: str | None = None, deep: bool = False) -> Identity:
+    """Identify a HeadRush installer by content. Header-only by default (fast: just
+    unwraps the container and reads its type/compatible/name-table and verifies the
+    container's own embedded hashes so a damaged file is caught). With deep=True it
+    also decompresses the rootfs and confirms the exact version against the pinned
+    hashes — used to show 'Flex Prime 5.2.0 - OK' and to catch a wrong version. Never
+    runs anything; a parse failure is reported, never raised."""
+    from . import containers as _C
+    own_work = work is None
+    work = work or tempfile.mkdtemp(prefix="hrid-")
+    try:
+        try:
+            img = extract_update_img(path, work)
+            data = open(img, "rb").read()
+        except Exception:
+            return Identity(problem="not_installer",
+                            detail="This file is not a HeadRush installer (no firmware image inside).")
+        # ---- MX5 family: FDT container ----
+        if data[:4] == FDT_MAGIC:
+            try:
+                fi = _C.parse_fdt(data)
+            except Exception:
+                return Identity(problem="damaged",
+                                detail="This looks like a HeadRush installer but its firmware image is damaged.")
+            bad = [p.name for p in fi.payloads
+                   if p.hash_algo == "sha1" and hashlib.sha1(p.xz_data).hexdigest() != p.hash_value]
+            if bad:
+                return Identity(problem="damaged",
+                                detail="This HeadRush installer is damaged or incomplete (its internal checksum "
+                                       "does not match). Download it again.")
+            compat = (fi.compatible or "").lower()
+            if "hg04" in compat:
+                ident = Identity(product="mx5", label="MX5", version="unknown",
+                                 detail="A HeadRush MX5 installer.")
+                if deep:
+                    _version_mx5(fi, ident)
+                else:
+                    ident.ok = True
+                return ident
+            # another HeadRush product (Pedalboard/Gigboard/…): FDT but not hg04
+            tag = compat.split(",")[-1] if "," in compat else compat
+            return Identity(product="other", problem="wrong_product",
+                            label=f"a HeadRush {tag.upper() or 'device'} installer (not the MX5)",
+                            detail=f"This is a HeadRush installer, but for {tag.upper() or 'another device'}, "
+                                   f"not the MX5. It cannot be used here.")
+        # ---- Flex family: AZ0x container ----
+        if data[:4] == AZ0X_MAGIC:
+            try:
+                ai = _C.parse_az0x(data)
+            except Exception:
+                return Identity(problem="damaged",
+                                detail="This looks like a HeadRush installer but its firmware image is damaged.")
+            bad = [f"{s.kind}#{s.index}" for s in ai.sections
+                   if s.sha256 and hashlib.sha256(s.data).hexdigest() != s.sha256]
+            if bad:
+                return Identity(problem="damaged",
+                                detail="This HeadRush installer is damaged or incomplete (its internal checksum "
+                                       "does not match). Download it again.")
+            names = " ".join(ai.names).lower()
+            if "hg12" in names or "headrush" in names:
+                ident = Identity(product="flex", label="Flex Prime", version="unknown",
+                                 detail="A HeadRush Flex Prime installer.")
+                if deep:
+                    _version_flex(ai, ident)
+                else:
+                    ident.ok = True
+                return ident
+            return Identity(product="other", problem="wrong_product",
+                            label="a HeadRush installer for another device (not the MX5 or Flex Prime)",
+                            detail="This HeadRush installer is for another device and cannot be used here.")
+        return Identity(problem="not_installer",
+                        detail="This file is not a HeadRush installer.")
+    finally:
+        if own_work:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def _version_mx5(fi, ident):
+    from . import containers as _C, recon as _R
+    roots = [p for p in fi.payloads if p.name == "rootfs"]
+    if not roots:
+        ident.problem = "damaged"; ident.detail = "The MX5 installer has no root filesystem — it is damaged."
+        return
+    sha = hashlib.sha256(roots[0].decompress()).hexdigest()
+    ident.rootfs_sha256 = sha
+    if _R.is_known_stock_rootfs(sha):
+        ident.version = "2.7"; ident.label = "MX5 2.7"; ident.ok = True
+        ident.detail = "The official HeadRush MX5 2.7 installer."
+    else:
+        ident.problem = "unknown_version"; ident.version = "unknown"
+        ident.detail = ("This is a HeadRush MX5 installer, but not the recognised 2.7 version "
+                        "(or it has been modified). Use the official MX5 2.7 updater.")
+
+
+def _version_flex(ai, ident):
+    from . import containers as _C, stage1 as _S
+    pay = _C.az0x_payloads(ai)
+    if "rootfs" not in pay:
+        ident.problem = "damaged"; ident.detail = "The Flex installer has no root filesystem — it is damaged."
+        return
+    import lzma
+    try:
+        raw = lzma.decompress(pay["rootfs"])
+    except Exception:
+        ident.problem = "damaged"; ident.detail = "The Flex installer's firmware image is damaged."
+        return
+    sha = hashlib.sha256(raw).hexdigest()
+    ident.rootfs_sha256 = sha
+    if _S.is_known_flex_rootfs(sha):
+        ident.version = "5.2.0"; ident.label = "Flex Prime 5.2.0"; ident.ok = True
+        ident.detail = "The official HeadRush Flex Prime 5.2.0 installer."
+    else:
+        ident.problem = "unknown_version"; ident.version = "unknown"
+        ident.detail = ("This is a HeadRush Flex Prime installer, but not the recognised 5.2.0 version "
+                        "(or it has been modified). Use the official Flex Prime 5.2.0 updater.")
 
 def _find_7z():
     for c in ("7zz", "7z", "7za"):
         if shutil.which(c): return c
     return None
+
+
+def has_7z() -> bool:
+    """True if a 7-Zip binary (7z/7za/7zz) is on PATH."""
+    return _find_7z() is not None
+
+
+def is_windows_updater(path: str) -> bool:
+    """True if this is a HeadRush WINDOWS updater — a 7-Zip self-extracting `.exe`, or a `.zip`
+    that wraps one (the MX5 one downloads as `Win.exe.zip`, the Flex one as `Win.exe`). Both forms
+    need 7-Zip to open. A Mac `.zip` updater (no `.exe` inside) returns False. Content-based: the
+    filename is never trusted."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(2)
+    except OSError:
+        return False
+    if head == b"MZ":                         # a bare Windows PE (the SFX .exe)
+        return True
+    if head == b"PK" and zipfile.is_zipfile(path):
+        try:
+            with zipfile.ZipFile(path) as z:
+                names = z.namelist()
+        except Exception:
+            return False
+        return any(n.lower().endswith(".exe") for n in names)   # Win.exe.zip wraps a PE .exe
+    return False
 
 def _scan_for_update_img(blob: bytes) -> bytes | None:
     """Carve a self-describing Update.img out of a larger blob (e.g. a Windows

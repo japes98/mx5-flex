@@ -360,8 +360,8 @@ def run(argv=None) -> int:
 
     # 3. build
     _rule("Step 3 of 6 - building the diagnostic + live images (a few minutes)")
-    swap_logo = _yesno(f"Use the {DISPLAY_NAME} placeholder lock-screen logo? (optional)")
-    r = B.build_stage1(flex, mx5, diag, live, make_update_img=False, swap_logo=swap_logo,
+    # v7.7 item 20: the mx5-flex logo + release-notes notice are ALWAYS included — not optional.
+    r = B.build_stage1(flex, mx5, diag, live, make_update_img=False, swap_logo=True,
                        cache_dir=os.path.join(outdir, "cache"), print_timings=False)
     diag_img = r["diag"]["rootfs_img"]
     live_img = r["live"]["rootfs_img"]

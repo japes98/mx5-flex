@@ -1,0 +1,44 @@
+#!/bin/sh
+# MX5-flex — the one command most people run.
+#
+#   ./mx5-flex            install Flex Prime on your MX5
+#   ./mx5-flex restore    put the original HeadRush firmware back
+#   ./mx5-flex diagnose   check the MX5's screen/graphics/sound/controls first
+#
+# This is a thin wrapper: it finds Python 3 and runs `python3 -m hrpatch <command>`, which still
+# works on its own. Nothing is flashed until you type FLASH on screen.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here"
+
+# Find a Python 3 (don't assume `python` is 3).
+PY=""
+for c in python3 python; do
+    if command -v "$c" >/dev/null 2>&1 && \
+       "$c" -c 'import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)' 2>/dev/null; then
+        PY="$c"; break
+    fi
+done
+if [ -z "$PY" ]; then
+    echo "MX5-flex needs Python 3, which isn't installed on this computer."
+    echo "On a Mac, open Terminal and run:  xcode-select --install"
+    echo "Then run this again."
+    exit 1
+fi
+
+# Default to install; restore and diagnose are explicit. A leading flag (e.g. --debug) still
+# means install.
+cmd="install"
+case "${1:-}" in
+    install)  cmd="install";  shift ;;
+    restore)  cmd="restore";  shift ;;
+    diagnose) cmd="diagnose"; shift ;;
+    "" | -*)  cmd="install" ;;
+    *)
+        echo "Unknown command: $1"
+        echo "Use:  ./mx5-flex   |   ./mx5-flex restore   |   ./mx5-flex diagnose"
+        exit 2 ;;
+esac
+
+exec "$PY" -m hrpatch "$cmd" "$@"

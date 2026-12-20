@@ -15,6 +15,11 @@ work/
 work_*/
 cache/
 cache_*/
+# the ./mx5-flex front-end's working area (build images, logs, caches, sidecars)
+build/
+build_*/
+logs/
+*.log
 # flash-ready sidecars, verify receipts, and raw device backups
 *.hrflash.json
 # build image sidecars (e.g. live.img.json, live.img.rootfs.img.json)

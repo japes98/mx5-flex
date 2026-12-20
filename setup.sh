@@ -5,8 +5,7 @@
 #   ./setup.sh
 #
 # It installs: e2fsprogs (debugfs/e2fsck/resize2fs/mke2fs/dumpe2fs), the fastboot
-# tool (android platform-tools), and optionally p7zip. Python 3 is expected to be
-# present already (macOS and every Linux desktop ship it).
+# tool (android platform-tools), and optionally p7zip. It also checks for Python 3.
 #
 # It uses your system package manager (Homebrew on macOS; apt/dnf/pacman/zypper on
 # Linux) and may ask for your password (sudo) on Linux. It never downloads or
@@ -18,6 +17,17 @@ say() { printf '• %s\n' "$*"; }
 err() { printf 'error: %s\n' "$*" >&2; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# Python 3 first — everything else runs through it.
+if ! have python3; then
+  err "Python 3 isn't installed."
+  if [ "$(uname -s)" = "Darwin" ]; then
+    err "On a Mac, run:  xcode-select --install   (it includes python3), then re-run ./setup.sh"
+  else
+    err "Install python3 with your package manager (e.g. 'sudo apt-get install python3'), then re-run ./setup.sh"
+  fi
+  exit 1
+fi
 
 OS="$(uname -s)"
 
@@ -69,4 +79,4 @@ python3 -m hrpatch preflight || {
   exit 1
 }
 echo
-say "setup complete. Next: read the README, back up your MX5, then build."
+say "setup complete. Next: run ./mx5-flex to install Flex Prime (or ./mx5-flex diagnose to check first)."

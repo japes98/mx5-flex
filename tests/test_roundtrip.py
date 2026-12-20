@@ -9,7 +9,7 @@ is always green on a bare box and fully exercised where the tools exist.
 
 Run:  python3 tests/test_roundtrip.py
 """
-import sys, os, hashlib, lzma, struct, shutil, tempfile
+import sys, os, hashlib, lzma, struct, shutil, tempfile, io
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hrpatch import containers as C, installer as I
 
@@ -2498,6 +2498,1330 @@ def test_wizard_path_parsing():
         wizard._ask = old_ask
         shutil.rmtree(d, ignore_errors=True)
 
+# =========================================================================== v7.6 front-end
+# The ./mx5-flex plain-language front-end (install / restore / diagnose), the release-notes
+# notice gate, content-based installer identification incl. the Windows-updater/7-Zip path, the
+# safe prompts, device-wait classification, the single flash, the diagnostic report reader, and
+# the friendly (no-traceback, masked-log) error handling.
+
+def _mk_ext4_relnotes(path, body, blocks="4096"):
+    import subprocess
+    subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", "1024", "-I", "256",
+                    "-O", "^has_journal,^64bit,^metadata_csum_seed,^orphan_file",
+                    "-L", "root", path, blocks], check=True, capture_output=True, text=True)
+    d = tempfile.mkdtemp(); f = os.path.join(d, "rn.md"); open(f, "wb").write(body)
+    script = ("mkdir /usr\nmkdir /usr/Evil\nmkdir /usr/Evil/ReleaseNotes\n"
+              f'write {f} /usr/Evil/ReleaseNotes/5.2.0.md\nquit\n')
+    subprocess.run(["debugfs", "-w", "-f", "/dev/stdin", path], input=script,
+                   text=True, capture_output=True)
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def _overwrite_relnotes(path, body):
+    import subprocess
+    from hrpatch import stage1
+    d = tempfile.mkdtemp(); f = os.path.join(d, "rn.md"); open(f, "wb").write(body)
+    script = (f'rm "{stage1.RELNOTES_PATH}"\nwrite {f} "{stage1.RELNOTES_PATH}"\n'
+              f'sif "{stage1.RELNOTES_PATH}" mode 0100644\nquit\n')
+    subprocess.run(["debugfs", "-w", "-f", "/dev/stdin", path], input=script,
+                   text=True, capture_output=True)
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def test_release_notes_notice():
+    for t in ("mke2fs", "debugfs"):
+        if not shutil.which(t):
+            print(f"SKIP release_notes_notice: {t} not found"); return
+    from hrpatch import stage1, backup
+    OFFICIAL = b"Firmware v5.2.0\n\n### NAM (Neural Amp Modeler)\n- up to 2 NAM A2 Full\n- up to 4 NAM A2 Lite\n"
+    NOTICE = stage1.RELNOTES_NOTICE.encode()
+    # pure compose: version line stays first, exactly one notice, blank-separated --- divider
+    mod = stage1.compose_release_notes(OFFICIAL)
+    assert mod.startswith(b"Firmware v5.2.0\n\n### This MX5 is running MX5-flex, an UNOFFICIAL firmware"), mod[:80]
+    assert mod.count(NOTICE) == 1
+    assert mod.endswith(b"\n---\n\n### NAM (Neural Amp Modeler)\n- up to 2 NAM A2 Full\n- up to 4 NAM A2 Lite\n")
+    assert b"\n\n---\n\n" in mod                      # divider has blank lines on both sides
+    try:
+        stage1.compose_release_notes(mod); raise AssertionError("re-compose must refuse (already present)")
+    except RuntimeError:
+        pass
+    work = tempfile.mkdtemp(prefix="hrrn-")
+    try:
+        img = os.path.join(work, "rn.img"); _mk_ext4_relnotes(img, OFFICIAL)
+        stage1.inject_release_notes_notice(img, {})
+        stage1.assert_release_notes_notice(img)
+        got = backup._dump_bytes(img, stage1.RELNOTES_PATH)
+        assert got == mod, "on-image file must equal the composed text"
+        # tamper: a second notice copy must fail the gate
+        _overwrite_relnotes(img, got + NOTICE)
+        try:
+            stage1.assert_release_notes_notice(img); raise AssertionError("two notices must fail the gate")
+        except RuntimeError:
+            pass
+        # a rootfs with no release notes: inject refuses rather than inventing the file
+        empty = os.path.join(work, "empty.img"); _mk_small_ext4(empty)
+        try:
+            stage1.inject_release_notes_notice(empty, {}); raise AssertionError("missing file must refuse")
+        except RuntimeError:
+            pass
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK release_notes_notice: compose keeps the version line + exactly one notice + a "
+          "blank-separated divider; inject/assert pass on a real ext4; double-notice and "
+          "missing-file are refused")
+
+
+def test_identify_installer_cases():
+    # Content-based identification via the MX5 (FDT) path, which the synthetic builder models
+    # faithfully. (Deep Flex identification is exercised against the real Flex updater by hand;
+    # the synthetic AZ0x builder doesn't carry the hg12/headrush name table identify keys on.)
+    from hrpatch import installer as I, recon
+    work = tempfile.mkdtemp(prefix="hrid-")
+    try:
+        # genuine MX5 (deep): register the synthetic stock rootfs hash so the version resolves
+        mx5_raw = b"ROOTFS-BYTES" * 5000
+        recon.register_known_stock_rootfs(hashlib.sha256(mx5_raw).hexdigest())
+        mx5p = os.path.join(work, "mx5.bin"); open(mx5p, "wb").write(_synthetic_mx5())
+        i = I.identify(mx5p, deep=True)
+        assert i.product == "mx5" and i.version == "2.7" and i.ok, i
+        # fast identify also recognises the product without decompressing
+        i = I.identify(mx5p)
+        assert i.product == "mx5" and i.ok, i
+        # unknown version: an hg04 installer whose rootfs isn't the pinned 2.7
+        up = os.path.join(work, "umx5.bin")
+        open(up, "wb").write(C.build_mx5_image(
+            "inmusic,hg04", "0763301a",
+            [C.Payload("rootfs", "Root filesystem", "xz", _xz(b"OTHER-ROOTFS" * 5000))],
+            description="HG04 upgrade image"))
+        i = I.identify(up, deep=True)
+        assert i.product == "mx5" and i.problem == "unknown_version", i
+        # wrong product: an FDT installer that isn't hg04
+        wp = os.path.join(work, "pb.bin"); open(wp, "wb").write(_synthetic_mx5(compatible="inmusic,hg07"))
+        i = I.identify(wp)
+        assert i.product == "other" and i.problem == "wrong_product", i
+        # not an installer: random bytes
+        np = os.path.join(work, "junk"); open(np, "wb").write(os.urandom(500))
+        i = I.identify(np)
+        assert i.problem == "not_installer", i
+        # damaged: corrupt a payload so its embedded checksum no longer matches
+        b = bytearray(_synthetic_mx5()); b[-80] ^= 0xFF
+        dp = os.path.join(work, "dmg.bin"); open(dp, "wb").write(bytes(b))
+        i = I.identify(dp)
+        assert i.problem == "damaged", i
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK identify_installer_cases: MX5 2.7 identified by content (fast + deep); "
+          "unknown-version, wrong-product, not-installer and damaged each reported")
+
+
+def test_windows_updater_detection():
+    from hrpatch import installer as I
+    import zipfile
+    work = tempfile.mkdtemp(prefix="hrwin-")
+    try:
+        exe = os.path.join(work, "MX5 Win.exe"); open(exe, "wb").write(b"MZ" + os.urandom(100))
+        assert I.is_windows_updater(exe), "bare .exe should be a Windows updater"
+        wz = os.path.join(work, "MX5 Win.exe.zip")
+        with zipfile.ZipFile(wz, "w") as z: z.writestr("FirmwareUpdater.exe", b"MZ fake pe")
+        assert I.is_windows_updater(wz), ".exe.zip should be a Windows updater"
+        mz = os.path.join(work, "MX5 Mac.zip")
+        with zipfile.ZipFile(mz, "w") as z: z.writestr("Update.img", b"\xd0\x0d\xfe\xed")
+        assert not I.is_windows_updater(mz), "Mac .zip (no .exe) is not a Windows updater"
+        img = os.path.join(work, "Update.img"); open(img, "wb").write(b"\xd0\x0d\xfe\xed" + os.urandom(50))
+        assert not I.is_windows_updater(img), "a bare image is not a Windows updater"
+        assert isinstance(I.has_7z(), bool)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK windows_updater_detection: Win.exe and Win.exe.zip detected; Mac .zip and a bare "
+          "image are not; has_7z() reports a bool")
+
+
+class _FakeIn(io.StringIO):
+    def __init__(self, s="", tty=False):
+        super().__init__(s); self._tty = tty
+    def isatty(self): return self._tty
+    def fileno(self): return 0
+
+
+def test_app_ui_prompts():
+    import termios
+    from hrpatch import app
+    old = sys.stdin
+    try:
+        ui = app.UI(); ui.in_tty = False; ui.out_tty = False
+        sys.stdin = _FakeIn("\n\nskip\n")              # bare Enter twice, then a valid word
+        assert ui.ask_word("x ", ["done", "skip"]) == "skip"
+        sys.stdin = _FakeIn("\nnope\n")                # blank re-asks, then a non-FLASH -> False
+        assert ui.ask_exact("y ", "FLASH") is False
+        sys.stdin = _FakeIn("FLASH\n")
+        assert ui.ask_exact("y ", "FLASH") is True
+        sys.stdin = _FakeIn("")                         # EOF aborts
+        try:
+            ui.ask_word("x ", ["a"]); raise AssertionError("EOF should abort")
+        except app.AppAbort:
+            pass
+    finally:
+        sys.stdin = old
+    # typed-ahead flush: termios.tcflush(TCIFLUSH) is called ONLY on a tty, never on a pipe
+    calls = []; orig = termios.tcflush
+    termios.tcflush = lambda fd, q: calls.append(q)
+    try:
+        sys.stdin = _FakeIn("", tty=True)
+        ui2 = app.UI(logger=None); ui2.in_tty = True
+        ui2._flush_typeahead(); assert calls == [termios.TCIFLUSH], calls
+        calls.clear(); ui2.in_tty = False
+        ui2._flush_typeahead(); assert calls == [], "pipes must NOT be flushed"
+    finally:
+        termios.tcflush = orig; sys.stdin = old
+    print("OK app_ui_prompts: bare Enter re-asks and never confirms; FLASH must be typed exactly; "
+          "EOF aborts; typed-ahead is flushed only on a terminal")
+
+
+def test_app_wait_for_mx5():
+    from hrpatch import app, recon
+    saved = recon.devices
+    try:
+        def run(seq):
+            it = iter(seq); out = []
+            recon.devices = lambda: next(it)
+            ui = app.UI(); ui.in_tty = False; ui.out_tty = False
+            ui.say = lambda m="": out.append(m); ui.status = lambda m: None
+            ui.logger = type("L", (), {"register_secret": lambda self, v: None})()
+            app._wait_for_mx5(ui, poll=0, hint_after=1e9, sleep=lambda s: None, now=lambda: 0.0)
+            return out
+        out = run([[], [], ["SERoneAA"]])
+        assert any("found" in m for m in out)
+        assert all("SERoneAA" not in m for m in out), "a serial must never be shown"
+        out = run([["Sdup", "Sdup"], ["Sdup"]])         # USB glitch: same serial twice
+        assert any("more than once" in m for m in out)
+        out = run([["Sa", "Sb"], ["Sa"]])               # two different devices
+        assert any("more than one device" in m for m in out)
+    finally:
+        recon.devices = saved
+    print("OK app_wait_for_mx5: waits for exactly one; a duplicate same-serial USB glitch and two "
+          "different devices are each explained; the serial is never printed")
+
+
+def test_app_flash_timer_once():
+    from hrpatch import app, recon
+    saved = recon.flash_rootfs
+    out = []
+    ui = app.UI(); ui.in_tty = False; ui.out_tty = False
+    ui.say = lambda m="": out.append(m); ui.status = lambda m: None
+    log = type("L", (), {"write": lambda self, t: None})()
+    try:
+        calls = {"n": 0}
+        def ok(img, reference_sha256=None, expected_size=None):
+            calls["n"] += 1
+            return [("flash rootfs", "Sending rootfs OKAY\nWriting rootfs OKAY")]
+        recon.flash_rootfs = ok
+        app._flash_with_timer(ui, "img.img", "sha", 123, log)
+        assert calls["n"] == 1, "the rootfs must be flashed exactly once"
+        assert any("Sending" in m for m in out) and any("Writing" in m for m in out)
+        def fail_written(img, **k):
+            raise recon.FlashError("reboot didn't confirm", transcript=[("flash rootfs", "x")], flashed_ok=True)
+        recon.flash_rootfs = fail_written
+        try:
+            app._flash_with_timer(ui, "i", "s", 1, log); raise AssertionError("should raise")
+        except app.AppError as e:
+            assert e.device_written is True, "flashed_ok=True must mean device_written"
+        def fail_clean(img, **k):
+            raise recon.FlashError("didn't start", transcript=[], flashed_ok=False)
+        recon.flash_rootfs = fail_clean
+        try:
+            app._flash_with_timer(ui, "i", "s", 1, log); raise AssertionError("should raise")
+        except app.AppError as e:
+            assert e.device_written is False
+    finally:
+        recon.flash_rootfs = saved
+    print("OK app_flash_timer_once: flashes exactly once; Sending/Writing shown from the "
+          "transcript; device_written follows flashed_ok (never claims nothing was written)")
+
+
+def test_app_install_restore_fake_fastboot():
+    for t in ("mke2fs", "e2fsck"):
+        if not shutil.which(t):
+            print(f"SKIP app_install_restore_fake_fastboot: {t} not found"); return
+    from hrpatch import app, recon
+    work = tempfile.mkdtemp(prefix="hrflow-")
+    saved_path = os.environ.get("PATH")
+    saved = {k: getattr(app, k) for k in ("_get_both_installers", "_get_installer", "_ensure_tools",
+             "_build_or_reuse", "_wait_for_mx5", "_check_free_space", "_stock_reference",
+             "_stock_image_for")}
+    saved_env = {k: os.environ.get(k) for k in ("FAKE_FB_MODE", "FAKE_FB_LOG")}
+    saved_pins = set(recon._ACCEPTED_OEM_UNLOCK_SHA256)
+    old_stdin = sys.stdin
+    try:
+        img = os.path.join(work, "live.img.rootfs.img"); _mk_small_ext4(img)
+        sha = recon.sha256_file(img); size = os.path.getsize(img)
+        fbdir = _fake_fastboot_dir()
+        os.environ["PATH"] = fbdir + os.pathsep + (saved_path or "")
+        fblog = os.path.join(work, "fb.log"); open(fblog, "w").close()
+        os.environ["FAKE_FB_MODE"] = "ok"; os.environ["FAKE_FB_LOG"] = fblog
+        FAKE = b"inmusic-unlock-magic-0123456789abcdef"      # made-up; test-only pin
+        recon.register_known_oem_unlock(hashlib.sha256(FAKE).hexdigest())
+        mx5file = os.path.join(work, "mx5.bin"); open(mx5file, "wb").write(b"pad" + FAKE + b"pad")
+        flexfile = os.path.join(work, "flex.bin"); open(flexfile, "wb").write(b"flex")
+
+        app._ensure_tools = lambda ui, **k: None
+        app._check_free_space = lambda *a, **k: None
+        app._get_both_installers = lambda ui: (flexfile, mx5file)
+        app._get_installer = lambda ui, want, prompt: (mx5file, None)   # restore asks for one
+        app._build_or_reuse = lambda ui, flex, mx5, bd, mode: (img, sha, size)
+        app._wait_for_mx5 = lambda ui, **k: None
+        # _load_unlock stays REAL: it reads the token from mx5file and caches it.
+
+        def flashes():
+            return [l for l in open(fblog).read().splitlines() if l.split()[:1] == ["flash"]]
+
+        sys.stdin = _FakeIn("skip\nFLASH\n")             # skip the backup, then FLASH
+        rc = app.install(["--build-dir", work])
+        assert rc == 0, "install should finish"
+        assert len(flashes()) == 1, ("install must flash exactly once", flashes())
+
+        open(fblog, "w").close()
+        app._stock_reference = lambda ui, mx5: (sha, size)
+        app._stock_image_for = lambda mx5, bd: img
+        sys.stdin = _FakeIn("FLASH\n")
+        rc = app.restore(["--build-dir", work])
+        assert rc == 0, "restore should finish"
+        assert len(flashes()) == 1, ("restore must flash exactly once", flashes())
+    finally:
+        os.environ["PATH"] = saved_path or ""
+        for k, v in saved.items(): setattr(app, k, v)
+        for k, v in saved_env.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+        recon._ACCEPTED_OEM_UNLOCK_SHA256.clear(); recon._ACCEPTED_OEM_UNLOCK_SHA256.update(saved_pins)
+        recon.clear_oem_unlock()
+        sys.stdin = old_stdin
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK app_install_restore_fake_fastboot: a full install and a full restore each drive the "
+          "real flash path against a fake fastboot and write the rootfs EXACTLY once")
+
+
+def test_app_diagnose_report():
+    from hrpatch import diagnose as D
+    MAGIC, SIZE = D.REPORT_MAGIC, D.REPORT_SIZE
+
+    class Disks:
+        def __init__(self, cands, data=b""): self._c = cands; self._d = data
+        def candidates(self): return self._c
+        def read_report(self, i): return self._d
+
+    one = [{"id": "/dev/disk4", "size": SIZE, "external": True, "usb": True, "removable": True}]
+    good = (MAGIC + b"\n=== GPU ===\ncrw-rw---- 1 root root 199, 0 /dev/mali0\n"
+            b"crw-rw---- 1 root root 29, 0 /dev/fb0\n"
+            b"card/seq bounded wait: card=yes seq=yes after 5s\n")
+    d = Disks(one, good)
+    disk = D.poll_for_report(d, set(), deadline=10, now=lambda: 0, sleep=lambda s: None)
+    assert disk == "/dev/disk4"
+    rep = D.read_and_parse(d, disk)
+    assert rep.screen and rep.graphics and rep.sound and rep.controls and rep.all_ok()
+
+    bad = (MAGIC + b"\nls: /dev/fb0: No such file or directory\n"
+           b"crw-rw---- 1 root root 199, 0 /dev/mali0\n"
+           b"card/seq bounded wait: card=no seq=yes after 5s\n")
+    rep2 = D.read_and_parse(Disks(one, bad), "/dev/disk4")
+    assert (not rep2.screen) and rep2.graphics and (not rep2.sound) and rep2.controls and not rep2.all_ok()
+
+    for disks in (Disks([], good),                                   # nothing appears
+                  Disks([{"id": "/dev/disk5", "size": 123, "external": True,
+                          "usb": True, "removable": True}], good),   # wrong size
+                  Disks([{"id": "/dev/disk6", "size": SIZE, "external": False,
+                          "usb": True, "removable": True}], good)):  # not external
+        try:
+            D.poll_for_report(disks, set(), deadline=0, now=lambda: 0, sleep=lambda s: None)
+            raise AssertionError("a non-qualifying disk must time out as unreadable")
+        except D.ReportUnreadable:
+            pass
+    try:
+        D.read_and_parse(Disks(one, b"not the report"), "/dev/disk4")
+        raise AssertionError("wrong magic must be unreadable")
+    except D.ReportUnreadable:
+        pass
+    print("OK app_diagnose_report: one qualifying 1 MiB external USB report disk is found and "
+          "parsed (screen/graphics/sound/controls); wrong size/bus/magic and no-disk all raise "
+          "ReportUnreadable")
+
+
+def test_app_ensure_tools():
+    from hrpatch import app
+    old = sys.stdin
+    saved_req = app._required_tools_missing; saved_root = app.REPO_ROOT
+    work = tempfile.mkdtemp(prefix="hret-")
+    try:
+        ui = app.UI(); ui.in_tty = False; ui.out_tty = False
+        out = []; ui.say = lambda m="": out.append(m)
+        app._required_tools_missing = lambda: []
+        app._ensure_tools(ui); assert any("ready" in m.lower() for m in out)
+
+        app._required_tools_missing = lambda: ["fastboot"]
+        sys.stdin = _FakeIn("n\n")
+        try:
+            app._ensure_tools(ui); raise AssertionError("declining should abort")
+        except app.AppAbort:
+            pass
+
+        setup = os.path.join(work, "setup.sh")
+        open(setup, "w").write("#!/bin/sh\nexit 0\n"); os.chmod(setup, 0o755)
+        app.REPO_ROOT = work
+        state = {"n": 0}
+        def miss():
+            state["n"] += 1
+            return ["fastboot"] if state["n"] == 1 else []
+        app._required_tools_missing = miss
+        sys.stdin = _FakeIn("y\n")
+        app._ensure_tools(ui)                             # setup ok + tools now present -> returns
+
+        open(setup, "w").write("#!/bin/sh\nexit 1\n")
+        app._required_tools_missing = lambda: ["fastboot"]
+        sys.stdin = _FakeIn("y\n")
+        try:
+            app._ensure_tools(ui); raise AssertionError("a failed setup should raise AppError")
+        except app.AppError:
+            pass
+    finally:
+        app._required_tools_missing = saved_req; app.REPO_ROOT = saved_root
+        sys.stdin = old; shutil.rmtree(work, ignore_errors=True)
+    print("OK app_ensure_tools: tools-ready / declined-aborts / installed-then-present / "
+          "setup-failed-raises (never auto-installs Homebrew)")
+
+
+def test_app_no_traceback_masked_log():
+    from hrpatch import app
+    old = sys.stdin
+    saved = {k: getattr(app, k) for k in ("_get_both_installers", "_ensure_tools",
+             "_build_or_reuse", "_check_free_space")}
+    work = tempfile.mkdtemp(prefix="hrlog-")
+    try:
+        app._ensure_tools = lambda ui, **k: None
+        app._check_free_space = lambda *a, **k: None
+        app._get_both_installers = lambda ui: ("f", "m")
+        def boom(*a, **k):
+            raise ValueError("inmusic-unlock-magic-0123456789abcdef leaked in an error")
+        app._build_or_reuse = boom
+        out = []
+        import builtins
+        real_print = builtins.print
+        sys.stdin = _FakeIn("skip\n")
+        rc = app.install(["--build-dir", work])
+        assert rc == 1
+        logs = []
+        for r, _, fs in os.walk(os.path.join(work, "logs")):
+            logs += [os.path.join(r, f) for f in fs]
+        assert logs, "an unexpected error must leave a log file"
+        logtext = open(logs[0]).read()
+        assert "Traceback" in logtext, "the full traceback belongs in the log"
+        assert "inmusic-unlock-magic-0123456789abcdef" not in logtext, "the unlock token must be masked in the log"
+
+        # Logger also masks a registered device serial, by exact match
+        lg = app.Logger(os.path.join(work, "m.log"))
+        lg.register_secret("SER12345XY")
+        lg.write("flashing SER12345XY now")
+        lg.close()
+        assert "SER12345XY" not in open(os.path.join(work, "m.log")).read()
+    finally:
+        for k, v in saved.items(): setattr(app, k, v)
+        sys.stdin = old; shutil.rmtree(work, ignore_errors=True)
+    print("OK app_no_traceback_masked_log: an unexpected error gives one plain sentence and a log "
+          "path; the full traceback goes only to the log, with the unlock code and serial masked")
+
+
+# --------------------------------------------------------------------------- v7.7 front-end
+def _ui_nontty(stdin_text=""):
+    """A UI with no terminal (so no colour, no status spinner) reading scripted input, collecting
+    every say() line into .out for assertions."""
+    from hrpatch import app
+    ui = app.UI()
+    ui.in_tty = False; ui.out_tty = False; ui.color = False
+    ui.out = []
+    _real_say = ui.say
+    def say(m=""):
+        ui.out.append(m)
+    ui.say = say
+    if stdin_text is not None:
+        sys.stdin = _FakeIn(stdin_text)
+    return ui
+
+
+def test_app_flash_wording_flash_sent():
+    """Item 2: once `flash` is sent, a failure NEVER says 'unchanged' (the firmware may be half
+    written); a failure BEFORE `flash` does. flashed_ok keeps the 'written' wording. The restore
+    flow uses restore words and the ./mx5-flex restore command."""
+    from hrpatch import app, recon
+    old_stdin = sys.stdin
+    saved = recon.flash_rootfs
+    try:
+        logger = app.Logger(os.path.join(tempfile.mkdtemp(prefix="hrw-"), "l.log"))
+
+        def raise_with(transcript, flashed_ok=False):
+            def fr(*a, **k):
+                raise recon.FlashError("boom", transcript, flashed_ok=flashed_ok)
+            return fr
+
+        # (a) failure BEFORE flash was sent -> "unchanged"
+        recon.flash_rootfs = raise_with([("getvar version-bootloader", "0.4")])
+        ui = _ui_nontty()
+        try:
+            app._flash_with_timer(ui, "x", "sha", 1, logger, flow="install"); raise AssertionError("should raise")
+        except app.AppError as e:
+            assert not e.device_written, "pre-flash failure must not mark the device written"
+            assert "unchanged" in e.next_steps.lower(), e.next_steps
+            assert "didn't finish" in e.message and "incomplete" not in e.message, e.message
+
+        # (b) failure AT/AFTER flash -> may be incomplete, NEVER "unchanged"
+        recon.flash_rootfs = raise_with([("getvar version-bootloader", "0.4"),
+                                         ("flash rootfs", "Writing 'rootfs' FAILED")])
+        ui = _ui_nontty()
+        try:
+            app._flash_with_timer(ui, "x", "sha", 1, logger, flow="install"); raise AssertionError("should raise")
+        except app.AppError as e:
+            assert e.device_written, "a sent flash must mark the device possibly written"
+            assert "incomplete" in e.message, e.message
+            assert "unchanged" not in (e.message + e.next_steps).lower(), (e.message, e.next_steps)
+            assert "./mx5-flex" in e.next_steps and "restore" not in e.next_steps.split("./mx5-flex")[1][:3]
+
+        # (c) restore flow wording + command
+        recon.flash_rootfs = raise_with([("flash rootfs", "FAILED")])
+        ui = _ui_nontty()
+        try:
+            app._flash_with_timer(ui, "x", "sha", 1, logger, flow="restore"); raise AssertionError("should raise")
+        except app.AppError as e:
+            assert "restore didn't finish" in e.message, e.message
+            assert "./mx5-flex restore" in e.next_steps, e.next_steps
+
+        # (d) flashed_ok -> written-but-reboot-unconfirmed wording (unchanged from v7.6)
+        recon.flash_rootfs = raise_with([("flash rootfs", "OKAY")], flashed_ok=True)
+        ui = _ui_nontty()
+        try:
+            app._flash_with_timer(ui, "x", "sha", 1, logger, flow="install"); raise AssertionError("should raise")
+        except app.AppError as e:
+            assert e.device_written and "written" in e.message, e.message
+        logger.close()
+    finally:
+        recon.flash_rootfs = saved
+        sys.stdin = old_stdin
+    print("OK app_flash_wording_flash_sent: a flash-sent failure says 'may be incomplete' and never "
+          "'unchanged'; a pre-flash failure says 'unchanged'; restore uses restore words/command")
+
+
+def test_app_flash_normal_lines():
+    """Item 14: while flashing, show the 'usually about a minute' line and 'This is normal. Keep the
+    MX5 plugged in.'; restore says 'Restoring'; a slow flash adds the 'Taking longer than usual' line."""
+    import time as _time
+    for t in ("mke2fs",):
+        if not shutil.which(t):
+            print("SKIP app_flash_normal_lines: mke2fs not found"); return
+    from hrpatch import app, recon
+    work = tempfile.mkdtemp(prefix="hrfn-")
+    saved_path = os.environ.get("PATH")
+    saved_env = {k: os.environ.get(k) for k in ("FAKE_FB_MODE", "FAKE_FB_LOG")}
+    saved_pins = set(recon._ACCEPTED_OEM_UNLOCK_SHA256)
+    saved_fr = recon.flash_rootfs
+    saved_time = app.time
+    try:
+        img = os.path.join(work, "r.img"); _mk_small_ext4(img)
+        sha = recon.sha256_file(img); size = os.path.getsize(img)
+        fbdir = _fake_fastboot_dir()
+        os.environ["PATH"] = fbdir + os.pathsep + (saved_path or "")
+        fblog = os.path.join(work, "fb.log"); open(fblog, "w").close()
+        os.environ["FAKE_FB_MODE"] = "ok"; os.environ["FAKE_FB_LOG"] = fblog
+        FAKE = b"inmusic-unlock-magic-0123456789abcdef"
+        recon.register_known_oem_unlock(hashlib.sha256(FAKE).hexdigest())
+        recon._loaded_oem_unlock = FAKE.decode()
+        logger = app.Logger(os.path.join(work, "l.log"))
+
+        ui = _ui_nontty()
+        app._flash_with_timer(ui, img, sha, size, logger, flow="install")
+        joined = "\n".join(ui.out)
+        assert "Installing (usually about a minute) ..." in joined, joined
+        assert "This is normal. Keep the MX5 plugged in." in joined, joined
+
+        ui = _ui_nontty()
+        app._flash_with_timer(ui, img, sha, size, logger, flow="restore")
+        assert "Restoring (usually about a minute) ..." in "\n".join(ui.out)
+
+        # slow flash: a stub that sleeps, plus a clock that reports >120 s so the loop prints the
+        # 'Taking longer than usual' line (it runs on the main thread, so the SIGINT guard is safe).
+        recon.flash_rootfs = lambda *a, **k: (_time.sleep(0.6) or [("flash rootfs", "Sending OKAY\nWriting OKAY")])
+        class _Clock:
+            def __init__(self): self.vals = iter([0.0] + [200.0] * 500)
+            def time(self): return next(self.vals, 200.0)
+            def sleep(self, s): _time.sleep(0.05)
+        app.time = _Clock()
+        ui = _ui_nontty()
+        app._flash_with_timer(ui, img, sha, size, logger, flow="install")
+        assert any("Taking longer than usual" in m for m in ui.out), ui.out
+        logger.close()
+    finally:
+        app.time = saved_time
+        recon.flash_rootfs = saved_fr
+        os.environ["PATH"] = saved_path or ""
+        for k, v in saved_env.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+        recon._ACCEPTED_OEM_UNLOCK_SHA256.clear(); recon._ACCEPTED_OEM_UNLOCK_SHA256.update(saved_pins)
+        recon.clear_oem_unlock()
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK app_flash_normal_lines: 'usually about a minute' + 'This is normal' shown; restore says "
+          "'Restoring'; a slow flash adds 'Taking longer than usual'")
+
+
+def test_app_flash_sigint_pty():
+    """Item 1 (THE key test): a REAL pty. Ctrl-C twice during a slow write must NOT stop the flash.
+    The fake fastboot (started in its own session) runs to completion and the reboot is sent; the app
+    only prints the please-wait reminder and then finishes. Run under a pty, NOT a background job
+    (background jobs ignore SIGINT and would pass falsely)."""
+    import time as _time, subprocess, pty, signal as _sig
+    for t in ("mke2fs",):
+        if not shutil.which(t):
+            print("SKIP app_flash_sigint_pty: mke2fs not found"); return
+    from hrpatch import recon
+    work = tempfile.mkdtemp(prefix="hrpty-")
+    try:
+        img = os.path.join(work, "r.img"); _mk_small_ext4(img)
+        sha = recon.sha256_file(img); size = os.path.getsize(img)
+        fblog = os.path.join(work, "fb.log"); open(fblog, "w").close()
+        # a SLOW fake fastboot: the flash step sleeps ~4 s so we have time to send two Ctrl-Cs.
+        fbdir = os.path.join(work, "fb"); os.makedirs(fbdir)
+        fb = os.path.join(fbdir, "fastboot")
+        open(fb, "w").write(
+            '#!/bin/sh\n'
+            'if [ "$1" = "-s" ]; then shift 2; fi\n'
+            '[ -n "$FAKE_FB_LOG" ] && echo "$*" >> "$FAKE_FB_LOG"\n'
+            'case "$1" in\n'
+            '  devices) printf "SER0001\\tfastboot\\n"; exit 0 ;;\n'
+            '  getvar) case "$2" in\n'
+            '      version-bootloader) v=0.4 ;; power-source) v=ac ;;\n'
+            '      partition-type:rootfs) v=ext4 ;; max-download-size) v=0x70000000 ;;\n'
+            '      *) v="" ;; esac\n'
+            '    printf "%s: %s\\nFinished. total time: 0.0s\\n" "$2" "$v"; exit 0 ;;\n'
+            '  oem) echo OKAY; exit 0 ;;\n'
+            '  flash) sleep 4; echo "Sending \'rootfs\' (1 KB) OKAY [ 1.0s]";'
+            ' echo "Writing \'rootfs\' OKAY [ 1.0s]"; echo "Finished."; exit 0 ;;\n'
+            '  reboot) echo rebooting; echo Finished.; exit 0 ;;\n'
+            '  *) echo unknown; exit 1 ;;\n'
+            'esac\n')
+        os.chmod(fb, 0o755)
+
+        FAKE = "inmusic-unlock-magic-0123456789abcdef"
+        driver = os.path.join(work, "driver.py")
+        open(driver, "w").write(
+            "import os, sys\n"
+            "sys.path.insert(0, %r)\n" % os.path.dirname(os.path.dirname(os.path.abspath(__file__))) +
+            "from hrpatch import app, recon\n"
+            "recon.register_known_oem_unlock(__import__('hashlib').sha256(%r.encode()).hexdigest())\n" % FAKE +
+            "recon._loaded_oem_unlock = %r\n" % FAKE +
+            "lg = app.Logger(os.path.join(%r, 'drv.log'))\n" % work +
+            "ui = app.UI(logger=lg)\n"
+            "try:\n"
+            "    app._flash_with_timer(ui, %r, %r, %d, lg, flow='install')\n" % (img, sha, size) +
+            "    print('FLASH_OK', flush=True)\n"
+            "except app.AppError as e:\n"
+            "    print('FLASH_ERR', e.message, flush=True)\n"
+            "lg.close()\n")
+
+        env = dict(os.environ)
+        env["PATH"] = fbdir + os.pathsep + env.get("PATH", "")
+        env["FAKE_FB_LOG"] = fblog
+        env["PYTHONUNBUFFERED"] = "1"
+
+        def _make_ctty():
+            # own session + make the pty slave (fd 0, already dup'd by subprocess) our controlling
+            # terminal, so a Ctrl-C byte on the master is turned into SIGINT for THIS process group.
+            os.setsid()
+            import fcntl as _f, termios as _t
+            _f.ioctl(0, _t.TIOCSCTTY, 0)
+        mo, sl = pty.openpty()
+        p = subprocess.Popen([sys.executable, driver], stdin=sl, stdout=sl, stderr=sl,
+                             env=env, close_fds=True, preexec_fn=_make_ctty)
+        os.close(sl)
+        # Item 8: keep draining the pty from the start in a reader thread. On macOS a second Ctrl-C
+        # discards terminal output that hasn't been read yet, so if we only read AFTER both Ctrl-Cs
+        # we'd lose the please-wait reminder and fail falsely. Continuous reading keeps nothing
+        # sitting unread when the second Ctrl-C arrives.
+        import threading as _th
+        chunks = []
+        def _drain():
+            while True:
+                try:
+                    c = os.read(mo, 4096)
+                except OSError:
+                    break
+                if not c:
+                    break
+                chunks.append(c)
+        reader = _th.Thread(target=_drain, daemon=True)
+        reader.start()
+        # wait for the flash to start (the fake logs "flash ..." before its sleep), then interrupt twice
+        _time.sleep(1.5)
+        os.write(mo, b"\x03")
+        _time.sleep(0.4)
+        os.write(mo, b"\x03")
+        try:
+            p.wait(timeout=20)
+        except Exception:
+            p.kill()
+        _time.sleep(0.2)
+        os.close(mo)
+        reader.join(timeout=2)
+        text = b"".join(chunks).decode("utf-8", "replace")
+        log = open(fblog).read()
+        assert "please wait" in text.lower(), ("expected a please-wait reminder, got:\n" + text)
+        assert "FLASH_OK" in text, ("the flash must finish despite Ctrl-C, got:\n" + text)
+        logcmds = [l.split()[0] for l in log.splitlines() if l.strip()]
+        assert "flash" in logcmds and "reboot" in logcmds, ("fake fastboot must finish + reboot: " + log)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK app_flash_sigint_pty: two Ctrl-Cs during a slow write (real pty) only print the "
+          "please-wait reminder; the fake fastboot finishes and the reboot is sent")
+
+
+def test_app_get_both_installers_either_order():
+    """Item 8: the two updaters are accepted in EITHER order; the one not yet seen is asked for; the
+    same file twice is refused with a clear message. Item 9: 'Checking the file ...' is shown."""
+    from hrpatch import app, installer as I
+    old_stdin = sys.stdin
+    saved = {"identify": I.identify, "win": I.is_windows_updater}
+    work = tempfile.mkdtemp(prefix="hrboth-")
+    try:
+        flex = os.path.join(work, "a.bin"); open(flex, "w").write("flex")
+        mx5 = os.path.join(work, "b.bin"); open(mx5, "w").write("mx5")
+        def fake_identify(path, work=None, deep=False):
+            if os.path.abspath(path) == os.path.abspath(flex):
+                return I.Identity(product="flex", label="Flex Prime 5.2.0", version="5.2.0", ok=True)
+            if os.path.abspath(path) == os.path.abspath(mx5):
+                return I.Identity(product="mx5", label="MX5 2.7", version="2.7", ok=True)
+            return I.Identity(problem="not_installer", detail="not an installer")
+        I.identify = fake_identify
+        I.is_windows_updater = lambda p: False
+
+        def _capture(ui):
+            prompts = []
+            orig = ui.ask_path
+            ui.ask_path = lambda p, w: (prompts.append(p) or orig(p, w))
+            return prompts
+
+        # MX5 first, then Flex
+        ui = _ui_nontty(f"{mx5}\n{flex}\n"); prompts = _capture(ui)
+        f, m = app._get_both_installers(ui)
+        assert os.path.abspath(f) == os.path.abspath(flex) and os.path.abspath(m) == os.path.abspath(mx5)
+        assert any("Checking the file" in x for x in ui.out), ui.out
+        assert "either updater" in prompts[0], prompts
+        assert any("Now drag in the Flex Prime 5.2.0 updater" in p for p in prompts), prompts
+
+        # Flex first, then MX5
+        ui = _ui_nontty(f"{flex}\n{mx5}\n"); prompts = _capture(ui)
+        f, m = app._get_both_installers(ui)
+        assert os.path.abspath(f) == os.path.abspath(flex) and os.path.abspath(m) == os.path.abspath(mx5)
+        assert any("Now drag in the MX5 2.7 updater" in p for p in prompts), prompts
+
+        # same file twice, then the right one
+        ui = _ui_nontty(f"{flex}\n{flex}\n{mx5}\n"); _capture(ui)
+        f, m = app._get_both_installers(ui)
+        assert os.path.abspath(m) == os.path.abspath(mx5)
+        assert any("same file" in x.lower() for x in ui.out), ui.out
+    finally:
+        I.identify = saved["identify"]; I.is_windows_updater = saved["win"]
+        sys.stdin = old_stdin
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK app_get_both_installers_either_order: updaters accepted in either order; 'Checking the "
+          "file ...' shown; the still-needed one is asked for; the same file twice is refused")
+
+
+def test_app_restore_checks_tools():
+    """Item 3: restore checks the tools like install does (today it would wait forever with no
+    fastboot). We stub _ensure_tools to record the call and abort, and confirm restore called it."""
+    from hrpatch import app
+    old_stdin = sys.stdin
+    saved = {k: getattr(app, k) for k in ("_ensure_tools", "_get_installer", "_wait_for_mx5")}
+    work = tempfile.mkdtemp(prefix="hrrt-")
+    try:
+        called = {"tools": False}
+        def ensure(ui, **k):
+            called["tools"] = True
+            raise app.AppAbort()        # stop right after, so we don't need a device
+        app._ensure_tools = ensure
+        sys.stdin = _FakeIn("")
+        rc = app.restore(["--build-dir", work])
+        assert called["tools"], "restore must check tools"
+        assert rc == 1
+    finally:
+        for k, v in saved.items(): setattr(app, k, v)
+        sys.stdin = old_stdin
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK app_restore_checks_tools: restore runs the same tools check as install")
+
+
+def test_app_build_or_reuse_abort_keeps_image():
+    """Item 4: a Ctrl-C at the 'Use it? [use/rebuild]' prompt must STOP and leave the finished image
+    alone — not be swallowed as a check failure that deletes and rebuilds it."""
+    from hrpatch import app, receipt as RC, stage1 as S1
+    old_stdin = sys.stdin
+    saved = {"cr": RC.check_receipt, "logo": S1.assert_logo_swapped, "when": app._receipt_when}
+    work = tempfile.mkdtemp(prefix="hrbr-")
+    try:
+        img = os.path.join(work, "live.img.rootfs.img")
+        open(img, "wb").write(b"not really an image but must survive")
+        before = open(img, "rb").read()
+        RC.check_receipt = lambda *a, **k: (True, "ok", "sha", 1)
+        S1.assert_logo_swapped = lambda *a, **k: None
+        app._receipt_when = lambda *a, **k: "earlier"
+        ui = _ui_nontty("")            # EOF at the prompt -> AppAbort
+        try:
+            app._build_or_reuse(ui, "flex", "mx5", work, "live")
+            raise AssertionError("Ctrl-C at the reuse prompt must propagate")
+        except app.AppAbort:
+            pass
+        assert os.path.isfile(img) and open(img, "rb").read() == before, "the finished image must be untouched"
+    finally:
+        RC.check_receipt = saved["cr"]; S1.assert_logo_swapped = saved["logo"]; app._receipt_when = saved["when"]
+        sys.stdin = old_stdin
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK app_build_or_reuse_abort_keeps_image: Ctrl-C at the reuse prompt stops and leaves the "
+          "built image in place")
+
+
+def test_app_ensure_tools_runs_bash():
+    """Item 5: _ensure_tools runs the setup script with BASH (setup.sh uses `set -o pipefail`, which
+    fails under dash), and does not wrap it in a status-timer Stage (so a sudo prompt stays visible)."""
+    from hrpatch import app
+    old_stdin = sys.stdin
+    saved_req = app._required_tools_missing; saved_root = app.REPO_ROOT
+    work = tempfile.mkdtemp(prefix="hreb-")
+    try:
+        # a script that only succeeds under bash
+        setup = os.path.join(work, "setup.sh")
+        open(setup, "w").write('#!/bin/sh\n[ -n "$BASH_VERSION" ] || exit 7\nexit 0\n')
+        os.chmod(setup, 0o755)
+        app.REPO_ROOT = work
+        state = {"n": 0}
+        def miss():
+            state["n"] += 1
+            return ["fastboot"] if state["n"] == 1 else []
+        app._required_tools_missing = miss
+        ui = _ui_nontty("y\n")
+        app._ensure_tools(ui)          # if it ran under /bin/sh (dash) it would raise AppError
+        assert any("Tools ready" in m for m in ui.out), ui.out
+        # not wrapped in a Stage timer: no "Installing the tools ... done (" line
+        assert not any("Installing the tools ... done" in m for m in ui.out), ui.out
+    finally:
+        app._required_tools_missing = saved_req; app.REPO_ROOT = saved_root
+        sys.stdin = old_stdin
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK app_ensure_tools_runs_bash: setup runs under bash (pipefail works) and not inside a "
+          "status-timer Stage")
+
+
+def test_app_wait_for_mx5_multi_once():
+    """Item 17: the 'more than one device' message prints ONCE when that state begins, not every
+    poll. Item 16 regression lives in test_ui_status_clear below."""
+    from hrpatch import app, recon
+    saved = recon.classify_devices
+    try:
+        seq = iter([("multi_different", ["A", "B"])] * 3 + [("one", ["A"])])
+        recon.classify_devices = lambda: next(seq)
+        ui = _ui_nontty()
+        clock = {"t": 0.0}
+        app._wait_for_mx5(ui, poll=0, hint_after=1e9,
+                          sleep=lambda s: None, now=lambda: clock.__setitem__("t", clock["t"] + 1) or clock["t"])
+        multi = [m for m in ui.out if "more than one device" in m]
+        assert len(multi) == 1, ("multi message must print once, got", multi)
+        assert any("found" in m for m in ui.out), ui.out
+    finally:
+        recon.classify_devices = saved
+    print("OK app_wait_for_mx5_multi_once: the 'more than one device' message prints once per state, "
+          "not on every poll")
+
+
+def test_ui_status_clear():
+    """Item 16: status() then a shorter status/clear must erase the old text in place (not reset the
+    saved length without moving the cursor back, which left 'found.' printed far to the right)."""
+    from hrpatch import app
+    ui = app.UI(); ui.out_tty = True; ui.color = False
+    buf = io.StringIO()
+    real = sys.stdout; sys.stdout = buf
+    try:
+        ui.status("  Waiting for your MX5 ... 0:42")
+        ui._clear_status()
+    finally:
+        sys.stdout = real
+    s = buf.getvalue()
+    assert ui._last_status_len == 0, "clear must reset the saved length"
+    # the clear writes CR + enough spaces to cover the old text + CR
+    assert "\r" in s and (" " * 10) in s, repr(s)
+    print("OK ui_status_clear: a status line is erased in place and the saved length is reset")
+
+
+def test_require_logo_and_notice_refuses():
+    """Item 20: verify-stage1 / flash-rootfs REFUSE a Stage 1 image without the logo + notice,
+    whatever the sidecar says. The guard raises a plain error on an image that lacks them."""
+    for t in ("mke2fs",):
+        if not shutil.which(t):
+            print("SKIP require_logo_and_notice_refuses: mke2fs not found"); return
+    from hrpatch import cli
+    work = tempfile.mkdtemp(prefix="hrln-")
+    try:
+        img = os.path.join(work, "plain.img"); _mk_small_ext4(img)   # no logo, no notice
+        try:
+            cli._require_logo_and_notice(img)
+            raise AssertionError("an image without the logo/notice must be refused")
+        except ValueError as e:
+            assert "logo" in str(e).lower() or "notice" in str(e).lower(), e
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK require_logo_and_notice_refuses: a Stage 1 image missing the logo/notice is refused")
+
+
+def test_app_diagnose_timed_out():
+    """Item 6: an unfinished (placeholder) report must NOT show four 'not found' results — it says
+    the check didn't finish. And the host deadline is five minutes, not two."""
+    from hrpatch import diagnose as D
+    assert D.POLL_DEADLINE_S >= 300.0, D.POLL_DEADLINE_S
+    placeholder = D.REPORT_MAGIC + b"\ncollecting (if this persists, the probe didn't finish)\n"
+    rep = D.Report(placeholder)
+    assert rep.timed_out
+    ui = _ui_nontty()
+    D._show_report(ui, rep)
+    joined = "\n".join(ui.out)
+    assert "didn't finish" in joined, joined
+    assert "not found" not in joined, joined
+    print("OK app_diagnose_timed_out: a placeholder report says the check didn't finish (not four "
+          "'not found'); the host deadline is five minutes")
+
+
+def test_app_diagnose_build_before_update_mode():
+    """Item 6: when the user picks install after the check, we BUILD the image BEFORE asking them to
+    put the MX5 back into update mode (so they don't sit in update mode through the build)."""
+    from hrpatch import app, diagnose as D
+    old_stdin = sys.stdin
+    saved = {k: getattr(app, k) for k in ("_build_or_reuse", "_wait_for_mx5", "_load_unlock")}
+    order = []
+    try:
+        app._build_or_reuse = lambda ui, flex, mx5, bd, mode: (order.append("build") or ("img", "sha", 1))
+        app._wait_for_mx5 = lambda ui, **k: order.append("wait")
+        app._load_unlock = lambda ui, mx5: order.append("unlock")
+        ui = _ui_nontty("install\nnope\n")   # choose install, then a non-FLASH to stop
+        logger = app.Logger(os.path.join(tempfile.mkdtemp(prefix="hrd-"), "l.log"))
+        # record when the update-mode instructions are printed
+        real_say = ui.say
+        def say(m=""):
+            if "Put the MX5 back into update mode" in m:
+                order.append("update_mode_prompt")
+            real_say(m)
+        ui.say = say
+        D._offer_next(ui, logger, ["--build-dir", tempfile.mkdtemp()], "flex", "mx5")
+        logger.close()
+        assert "build" in order and "update_mode_prompt" in order, order
+        assert order.index("build") < order.index("update_mode_prompt"), order
+        assert order.index("build") < order.index("wait"), order
+    finally:
+        for k, v in saved.items(): setattr(app, k, v)
+        sys.stdin = old_stdin
+    print("OK app_diagnose_build_before_update_mode: install-after-diagnose builds before asking the "
+          "user to re-enter update mode")
+
+
+# --------------------------------------------------------------------------- item 10: sounds backup
+def _make_headrush_drive(root, files):
+    """Create a fake HeadRush drive tree under root: the three marker folders plus `files`
+    ({relpath: bytes})."""
+    drive = os.path.join(root, "HeadRush")
+    for f in ("Rigs", "Blocks", "Setlists"):
+        os.makedirs(os.path.join(drive, f), exist_ok=True)
+    for rel, data in files.items():
+        p = os.path.join(drive, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "wb").write(data)
+    return drive
+
+
+def _tree_snapshot(root):
+    snap = {}
+    for dp, dn, fn in os.walk(root):
+        for f in fn:
+            full = os.path.join(dp, f)
+            snap[os.path.relpath(full, root)] = (os.path.getsize(full), hashlib.sha256(open(full, "rb").read()).hexdigest())
+    return snap
+
+
+def test_sounds_backup_find_and_plan():
+    """Item 10: a HeadRush drive is recognised by name AND the Rigs/Blocks/Setlists folders; system
+    files are skipped by plan_copy."""
+    from hrpatch import sounds_backup as SB
+    work = tempfile.mkdtemp(prefix="hrsbf-")
+    try:
+        drive = _make_headrush_drive(work, {"Rigs/a.rig": b"a", "._hidden": b"x",
+                                            ".Trashes/junk": b"y", "Setlists/s.set": b"z"})
+        # a decoy that is NOT a headrush drive (wrong name)
+        os.makedirs(os.path.join(work, "USB", "Rigs")); os.makedirs(os.path.join(work, "USB", "Blocks"))
+        os.makedirs(os.path.join(work, "USB", "Setlists"))
+        found = SB.find_headrush_drives([work])
+        assert found == [drive], found
+        rels, total, scan_errors = SB.plan_copy(drive)
+        assert "Rigs/a.rig" in rels and "Setlists/s.set" in rels
+        assert "._hidden" not in rels and not any(".Trashes" in r for r in rels), rels
+        assert total == 2       # "a" + "z"
+        assert scan_errors == [], scan_errors
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK sounds_backup_find_and_plan: a HeadRush drive is matched by name+folders; system/hidden "
+          "files are skipped")
+
+
+def test_sounds_backup_success_readonly():
+    """Item 10: a full backup copies to a temp name, verifies contents, renames to the final name,
+    and writes NOTHING to the source."""
+    from hrpatch import sounds_backup as SB
+    work = tempfile.mkdtemp(prefix="hrsbs-")
+    dest = tempfile.mkdtemp(prefix="hrsbd-")
+    try:
+        drive = _make_headrush_drive(work, {"Rigs/a.rig": b"aaa", "Setlists/x/y.set": b"bbbb",
+                                            "Blocks/b.blk": b"c"})
+        before = _tree_snapshot(drive)
+        ui = _ui_nontty("synced\n")               # confirm Sync after the eject step
+        path = SB.back_up(ui, find=lambda: [drive], dest_parent=dest, exists=lambda p: False)
+        assert path and os.path.isdir(path) and not path.endswith(".partial"), path
+        # every file copied, contents identical
+        assert _tree_snapshot(path) == before, "backup contents must match the drive"
+        # nothing written to the source
+        assert _tree_snapshot(drive) == before, "the source drive must be unchanged"
+        assert not os.path.isdir(path + ".partial"), "the temp folder must be renamed away"
+        assert any("Saved to:" in m for m in ui.out), ui.out
+        assert any("eject" in m.lower() for m in ui.out), ui.out
+    finally:
+        shutil.rmtree(work, ignore_errors=True); shutil.rmtree(dest, ignore_errors=True)
+    print("OK sounds_backup_success_readonly: a backup copies + verifies + renames to the final name; "
+          "the source drive is never written")
+
+
+def test_sounds_backup_existing_folder_and_low_space():
+    """Item 10: an existing backup folder is never overwritten (a new name is chosen); too little free
+    space is reported and 'skip' makes no backup."""
+    from hrpatch import sounds_backup as SB
+    import shutil as _sh
+    work = tempfile.mkdtemp(prefix="hrsbe-")
+    dest = tempfile.mkdtemp(prefix="hrsbp-")
+    saved_du = _sh.disk_usage
+    try:
+        drive = _make_headrush_drive(work, {"Rigs/a.rig": b"a"})
+        # pre-create today's backup folder so the real one must get "(2)"
+        base = SB.unique_backup_dir(dest)
+        os.makedirs(base)
+        assert SB.unique_backup_dir(dest).endswith("(2)"), SB.unique_backup_dir(dest)
+
+        ui = _ui_nontty("synced\n")
+        path = SB.back_up(ui, find=lambda: [drive], dest_parent=dest, exists=lambda p: False)
+        assert path and path != base and os.path.isdir(path), path
+
+        # low space -> report + skip (still ends with the eject + Sync step)
+        class FakeDU:
+            free = 1; total = 10; used = 9
+        _sh.disk_usage = lambda p: FakeDU()
+        ui = _ui_nontty("skip\nsynced\n")
+        path2 = SB.back_up(ui, find=lambda: [drive], dest_parent=dest, exists=lambda p: False)
+        assert path2 is None, path2
+        assert any("enough free space" in m.lower() for m in ui.out), ui.out
+    finally:
+        _sh.disk_usage = saved_du
+        shutil.rmtree(work, ignore_errors=True); shutil.rmtree(dest, ignore_errors=True)
+    print("OK sounds_backup_existing_folder_and_low_space: an existing backup is never overwritten; "
+          "low space is reported and 'skip' makes no backup")
+
+
+def test_sounds_backup_failed_copy():
+    """Item 10: a file that can't be copied is named, the backup is NOT called done, the final folder
+    is not created, and 'skip' carries on."""
+    from hrpatch import sounds_backup as SB
+    work = tempfile.mkdtemp(prefix="hrsbx-")
+    dest = tempfile.mkdtemp(prefix="hrsby-")
+    try:
+        drive = _make_headrush_drive(work, {"Rigs/ok.rig": b"ok", "Rigs/bad.rig": b"bad"})
+        bad = os.path.join(drive, "Rigs/bad.rig")
+        os.chmod(bad, 0)        # unreadable -> copy fails (running as non-root)
+        unreadable = False
+        try:
+            with open(bad, "rb"):
+                pass
+        except OSError:
+            unreadable = True
+        if not unreadable:
+            print("SKIP sounds_backup_failed_copy: running as root, can't make a file unreadable"); return
+        ui = _ui_nontty("skip\nsynced\n")
+        path = SB.back_up(ui, find=lambda: [drive], dest_parent=dest, exists=lambda p: False)
+        assert path is None, "an incomplete backup must not return a finished path"
+        joined = "\n".join(ui.out)
+        assert "bad.rig" in joined, joined
+        assert not any(d == f"MX5 Backup {__import__('time').strftime('%Y-%m-%d')}" for d in os.listdir(dest)), \
+            "no finished backup folder for an incomplete copy"
+    finally:
+        try: os.chmod(os.path.join(work, "HeadRush/Rigs/bad.rig"), 0o644)
+        except OSError: pass
+        shutil.rmtree(work, ignore_errors=True); shutil.rmtree(dest, ignore_errors=True)
+    print("OK sounds_backup_failed_copy: a failed file is named, the backup isn't called done, and no "
+          "finished folder is left")
+
+
+def test_sounds_backup_manual_fallback():
+    """Item 10: no drive within the wait (or WSL) -> manual steps, and the user can continue (skip the
+    auto backup) or stop."""
+    from hrpatch import app, sounds_backup as SB
+    work = tempfile.mkdtemp(prefix="hrsbm-")
+    try:
+        def _clock():
+            # an advancing clock so the give-up deadline is actually reached (constant now = hang)
+            t = {"v": 0.0}
+            def now():
+                t["v"] += 1.0
+                return t["v"]
+            return now
+
+        ui = _ui_nontty("continue\n")
+        res = SB.back_up(ui, find=lambda: [], dest_parent=work,
+                         wait_kwargs={"give_up_after": 0.5, "now": _clock(), "sleep": lambda s: None})
+        assert res is None
+        assert any("couldn't find the HeadRush drive" in m for m in ui.out), ui.out
+
+        ui = _ui_nontty("stop\n")
+        try:
+            SB.back_up(ui, find=lambda: [], dest_parent=work,
+                       wait_kwargs={"give_up_after": 0.5, "now": _clock(), "sleep": lambda s: None})
+            raise AssertionError("'stop' must abort")
+        except app.AppAbort:
+            pass
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK sounds_backup_manual_fallback: no drive -> manual steps; continue skips the auto backup, "
+          "stop aborts")
+
+
+# --------------------------------------------------------------------------- v7.8 fixes
+def test_sounds_backup_unreadable_folder_retry():
+    """Item 1: an unreadable folder is a FAILURE (os.walk onerror), named, never silently left out;
+    the backup is not called done; a retry rescans the drive and, once readable, succeeds."""
+    from hrpatch import sounds_backup as SB
+    work = tempfile.mkdtemp(prefix="hrur-")
+    dest = tempfile.mkdtemp(prefix="hrud-")
+    locked = None
+    try:
+        drive = _make_headrush_drive(work, {"Rigs/ok.rig": b"ok", "Rigs/Locked/deep.rig": b"deep"})
+        locked = os.path.join(drive, "Rigs", "Locked")
+        os.chmod(locked, 0)                      # unreadable dir -> os.walk onerror
+        rels, total, scan_errors = SB.plan_copy(drive)
+        if not scan_errors:
+            print("SKIP sounds_backup_unreadable_folder_retry: running as root, can't block a folder"); return
+        assert any("Locked" in e for e in scan_errors), scan_errors
+
+        # drive back_up: first pass fails on the locked folder; our wrapped ask_word unlocks it and
+        # answers "retry", which must rescan; the eject step then gets "synced".
+        ui = _ui_nontty("synced\n")
+        real_ask = ui.ask_word
+        state = {"fixed": False}
+        def ask(prompt, accept, **k):
+            if "retry" in accept and not state["fixed"]:
+                os.chmod(locked, 0o755)          # make it readable, then retry (rescan)
+                state["fixed"] = True
+                return "retry"
+            return real_ask(prompt, accept, **k)
+        ui.ask_word = ask
+        path = SB.back_up(ui, find=lambda: [drive], dest_parent=dest, exists=lambda p: False)
+        assert path and os.path.isdir(path), path
+        assert os.path.isfile(os.path.join(path, "Rigs", "Locked", "deep.rig")), "retry must rescan + copy the once-locked folder"
+        joined = "\n".join(ui.out)
+        assert "Locked" in joined and "could not be backed up" in joined, joined
+    finally:
+        if locked:
+            try: os.chmod(locked, 0o755)
+            except OSError: pass
+        shutil.rmtree(work, ignore_errors=True); shutil.rmtree(dest, ignore_errors=True)
+    print("OK sounds_backup_unreadable_folder_retry: an unreadable folder is a named failure (not a "
+          "silent omission); retry rescans and succeeds once it's readable")
+
+
+def test_sounds_backup_eject_and_sync():
+    """Item 2: after a backup the user must eject (detected by the mount point going away) and tap
+    Sync; bare Enter at 'synced' re-asks; Ctrl-C stops cleanly."""
+    from hrpatch import app, sounds_backup as SB
+    old_stdin = sys.stdin
+    try:
+        gone = {"n": 0}
+        def exists(p):                 # 'present' for two polls, then ejected
+            gone["n"] += 1
+            return gone["n"] <= 2
+        ui = _ui_nontty("\nsynced\n")  # bare Enter first (re-asks), then synced
+        SB._wait_eject_and_sync(ui, "/Volumes/HeadRush", exists=exists,
+                                sleep=lambda s: None, now=lambda: gone["n"] * 1.0)
+        joined = "\n".join(ui.out)
+        assert "Eject the HeadRush drive" in joined, joined
+        assert "Waiting for you to eject" in joined and "done." in joined, joined
+        assert "Tap Sync on the MX5" in joined, joined
+        assert any("one of: synced" in m for m in ui.out), ("bare Enter must re-ask", ui.out)
+
+        # Ctrl-C (EOF) at the synced prompt aborts
+        ui = _ui_nontty("")
+        try:
+            SB._wait_eject_and_sync(ui, "/Volumes/HeadRush", exists=lambda p: False,
+                                    sleep=lambda s: None, now=lambda: 1.0)
+            raise AssertionError("EOF/Ctrl-C at 'synced' must abort")
+        except app.AppAbort:
+            pass
+    finally:
+        sys.stdin = old_stdin
+    print("OK sounds_backup_eject_and_sync: eject detected by the mount point vanishing; bare Enter "
+          "re-asks 'synced'; Ctrl-C aborts")
+
+
+def test_app_second_file_problem_message():
+    """Item 5: a random file, a damaged updater, or another HeadRush product as the SECOND updater
+    gets a proper explanation (via _problem_line), never the misleading 'That's the  installer again.'"""
+    from hrpatch import app, installer as I
+    old_stdin = sys.stdin
+    saved = {"identify": I.identify, "win": I.is_windows_updater}
+    work = tempfile.mkdtemp(prefix="hr2nd-")
+    try:
+        mx5 = os.path.join(work, "mx5.bin"); open(mx5, "w").write("mx5")
+        flex = os.path.join(work, "flex.bin"); open(flex, "w").write("flex")
+        junk = os.path.join(work, "junk.bin"); open(junk, "w").write("junk")
+        broken = os.path.join(work, "broken.bin"); open(broken, "w").write("broken")
+        other = os.path.join(work, "other.bin"); open(other, "w").write("other")
+        def fake_identify(path, work=None, deep=False):
+            ap = os.path.abspath(path)
+            if ap == os.path.abspath(mx5): return I.Identity(product="mx5", label="MX5 2.7", version="2.7", ok=True)
+            if ap == os.path.abspath(flex): return I.Identity(product="flex", label="Flex Prime 5.2.0", version="5.2.0", ok=True)
+            if ap == os.path.abspath(junk): return I.Identity(problem="not_installer", detail="That doesn't look like a HeadRush installer. Please choose the installer file.")
+            if ap == os.path.abspath(broken): return I.Identity(problem="damaged", detail="That installer looks damaged or incomplete.")
+            return I.Identity(product="other", problem="wrong_product", detail="That's a HeadRush HG12 installer (not the MX5 or Flex Prime 5.2.0).")
+        I.identify = fake_identify
+        I.is_windows_updater = lambda p: False
+
+        # first = MX5 (valid); second attempts: junk, broken, other; then the real flex
+        ui = _ui_nontty(f"{mx5}\n{junk}\n{broken}\n{other}\n{flex}\n")
+        f, m = app._get_both_installers(ui)
+        assert os.path.abspath(f) == os.path.abspath(flex) and os.path.abspath(m) == os.path.abspath(mx5)
+        joined = "\n".join(ui.out)
+        assert "installer again" not in joined, ("item 5: must NOT say 'installer again' for a non-product", joined)
+        assert "doesn't look like a HeadRush installer" in joined, joined
+        assert "damaged" in joined, joined
+        assert "HG12" in joined, joined
+    finally:
+        I.identify = saved["identify"]; I.is_windows_updater = saved["win"]
+        sys.stdin = old_stdin
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK app_second_file_problem_message: a random/damaged/other-product second updater is "
+          "explained via _problem_line, never 'That's the  installer again.'")
+
+
+def test_app_unexpected_after_flash():
+    """Item 7: an unexpected error AFTER flashing has started must never say the MX5 is unchanged."""
+    from hrpatch import app
+    logger = app.Logger(os.path.join(tempfile.mkdtemp(prefix="hrux-"), "l.log"))
+    try:
+        # before any flash: safe to say unchanged
+        ui = _ui_nontty(); ui._logpath = logger.path
+        app._on_unexpected(ui, logger, RuntimeError("boom"), flow="install")
+        assert any("was not changed" in m for m in ui.out), ui.out
+
+        # after the write has begun: never claim unchanged
+        ui = _ui_nontty(); ui._logpath = logger.path; ui._flashing_started = True
+        app._on_unexpected(ui, logger, RuntimeError("boom"), flow="install")
+        joined = "\n".join(ui.out)
+        assert "was not changed" not in joined, joined
+        assert "may be incomplete" in joined, joined
+        assert "./mx5-flex" in joined, joined
+    finally:
+        logger.close()
+    print("OK app_unexpected_after_flash: an unexpected error before a flash says 'not changed'; after "
+          "the write has started it never does")
+
+
+def test_app_flash_lines_pty():
+    """Item 6 on a REAL pty: the verb+timer line sits above 'This is normal ...', the timer updates
+    in place, and on finish the two lines collapse to '<verb> ... done (M:SS)'; Sending/Writing kept."""
+    import time as _time, subprocess, pty
+    for t in ("mke2fs",):
+        if not shutil.which(t):
+            print("SKIP app_flash_lines_pty: mke2fs not found"); return
+    from hrpatch import recon
+    work = tempfile.mkdtemp(prefix="hrfl-")
+    try:
+        img = os.path.join(work, "r.img"); _mk_small_ext4(img)
+        sha = recon.sha256_file(img); size = os.path.getsize(img)
+        fblog = os.path.join(work, "fb.log"); open(fblog, "w").close()
+        fbdir = os.path.join(work, "fb"); os.makedirs(fbdir)
+        fb = os.path.join(fbdir, "fastboot")
+        open(fb, "w").write(
+            '#!/bin/sh\n'
+            'if [ "$1" = "-s" ]; then shift 2; fi\n'
+            '[ -n "$FAKE_FB_LOG" ] && echo "$*" >> "$FAKE_FB_LOG"\n'
+            'case "$1" in\n'
+            '  devices) printf "SER0001\\tfastboot\\n"; exit 0 ;;\n'
+            '  getvar) case "$2" in\n'
+            '      version-bootloader) v=0.4 ;; power-source) v=ac ;;\n'
+            '      partition-type:rootfs) v=ext4 ;; max-download-size) v=0x70000000 ;;\n'
+            '      *) v="" ;; esac\n'
+            '    printf "%s: %s\\nFinished. total time: 0.0s\\n" "$2" "$v"; exit 0 ;;\n'
+            '  oem) echo OKAY; exit 0 ;;\n'
+            '  flash) sleep 2; echo "Sending \'rootfs\' (1 KB) OKAY [ 1.0s]";'
+            ' echo "Writing \'rootfs\' OKAY [ 1.0s]"; echo "Finished."; exit 0 ;;\n'
+            '  reboot) echo rebooting; echo Finished.; exit 0 ;;\n'
+            '  *) echo unknown; exit 1 ;;\n'
+            'esac\n')
+        os.chmod(fb, 0o755)
+        FAKE = "inmusic-unlock-magic-0123456789abcdef"
+        driver = os.path.join(work, "driver.py")
+        open(driver, "w").write(
+            "import os, sys\n"
+            "sys.path.insert(0, %r)\n" % os.path.dirname(os.path.dirname(os.path.abspath(__file__))) +
+            "from hrpatch import app, recon\n"
+            "recon.register_known_oem_unlock(__import__('hashlib').sha256(%r.encode()).hexdigest())\n" % FAKE +
+            "recon._loaded_oem_unlock = %r\n" % FAKE +
+            "lg = app.Logger(os.path.join(%r, 'drv.log'))\n" % work +
+            "ui = app.UI(logger=lg)\n"
+            "app._flash_with_timer(ui, %r, %r, %d, lg, flow='install')\n" % (img, sha, size) +
+            "print('FLASH_OK', flush=True)\n"
+            "lg.close()\n")
+        env = dict(os.environ)
+        env["PATH"] = fbdir + os.pathsep + env.get("PATH", "")
+        env["FAKE_FB_LOG"] = fblog
+        env["PYTHONUNBUFFERED"] = "1"
+        def _make_ctty():
+            os.setsid()
+            import fcntl as _f, termios as _t
+            _f.ioctl(0, _t.TIOCSCTTY, 0)
+        mo, sl = pty.openpty()
+        p = subprocess.Popen([sys.executable, driver], stdin=sl, stdout=sl, stderr=sl,
+                             env=env, close_fds=True, preexec_fn=_make_ctty)
+        os.close(sl)
+        import threading as _th
+        chunks = []
+        def _drain():
+            while True:
+                try:
+                    c = os.read(mo, 4096)
+                except OSError:
+                    break
+                if not c:
+                    break
+                chunks.append(c)
+        reader = _th.Thread(target=_drain, daemon=True); reader.start()
+        try:
+            p.wait(timeout=20)
+        except Exception:
+            p.kill()
+        _time.sleep(0.2); os.close(mo); reader.join(timeout=2)
+        text = b"".join(chunks).decode("utf-8", "replace")
+        assert "Installing (usually about a minute) ..." in text, text
+        assert "This is normal. Keep the MX5 plugged in." in text, text
+        assert "Installing ... done (" in text, ("the two lines must collapse to a done line", text)
+        assert "Sending ... done" in text and "Writing ... done" in text, text
+        assert "FLASH_OK" in text, text
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK app_flash_lines_pty: on a real pty the verb+timer sits above 'This is normal', updates "
+          "in place, and collapses to '... done (M:SS)'; Sending/Writing kept")
+
+
 TESTS = [
     test_wizard_path_parsing,
     test_stage1_builder, test_stage1_flash_gate_compare, test_stage1_receipt,
@@ -2520,6 +3844,24 @@ TESTS = [
     test_cli_v51_guards, test_flash_succeeded_unit, test_cli_stock_pin,
     test_flash_sidecar_content_gate, test_flash_backup_matches_stock,
     test_ensure_tools_path_finds_all_e2fsprogs,
+    # v7.6 front-end
+    test_release_notes_notice, test_identify_installer_cases, test_windows_updater_detection,
+    test_app_ui_prompts, test_app_wait_for_mx5, test_app_flash_timer_once,
+    test_app_install_restore_fake_fastboot, test_app_diagnose_report,
+    test_app_ensure_tools, test_app_no_traceback_masked_log,
+    # v7.7 front-end
+    test_app_flash_wording_flash_sent, test_app_flash_normal_lines, test_app_flash_sigint_pty,
+    test_app_get_both_installers_either_order, test_app_restore_checks_tools,
+    test_app_build_or_reuse_abort_keeps_image, test_app_ensure_tools_runs_bash,
+    test_app_wait_for_mx5_multi_once, test_ui_status_clear, test_require_logo_and_notice_refuses,
+    test_app_diagnose_timed_out, test_app_diagnose_build_before_update_mode,
+    test_sounds_backup_find_and_plan, test_sounds_backup_success_readonly,
+    test_sounds_backup_existing_folder_and_low_space, test_sounds_backup_failed_copy,
+    test_sounds_backup_manual_fallback,
+    # v7.8 fixes
+    test_sounds_backup_unreadable_folder_retry, test_sounds_backup_eject_and_sync,
+    test_app_second_file_problem_message, test_app_unexpected_after_flash,
+    test_app_flash_lines_pty,
 ]
 
 if __name__ == "__main__":

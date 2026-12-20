@@ -33,7 +33,7 @@ diagnostic image back (its read-only backup gadget exposes /var/log/journal on t
 partition). See docs.
 """
 from __future__ import annotations
-import os, re, subprocess, hashlib
+import os, re, subprocess, hashlib, tempfile
 from . import slim, hybrid, neutralize, backup, stage0
 
 ASSETS = os.path.join(os.path.dirname(__file__), "assets")
@@ -41,6 +41,20 @@ ASSETS = os.path.join(os.path.dirname(__file__), "assets")
 # the official Flex Prime 5.2.0 rootfs (carved from the official installer) — the baseline the
 # flash gate rebuilds the reference from. (Matches the Stage 1 groundwork report.)
 KNOWN_FLEX_ROOTFS_SHA256 = "4190eafbbdbc7b72cd2e013a927c474ae2324b380bd7909a6dc16c26bebbafa7"
+
+# Accepted Flex-rootfs hashes for INSTALLER IDENTIFICATION ONLY (the friendly "Flex Prime
+# 5.2.0 - OK" label). Starts with the one pinned value; AUGMENTABLE so tests can register a
+# synthetic installer's hash. This does NOT relax the flash gate: build.assert_stage1_matches_reference
+# still requires the exact KNOWN_FLEX_ROOTFS_SHA256, so identification is cosmetic, never a trust path.
+_ACCEPTED_FLEX_ROOTFS_SHA256 = {KNOWN_FLEX_ROOTFS_SHA256}
+
+def register_known_flex_rootfs(sha256: str) -> None:
+    """Add a Flex-rootfs SHA-256 that installer identification will label 'Flex Prime 5.2.0'
+    (tests / an independently verified release). Identification only — not a flash trust anchor."""
+    _ACCEPTED_FLEX_ROOTFS_SHA256.add((sha256 or "").lower())
+
+def is_known_flex_rootfs(sha256: str) -> bool:
+    return (sha256 or "").lower() in {h.lower() for h in _ACCEPTED_FLEX_ROOTFS_SHA256}
 
 # --- usb.img cap --------------------------------------------------------------------
 CREATE_USB_IMG = "/usr/Evil/Scripts/create_usb_img"
@@ -482,13 +496,20 @@ def build_id_for(mode: str, flex_rootfs_sha: str) -> str:
     return f"{mode}-" + hashlib.sha256(f"{mode}:{flex_rootfs_sha}".encode()).hexdigest()[:12]
 
 
-# ---------------------------------------------------------------- optional boot/lock logo swap
+# ---------------------------------------------------------------- lock-screen logo swap
 # The MX5's power-on splash is on the stock `splash`/`recoverysplash` PARTITIONS, drawn by the
 # bootloader — those are NEVER touched (not in the rootfs). The ONLY logo that lives in the rootfs
-# is the Flex lock-screen logo below. Swapping it is an OPT-IN, enumerated Stage 1 change that the
-# flash gate accounts for (the reference is rebuilt with the SAME swap, so the trees still match).
-# The replacement is a file BUNDLED IN THE TOOLKIT (not user-supplied firmware), like the injected
-# boot script — so a sidecar that merely claims the swap can only pull in a known toolkit asset.
+# is the Flex lock-screen logo below. Swapping it is an enumerated Stage 1 change (always included
+# as of v7.7) that the flash gate accounts for (the reference is rebuilt with the SAME swap, so the
+# trees still match). The replacement is a file BUNDLED IN THE TOOLKIT (not user-supplied firmware),
+# like the injected boot script — so a sidecar that merely claims the swap can only pull in a known
+# toolkit asset.
+#
+# IMPORTANT (v7.7 item 19): swapping this rootfs file does NOT guarantee the picture a user sees on
+# the device changes. Flex copies LockScreenLogo.png out to the HeadRush USB drive only on its very
+# FIRST start; an MX5 that already has Flex files on its drive keeps whatever picture is there. We
+# do NOT force the drive copy (a user may have put their own art there). To change the picture on
+# such a unit, the user replaces LockScreenLogo.png on the HeadRush drive via USB Transfer.
 LOGO_PATH = "/usr/Evil/Resources/LockScreenLogo.png"
 LOGO_ASSET = "mx5-flex-logo.png"
 
@@ -522,6 +543,78 @@ def assert_logo_swapped(img: str, logo_png: str | None = None):
         raise RuntimeError(f"logo swap: {LOGO_PATH} content {got[:16]}… != expected {want[:16]}….")
 
 
+# The rootfs release notes carry a short, mandatory "this is unofficial firmware" notice, so anyone
+# reading them on the device knows the build is not HeadRush's. Like the logo swap, this is an
+# enumerated Stage 1 change the flash gate accounts for (the reference is rebuilt with the SAME
+# injection, so the trees still match). The HeadRush text underneath is left exactly as shipped; the
+# only change is the notice prepended below the version-marker first line, blank-separated from a `---`
+# divider. The transform is deterministic, so cached/finished images without it never match the gate.
+RELNOTES_PATH = "/usr/Evil/ReleaseNotes/5.2.0.md"
+RELNOTES_NOTICE = (
+    "### This MX5 is running MX5-flex, an UNOFFICIAL firmware\n"
+    "This pedal has been modified to run Flex Prime 5.2.0. It is not made or\n"
+    "supported by HeadRush. For help, or to go back to the original MX5 firmware:\n"
+    "**github.com/japes98/mx5-flex**\n"
+)
+_RELNOTES_VERSION_RE = re.compile(rb"^Firmware v\d")
+
+
+def _relnotes_block() -> bytes:
+    # blank line, the notice, blank line, then the `---` divider.
+    return b"\n" + RELNOTES_NOTICE.encode() + b"\n---\n"
+
+
+def compose_release_notes(official: bytes) -> bytes:
+    """official + exactly the unofficial notice. Keeps a version-marker first line first if present,
+    with a blank-line-separated `---` divider between the notice and the HeadRush body."""
+    notice = RELNOTES_NOTICE.encode()
+    if notice in official:
+        raise RuntimeError("release-notes notice: the official text already contains the notice — refusing.")
+    block = _relnotes_block()
+    nl = official.find(b"\n")
+    if nl != -1 and _RELNOTES_VERSION_RE.match(official):
+        return official[:nl + 1] + block + official[nl + 1:]
+    return notice + b"\n---\n\n" + official
+
+
+def inject_release_notes_notice(img: str, report: dict):
+    """Prepend the unofficial-firmware notice to the rootfs release notes, in place via debugfs."""
+    official = backup._dump_bytes(img, RELNOTES_PATH)
+    if not official.strip():
+        raise RuntimeError(f"release-notes notice: {RELNOTES_PATH} not present in the Flex rootfs — refusing.")
+    modified = compose_release_notes(official)
+    fd, tmp = tempfile.mkstemp(prefix="hrrelnotes-"); os.close(fd)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(modified)
+        slim._run_debugfs_script(img, [
+            f'rm "{RELNOTES_PATH}"', f'write {tmp} "{RELNOTES_PATH}"',
+            f'sif "{RELNOTES_PATH}" mode 0100644', f'sif "{RELNOTES_PATH}" uid 0',
+            f'sif "{RELNOTES_PATH}" gid 0'])
+    finally:
+        try: os.unlink(tmp)
+        except OSError: pass
+    report.setdefault("changes", []).append(f"release notes: {RELNOTES_PATH} <- unofficial notice prepended")
+
+
+def assert_release_notes_notice(img: str):
+    """The on-image release notes must equal the official text with EXACTLY the unofficial notice
+    prepended (one copy, correctly placed). Any other diff is caught by the reference-rebuild gate."""
+    data = backup._dump_bytes(img, RELNOTES_PATH)
+    notice = RELNOTES_NOTICE.encode()
+    if data.count(notice) != 1:
+        raise RuntimeError(
+            f"release-notes notice: expected exactly one copy of the unofficial notice in {RELNOTES_PATH}.")
+    block = _relnotes_block()
+    nl = data.find(b"\n")
+    if nl != -1 and _RELNOTES_VERSION_RE.match(data):
+        if data[nl + 1: nl + 1 + len(block)] != block:
+            raise RuntimeError(
+                f"release-notes notice: the notice is not correctly placed after the version line in {RELNOTES_PATH}.")
+    elif not data.startswith(notice):
+        raise RuntimeError(f"release-notes notice: {RELNOTES_PATH} does not begin with the unofficial notice.")
+
+
 def apply_stage1(img: str, data_mp: str, mode: str, flex_rootfs_sha: str,
                  report: dict | None = None, swap_logo: bool = False,
                  logo_png: str | None = None) -> dict:
@@ -529,7 +622,8 @@ def apply_stage1(img: str, data_mp: str, mode: str, flex_rootfs_sha: str,
     (diagnostic or live) to the slimmed+neutralised+isolated+feature-stripped base IN PLACE. The
     caller runs e2fsck afterwards and then the asserts. Returns the report.
 
-    swap_logo (opt-in): also replace the rootfs lock-screen logo with the bundled mx5-flex PNG."""
+    swap_logo: also replace the rootfs lock-screen logo with the bundled mx5-flex PNG and inject the
+    release-notes notice (always True for an mx5-flex build as of v7.7; see item 19 note above)."""
     if mode not in MODES:
         raise ValueError(f"unknown Stage 1 mode {mode!r} (expected one of {MODES})")
     report = report if report is not None else {}
@@ -544,7 +638,9 @@ def apply_stage1(img: str, data_mp: str, mode: str, flex_rootfs_sha: str,
         install_live(img, report)
     if swap_logo:
         swap_lockscreen_logo(img, report, logo_png)
+        inject_release_notes_notice(img, report)
     report["logo_swapped"] = bool(swap_logo)
+    report["relnotes_notice"] = bool(swap_logo)
     return report
 
 
@@ -558,6 +654,7 @@ def assert_stage1(img: str, mode: str, swap_logo: bool = False, logo_png: str | 
     assert_stage1_scripts_stock(img, mode)
     if swap_logo:
         assert_logo_swapped(img, logo_png)
+        assert_release_notes_notice(img)
     if mode == "diag":
         assert_diagnostic(img)
     else:

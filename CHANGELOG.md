@@ -3,6 +3,155 @@
 Unofficial. Tested on one HeadRush MX5. Nothing is flashed, pushed or published by
 the toolkit — you do those steps yourself.
 
+## v7.8 — a trustworthy backup and clearer flashing
+
+Built on v7.7, which was **confirmed on the real MX5** (2026-12-20): a backup was
+made over USB Transfer, the firmware installed, and a restore put the originals
+back — all on the device. The firmware contents, flash gate, hash pins, fastboot
+allow-list, unlock-code handling and the final pre-write SHA-256 check are
+**unchanged** from v7.7, so what gets written to the device is the same proven image.
+
+**Changed in v7.8, verified in software only (not re-run on hardware):**
+
+- **An incomplete backup can no longer report success.** `plan_copy` now walks the
+  drive with an `onerror` hook, so an unreadable folder or file is a **named failure**
+  instead of being silently skipped. (Before, making Rigs unreadable copied 1382 of
+  1761 files and still said "done".) The final backup name is given only when the whole
+  scan **and** every file succeeds; otherwise the failures are named, the half-finished
+  folder is removed, and you can retry (which rescans the drive) or skip
+  (`test_sounds_backup_unreadable_folder_retry`).
+- **It stops after the backup so you don't miss the eject step.** After every backup
+  attempt that found a drive — saved, failed or skipped — the tool now waits: it asks
+  you to eject the HeadRush drive (detected by the mount point going away), then to tap
+  **Sync** on the MX5 and type "synced" before it goes on. A bare Enter re-asks; Ctrl-C
+  stops cleanly (`test_sounds_backup_eject_and_sync`).
+- **"Tap Sync" wording everywhere,** replacing "close USB Transfer on the MX5", in the
+  by-hand steps, the restore ending and the README's "Putting your backup back".
+- **Progress while verifying the copy:** "Checking the copy ... 412 of 1761".
+- **A wrong or damaged second updater is explained,** via the same `_problem_line`
+  used for the first file, instead of the misleading "That's the  installer again."
+  (`test_app_second_file_problem_message`).
+- **Clearer flashing lines.** The verb and timer ("Installing (usually about a minute)
+  ... 0:45", or "Restoring ...") now sit **above** "This is normal. Keep the MX5
+  plugged in." and update in place, collapsing to "Installing ... done (1:01)" on
+  finish; "Sending ... done" and "Writing ... done" are kept
+  (`test_app_flash_lines_pty`).
+- **The Ctrl-C handler is write-safe.** The SIGINT handler now only sets a flag; the
+  "please wait" reminder is printed from the main loop, so a print can never raise
+  mid-handler and wrongly report "not changed" during a write. `_on_unexpected` never
+  says "not changed" once flashing has started
+  (`test_app_unexpected_after_flash`).
+- **The suite passes on a Mac.** `test_app_flash_sigint_pty` kept a terminal reader
+  going between Ctrl-Cs (on macOS a second Ctrl-C discards unread output, which made
+  the test — not the feature — fail). Zero-skip suite grows to **71**.
+- **Docs:** the README no longer says "the two use different formats"; it explains that
+  old MX5 rigs and presets stay hidden in Flex Prime because it keeps its files in a
+  separate place, and come back on restore; the backup step mentions ejecting the drive
+  and tapping Sync.
+
+## v7.7 — safer flashing, a real backup, a finished look
+
+Built on v7.6, which was **confirmed on the real MX5** (2026-12-20): installed with
+`./mx5-flex` in a single flash, the unit boots into Flex Prime, and its rigs, drums
+and the practice song work. The firmware changes, flash gate, hash pins, fastboot
+allow-list, unlock-code handling and the final pre-write SHA-256 check are unchanged.
+
+**Proven on the real MX5 (carried over from v7.6):** the live 448 MiB image builds,
+passes the gate, installs in one flash, and runs. v7.7 does not change what gets
+written to the device, so the on-device result stands.
+
+**Changed in v7.7, verified in software only (not re-run on hardware):**
+
+- **A Ctrl-C can no longer interrupt the write.** The `fastboot flash` step runs in
+  its own session (`start_new_session`), and a SIGINT handler now covers the whole
+  flash, so repeated Ctrl-C only prints "please wait" and the write runs to
+  completion. Tested with a **real pty**: two Ctrl-Cs during a slow fake write, and
+  the fake fastboot still finishes and the reboot is sent (`test_app_flash_sigint_pty`).
+- **Honest wording after a failed flash.** Once `flash` has been sent, a failure or
+  timeout never says "unchanged" — it says the firmware may be incomplete and to run
+  it again while the MX5 stays in update mode. "Unchanged" is said only when the
+  failure came **before** `flash` was sent (`test_app_flash_wording_flash_sent`).
+- **Restore now checks the tools like install does** (previously it could wait forever
+  with no fastboot), and the Ctrl-C-at-the-reuse-prompt bug that could delete a finished
+  image and rebuild it is fixed (`test_app_restore_checks_tools`,
+  `test_app_build_or_reuse_abort_keeps_image`).
+- **Tool install runs under bash** (the setup script uses `set -o pipefail`, which
+  fails under dash) and no longer draws a timer over a sudo password prompt
+  (`test_app_ensure_tools_runs_bash`).
+- **A real, read-only backup.** The backup step now copies your rigs, presets and
+  other files off the MX5 for you — recognising the HeadRush drive by name **and** its
+  Rigs/Blocks/Setlists folders, checking free space, copying to a temporary folder and
+  renaming it only after every file's contents are verified, never overwriting an
+  existing backup, and naming any file that fails. It only ever **reads** the MX5
+  drive. No drive (or WSL) falls back to by-hand steps. New module
+  `hrpatch/sounds_backup.py`; tests cover success-and-read-only, an existing folder, low
+  space, a failed copy, and the manual fallback.
+- **Diagnose:** waits up to **five minutes** for the report (the probe can poll for a
+  late device for ~3 minutes), says "the check didn't finish" instead of four false
+  "not found" lines when it reads a placeholder, and **builds the install image before**
+  asking you to re-enter update mode (`test_app_diagnose_timed_out`,
+  `test_app_diagnose_build_before_update_mode`).
+- **Updaters accepted in either order,** recognised by content, with "Checking the
+  file ..." shown while it reads (Flex takes a few silent seconds)
+  (`test_app_get_both_installers_either_order`).
+- **Finished look across install, restore and diagnose:** the ASCII banner, a short
+  intro, bold step headings, and green for OK/done/found, red for errors — with the
+  words still carrying the meaning when there's no colour, and **no** styling in logs,
+  when piped, or when `NO_COLOR` is set. Flashing shows "Installing (usually about a
+  minute) ..." and "This is normal. Keep the MX5 plugged in.", and after two minutes
+  "Taking longer than usual, but still working. Don't unplug." Fixed a status-line bug
+  that printed "found." far to the right, and the "more than one device" message now
+  prints once per state instead of every two seconds (`test_app_flash_normal_lines`,
+  `test_ui_status_clear`, `test_app_wait_for_mx5_multi_once`).
+- **Logo + notice are mandatory, not optional.** `build-stage1` and the wizard always
+  include them, and `verify-stage1` and `flash-rootfs` now **refuse** a Stage 1 image
+  without them, whatever the sidecar says (`test_require_logo_and_notice_refuses`).
+  Note: swapping the rootfs logo does not force the picture on an MX5 that already has
+  Flex files — Flex copies it to the drive only on its first start — so the README and
+  comments now explain how to change it by hand (replace `LockScreenLogo.png` on the
+  HeadRush drive; ours is a 500 × 288 PNG).
+- **Docs:** README install + backup steps updated, with "your old MX5 rigs don't show
+  in Flex Prime but come back when you restore" and a "Putting your backup back"
+  section; `docs/GATES.md` now records the 448 MiB image as confirmed on the device.
+- **Tests:** zero-skip suite grows to 66, adding coverage for every change above. The
+  `LICENSE` file is left out of the release zip (the repo carries the official GPL-3.0;
+  our copy differed slightly).
+
+## v7.6 — the usability release
+- **One command: `./mx5-flex`.** A plain-language front-end anyone can use —
+  `./mx5-flex` to install, `./mx5-flex restore` to go back to stock, `./mx5-flex
+  diagnose` to check the hardware first. A four-answer install flow (two installers,
+  back-up done/skip, FLASH) with a single flash, plain screens, live elapsed timers,
+  and friendly errors. The low-level `python3 -m hrpatch …` commands still work
+  unchanged underneath. New modules `hrpatch/app.py` and `hrpatch/diagnose.py`.
+- **Installers identified by their contents, never their filename.** The tool reads
+  each updater, names it ("Flex Prime 5.2.0 - OK"), and catches a swapped pair, the
+  same file twice, the wrong product, the wrong version, or a damaged download — and
+  re-asks. Everyone is steered to the **Mac `.zip`** of both updaters (it only reads
+  them, so the Mac version works on any computer). The **Windows** updaters work too
+  (identical firmware) but need **7-Zip**; `Win.exe` and `Win.exe.zip` are both
+  accepted, and a Windows updater with no 7-Zip is detected up front with a clear
+  message instead of a cryptic failure.
+- **Safe prompts.** Typed-ahead is flushed before each prompt on a terminal (never on
+  a pipe), a bare Enter never confirms or quits, and the install still requires you to
+  type **FLASH**. Device polling explains the macOS "same serial twice" USB glitch
+  (keep waiting) and "two different devices" (connect only the MX5), and never prints a
+  serial. A Ctrl-C during the actual write is ignored so the flash can't be interrupted
+  mid-way; any other stop prints the exact resume command.
+- **No tracebacks on screen.** Errors are one plain sentence plus whether the MX5 was
+  written and what to do next; the full detail (including raw fastboot output) goes to a
+  log file whose path is printed, with the unlock code and device serial masked.
+- **Branding, always on.** The lock-screen logo is swapped for the new MX5-FLEX logo,
+  and the on-device release notes get an "unofficial firmware" notice prepended (the
+  HeadRush text underneath is unchanged). Both are enumerated Stage 1 changes the flash
+  gate rebuilds and proves, so a cached image without them is never reused. New tests
+  `test_release_notes_notice`, `test_identify_installer_cases`,
+  `test_windows_updater_detection`, and the `test_app_*` front-end suite (install and
+  restore flash exactly once against a fake fastboot; diagnose report pass/fail/
+  unreadable; prompts; device cases; masked logs). Suite is zero-skip.
+- **Licence is now GPL-3.0.** README rewritten for ordinary users, with an "Adding your
+  own sounds" guide. `push-to-github.sh` removed.
+
 ## v7.5
 - **The fastboot unlock code is no longer stored in this repo.** Only its SHA-256 is
   pinned. At flash time the code is read from your own MX5 installer (the one you pass

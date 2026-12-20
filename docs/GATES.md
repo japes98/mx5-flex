@@ -71,12 +71,11 @@ stock rootfs (rootfs only, rebuilt from your installer). Stock update images car
 bootloader; maskrom is **not** demonstrated on these boards, so don't rely on it.
 
 ## What has and hasn't been proven on hardware
-The hybrid **boots and runs** on the one tested MX5 (confirmed 2026-12-20), and the
-read-only imaging/backup mode has been run on it too. The current **448 MiB** build
-grew from the 300 MiB image that first booted, and the boot path reads the filesystem
-rather than a fixed size, so it is expected to boot the same way — but the 448 MiB
-image has **not yet been separately confirmed on the device**. Everything is still
-**unofficial and proven on exactly one unit**.
+The hybrid **boots and runs** on the one tested MX5, and the read-only imaging/backup
+mode has been run on it too. The current **448 MiB** live build **is confirmed on the
+device**: it was installed with `./mx5-flex` on the tested MX5 (2026-12-20) in a single
+flash, the unit boots into Flex Prime, and its rigs, drums and the practice song work.
+Everything is still **unofficial and proven on exactly one unit**.
 
 ## ext4 baseline note (hybrid vs. backup)
 Two different images, two correct baselines:
