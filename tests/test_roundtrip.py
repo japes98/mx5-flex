@@ -3007,8 +3007,7 @@ def test_app_flash_wording_flash_sent():
 
 
 def test_app_flash_normal_lines():
-    """Item 14: while flashing, show the 'usually about a minute' line and 'This is normal. Keep the
-    MX5 plugged in.'; restore says 'Restoring'; a slow flash adds the 'Taking longer than usual' line."""
+    """Item 14: while flashing, show one line saying it usually takes about a minute; restore says 'Restoring'; a slow flash adds the 'Taking longer than usual' line."""
     import time as _time
     for t in ("mke2fs",):
         if not shutil.which(t):
@@ -3035,12 +3034,12 @@ def test_app_flash_normal_lines():
         ui = _ui_nontty()
         app._flash_with_timer(ui, img, sha, size, logger, flow="install")
         joined = "\n".join(ui.out)
-        assert "Installing (usually about a minute) ..." in joined, joined
-        assert "This is normal. Keep the MX5 plugged in." in joined, joined
+        assert "Installing ... (usually takes about a minute)" in joined, joined
+        assert "This is normal" not in joined, joined
 
         ui = _ui_nontty()
         app._flash_with_timer(ui, img, sha, size, logger, flow="restore")
-        assert "Restoring (usually about a minute) ..." in "\n".join(ui.out)
+        assert "Restoring ... (usually takes about a minute)" in "\n".join(ui.out)
 
         # slow flash: a stub that sleeps, plus a clock that reports >120 s so the loop prints the
         # 'Taking longer than usual' line (it runs on the main thread, so the SIGINT guard is safe).
@@ -3064,7 +3063,7 @@ def test_app_flash_normal_lines():
         recon._ACCEPTED_OEM_UNLOCK_SHA256.clear(); recon._ACCEPTED_OEM_UNLOCK_SHA256.update(saved_pins)
         recon.clear_oem_unlock()
         shutil.rmtree(work, ignore_errors=True)
-    print("OK app_flash_normal_lines: 'usually about a minute' + 'This is normal' shown; restore says "
+    print("OK app_flash_normal_lines: one 'usually takes about a minute' line shown; restore says "
           "'Restoring'; a slow flash adds 'Taking longer than usual'")
 
 
@@ -3736,8 +3735,8 @@ def test_app_unexpected_after_flash():
 
 
 def test_app_flash_lines_pty():
-    """Item 6 on a REAL pty: the verb+timer line sits above 'This is normal ...', the timer updates
-    in place, and on finish the two lines collapse to '<verb> ... done (M:SS)'; Sending/Writing kept."""
+    """Item 6 on a REAL pty: one verb+timer line updates in place,
+    and on finish it becomes '<verb> ... done (M:SS)'; Sending/Writing kept."""
     import time as _time, subprocess, pty
     for t in ("mke2fs",):
         if not shutil.which(t):
@@ -3811,15 +3810,15 @@ def test_app_flash_lines_pty():
             p.kill()
         _time.sleep(0.2); os.close(mo); reader.join(timeout=2)
         text = b"".join(chunks).decode("utf-8", "replace")
-        assert "Installing (usually about a minute) ..." in text, text
-        assert "This is normal. Keep the MX5 plugged in." in text, text
-        assert "Installing ... done (" in text, ("the two lines must collapse to a done line", text)
+        assert __import__("re").search(r"Installing \.\.\. \d:\d\d \(usually takes about a minute\)", text), text
+        assert "This is normal" not in text, text
+        assert "Installing ... done (" in text, ("the live line must become a done line", text)
         assert "Sending ... done" in text and "Writing ... done" in text, text
         assert "FLASH_OK" in text, text
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print("OK app_flash_lines_pty: on a real pty the verb+timer sits above 'This is normal', updates "
-          "in place, and collapses to '... done (M:SS)'; Sending/Writing kept")
+    print("OK app_flash_lines_pty: on a real pty the verb+timer updates "
+          "in place and becomes '... done (M:SS)'; Sending/Writing kept")
 
 
 TESTS = [

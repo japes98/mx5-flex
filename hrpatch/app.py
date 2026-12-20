@@ -535,22 +535,19 @@ def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
     # Once the write is under way, nothing may claim the MX5 is unchanged (item 7 / _on_unexpected).
     ui._flashing_started = True
 
-    # The two flashing lines: the verb+timer ON TOP, "This is normal ..." BELOW, timer updated in
-    # place (item 6). On a tty we keep a 2-line region and redraw it; on a pipe we print plain lines.
-    header = f"  {verb} (usually about a minute) ..."
-    normal_line = "  This is normal. Keep the MX5 plugged in."
+    # One flashing line, with its timer updated in place on a tty. On a pipe it is printed once.
+    header = f"  {verb} ..."
+    usual = "(usually takes about a minute)"
     region = {"drawn": False}
     def draw_region(el):
         if not ui.out_tty:
             return
-        if region["drawn"]:
-            sys.stdout.write("\r\x1b[1A\x1b[J")      # to the top of the 2-line region, clear both
-        sys.stdout.write(f"{header} {_mmss(el)}\n{normal_line}")
+        sys.stdout.write(f"\r\x1b[J{header} {_mmss(el)} {usual}")
         sys.stdout.flush()
         region["drawn"] = True
     def lift_region():
         if ui.out_tty and region["drawn"]:
-            sys.stdout.write("\r\x1b[1A\x1b[J")      # erase the region so a persistent line can print
+            sys.stdout.write("\r\x1b[J")      # erase the line so a persistent line can print
             sys.stdout.flush()
             region["drawn"] = False
 
@@ -560,8 +557,7 @@ def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
     if ui.out_tty:
         draw_region(0)
     else:
-        ui.say(header)
-        ui.say(normal_line)
+        ui.say(f"{header} {usual}")
     slow_warned = False
     try:
         while t.is_alive():
@@ -586,7 +582,7 @@ def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
             except (ValueError, OSError):
                 pass
     total_el = time.time() - start
-    lift_region()          # collapse the live 2-line region; the "... done" line replaces it below
+    lift_region()          # erase the live line; the "... done" line replaces it below
     ui._clear_status()
 
     if "err" in result:
@@ -615,7 +611,7 @@ def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
     tr = result.get("tr", [])
     for cmd, out in tr:
         logger.write(f"$ fastboot {cmd}\n{out}")
-    # the two live lines collapse to one "Installing/Restoring ... done (M:SS)" (item 6)
+    # the live line becomes "Installing/Restoring ... done (M:SS)" (item 6)
     ui.say("  " + ui.green(f"{verb} ... done ({_mmss(total_el)})"))
     # friendly Sending/Writing confirmation from fastboot's own lines
     blob = "\n".join(out for _c, out in tr).lower()

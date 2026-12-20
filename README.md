@@ -17,45 +17,12 @@ Run Flex Prime firmware on your HeadRush MX5.
 >
 > **Only go ahead if you accept the risk.**
 
-## Found this on an MX5 you bought?
-
-Your pedal is running unofficial firmware. To go back to the original, follow
-the [restore steps below](#restore).
-
 ## What you get
 
 Flex Prime 5.2.0 on your MX5, including Neural Amp Modeler (NAM) support. These
 all work on the MX5 we tested: sound, touchscreen, knobs, footswitches, lights,
 expression pedal, looper, drums, practice tool, NAM, USB Transfer and saved
 presets.
-
-## Adding your own sounds
-
-The MX5 has no Wi-Fi, so you add files from your computer with USB Transfer.
-
-1. Connect the MX5 to your computer by USB and open **USB Transfer** on the MX5.
-2. A drive called **HeadRush** appears on your computer.
-3. Copy your files into the matching folder:
-
-| What | Folder on the HeadRush drive | File type |
-|---|---|---|
-| NAM models | `Neural Amp Modeler/User` | `.nam` |
-| Songs for the Practice Tool | `Practice Tool` | `.m4a` |
-| Drum kits | `Drum Machine/Kits` | `.hrkit`, plus any pictures that came with it |
-| Cab impulse responses | `Impulse Responses` | `.wav` |
-
-4. **Eject** the HeadRush drive on your computer.
-5. Tap **Sync** on the MX5. Don't unplug it or turn it off until it finishes.
-
-**Good to know**
-
-- All the files you add share 256 MB. A song is usually a few MB, but a drum kit
-  can be much bigger.
-- You can download free NAM models from TONE3000 on your computer. Both NAM A1 and
-  A2 files work, although A2 has fewer limits.
-- Each rig can use 1 A1 model, up to 2 A2 Full models, or up to 4 A2 Lite models.
-- We've only tested `.m4a` songs. Other formats may work.
-- Keep copies of your files on your computer.
 
 ## What's different from a real Flex Prime
 
@@ -76,6 +43,33 @@ The MX5 has no Wi-Fi, so you add files from your computer with USB Transfer.
 
 - **USB audio** (using the MX5 as a sound card for your computer).
 - **Factory reset.** Avoid it for now: it may erase files you've added.
+
+## How it works
+
+**Same chip, two pedals.** The MX5 and the Flex Prime are built on the same
+Rockchip RK3288 platform. HeadRush's firmware identifies each board by a hardware
+code — the MX5 is HG04, the Flex Prime is HG12 — which mostly selects the matching
+device tree. Because the silicon is the same, Flex Prime can run on the MX5 if it's
+given the MX5's own boot pieces.
+
+**What the install actually is.** It keeps the **MX5's own bootloader untouched**
+(the golden safety rule), keeps the MX5's boot script and HG04 device tree, and
+puts the Flex Prime system on top. Only the **rootfs** partition is ever written —
+the tool physically cannot write any other partition.
+
+**Built from your updaters.** MX5-flex opens each official updater, verifies it with
+the updater's own checksums, and changes the Flex rootfs **in place** so every
+file's ownership, permissions and attributes stay identical to HeadRush's image. On
+top of that it makes only a short, enumerated list of changes (inject the MX5 boot
+pieces; neutralise anything that could flash the controller or reformat your data;
+fit the MX5's rootfs slot; isolate your data so a stock install doesn't collide;
+swap the lock-screen logo and add the "unofficial firmware" notice to the release
+notes).
+
+**Proof before any write.** Before flashing, MX5-flex rebuilds a reference from
+*your* two updaters and proves the image is the official Flex rootfs plus **only**
+that enumerated list — nothing else added, removed or altered — and checks the
+pedal's bootloader and power. If anything differs, it stops with a specific reason.
 
 ## What you need
 
@@ -140,6 +134,40 @@ files in a separate place on the MX5. They come back if you restore the original
 firmware (below). This is why the backup step is worth doing: it keeps a copy on
 your computer either way.
 
+## Adding your own sounds
+
+The MX5 has no Wi-Fi, so you add files from your computer with USB Transfer.
+
+1. Connect the MX5 to your computer by USB and open **USB Transfer** on the MX5.
+2. A drive called **HeadRush** appears on your computer.
+3. Copy your files into the matching folder:
+
+| What | Folder on the HeadRush drive | File type |
+|---|---|---|
+| NAM models | `Neural Amp Modeler/User` | `.nam` |
+| Songs for the Practice Tool | `Practice Tool` | `.m4a` |
+| Drum kits | `Drum Machine/Kits` | `.hrkit`, plus any pictures that came with it |
+| Cab impulse responses | `Impulse Responses` | `.wav` |
+
+4. **Eject** the HeadRush drive on your computer.
+5. Tap **Sync** on the MX5. Don't unplug it or turn it off until it finishes.
+
+**Good to know**
+
+- All the files you add share 256 MB. A song is usually a few MB, but a drum kit
+  can be much bigger.
+- You can download free NAM models from TONE3000 on your computer. Both NAM A1 and
+  A2 files work, although A2 has fewer limits.
+- Each rig can use 1 A1 model, up to 2 A2 Full models, or up to 4 A2 Lite models.
+- We've only tested `.m4a` songs. Other formats may work.
+- Keep copies of your files on your computer.
+
+## Found this on an MX5 you bought?
+
+Your pedal is running unofficial firmware. To go back to the original, do the
+[one-step setup](#set-up-one-step) on your computer, then follow the
+[restore steps](#restore) below.
+
 ## Restore
 
 To put the original HeadRush MX5 2.7 firmware back:
@@ -180,14 +208,6 @@ whole time (that's expected), and on a Mac you may see a few "disk not readable"
 pop-ups — click **Ignore**. Afterwards it offers to install Flex Prime or restore
 the original.
 
-## Advanced
-
-MX5-flex is a wrapper around a lower-level toolkit. If you'd rather drive each step
-yourself, the underlying commands still work — `python3 -m hrpatch wizard` for a
-guided path, or `inspect` / `build-stage1` / `verify-stage1` / `flash-rootfs` for
-the individual steps. See [docs/](docs/) for the detail: `PORTABILITY.md`,
-`GATES.md`, `BACKUP.md`, `RECON.md`.
-
 ## Will it work on my MX5?
 
 Maybe — it has only been proven on one. MX5-flex pins the exact MX5 2.7 and Flex
@@ -196,32 +216,13 @@ size, and **stops with a clear reason if your unit differs**. A mismatch means
 *untested*, not *go ahead anyway*. [docs/PORTABILITY.md](docs/PORTABILITY.md) lists
 every per-unit assumption.
 
-## How it works
+## Advanced
 
-**Same chip, two pedals.** The MX5 and the Flex Prime are built on the same
-Rockchip RK3288 platform. HeadRush's firmware identifies each board by a hardware
-code — the MX5 is HG04, the Flex Prime is HG12 — which mostly selects the matching
-device tree. Because the silicon is the same, Flex Prime can run on the MX5 if it's
-given the MX5's own boot pieces.
-
-**What the install actually is.** It keeps the **MX5's own bootloader untouched**
-(the golden safety rule), keeps the MX5's boot script and HG04 device tree, and
-puts the Flex Prime system on top. Only the **rootfs** partition is ever written —
-the tool physically cannot write any other partition.
-
-**Built from your updaters.** MX5-flex opens each official updater, verifies it with
-the updater's own checksums, and changes the Flex rootfs **in place** so every
-file's ownership, permissions and attributes stay identical to HeadRush's image. On
-top of that it makes only a short, enumerated list of changes (inject the MX5 boot
-pieces; neutralise anything that could flash the controller or reformat your data;
-fit the MX5's rootfs slot; isolate your data so a stock install doesn't collide;
-swap the lock-screen logo and add the "unofficial firmware" notice to the release
-notes).
-
-**Proof before any write.** Before flashing, MX5-flex rebuilds a reference from
-*your* two updaters and proves the image is the official Flex rootfs plus **only**
-that enumerated list — nothing else added, removed or altered — and checks the
-pedal's bootloader and power. If anything differs, it stops with a specific reason.
+MX5-flex is a wrapper around a lower-level toolkit. If you'd rather drive each step
+yourself, the underlying commands still work — `python3 -m hrpatch wizard` for a
+guided path, or `inspect` / `build-stage1` / `verify-stage1` / `flash-rootfs` for
+the individual steps. See [docs/](docs/) for the detail: `PORTABILITY.md`,
+`GATES.md`, `BACKUP.md`, `RECON.md`.
 
 ## Credits
 

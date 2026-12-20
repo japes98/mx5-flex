@@ -3,6 +3,12 @@
 Unofficial. Tested on one HeadRush MX5. Nothing is flashed, pushed or published by
 the toolkit — you do those steps yourself.
 
+## v7.8.1 — wording and README
+- While flashing there is now one line, "Installing ... 0:45 (usually takes about a
+  minute)". The odd "This is normal. Keep the MX5 plugged in." line is gone.
+- README: the full warning is back, and the sections are in a more useful order.
+- The firmware and everything that writes to the MX5 are unchanged from v7.8.
+
 ## v7.8 — a trustworthy backup and clearer flashing
 
 Built on v7.7, which was **confirmed on the real MX5** (2026-12-20): a backup was
