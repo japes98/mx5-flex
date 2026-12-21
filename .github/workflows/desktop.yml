@@ -17,6 +17,10 @@ permissions:
 env:
   FLEX_URL: "https://cdn.inmusicbrands.com/Software/SGEE/52/HeadRush%20Flex%20Prime%205.2.0%20Firmware%20Updater%20-%20Mac.zip"
   MX5_URL: "https://cdn.inmusicbrands.com/HeadRush/FW/Aug24_Firmware_Updates/MX5%20v2.7/MacOS%20Updater/HeadRush%20MX5%202.7%20Firmware%20Updater%20-%20Mac.zip"
+  # The Windows job builds from the WINDOWS updaters, exactly as they download (the Flex one is a
+  # .exe, the MX5 one a .zip holding a .exe), so the bundled 7-Zip is proven there on every run.
+  FLEX_WIN_URL: "https://cdn.inmusicbrands.com/Software/SGEE/52/HeadRush%20Flex%20Prime%205.2.0%20Firmware%20Updater%20-%20Win.exe"
+  MX5_WIN_URL: "https://cdn.inmusicbrands.com/HeadRush/FW/Aug24_Firmware_Updates/MX5%20v2.7/Windows%20Updater/HeadRush%20MX5%202.7%20Firmware%20Updater%20-%20Win.exe.zip"
 
 jobs:
   build:
@@ -75,11 +79,20 @@ jobs:
       - name: Fetch the two official updaters (test input only, never published)
         run: |
           mkdir -p "$RUNNER_TEMP/upd"
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/upd/flex.zip" "$FLEX_URL"
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/upd/mx5.zip" "$MX5_URL"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            flex_url="$FLEX_WIN_URL"; flex_file="$RUNNER_TEMP/upd/flex - Win.exe"
+            mx5_url="$MX5_WIN_URL";   mx5_file="$RUNNER_TEMP/upd/mx5 - Win.exe.zip"
+          else
+            flex_url="$FLEX_URL"; flex_file="$RUNNER_TEMP/upd/flex.zip"
+            mx5_url="$MX5_URL";   mx5_file="$RUNNER_TEMP/upd/mx5.zip"
+          fi
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o "$flex_file" "$flex_url"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o "$mx5_file" "$mx5_url"
+          echo "FLEX_FILE=$flex_file" >> "$GITHUB_ENV"
+          echo "MX5_FILE=$mx5_file" >> "$GITHUB_ENV"
       - name: Build + unchanged gate with the frozen engine and bundled tools
         run: |
-          python desktop/ci/smoke.py --flex "$RUNNER_TEMP/upd/flex.zip" --mx5 "$RUNNER_TEMP/upd/mx5.zip" \
+          python desktop/ci/smoke.py --flex "$FLEX_FILE" --mx5 "$MX5_FILE" \
             --engine "desktop/src-tauri/resources/engine/mx5flex-engine${{ runner.os == 'Windows' && '.exe' || '' }}" \
             --tools desktop/src-tauri/resources/tools \
             --manifest "manifest-${{ matrix.name }}.json"

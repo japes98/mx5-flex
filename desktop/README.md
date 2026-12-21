@@ -55,6 +55,11 @@ switch placed *after* the allow-list in `recon._fb_run` (default: Google's fastb
 - **USB:** the app uses libusb on both platforms, as HeadRush's own updater does. The CLI still
   defaults to Google's fastboot. `MX5FLEX_FASTBOOT=exe` switches the app back.
 - **Updaters:** the user still picks the two HeadRush updater files; the app does not download them.
+  The app accepts either version of each: the Mac `.zip`, or the Windows one (`Win.exe` for
+  Flex Prime, `Win.exe.zip` for the MX5). The Windows ones are 7-Zip archives, so the app
+  carries the official 7-Zip console program in its tools folder (`7zz` on macOS, `7za.exe` on
+  Windows) and never needs one from the computer. It only unpacks the updater; nothing in it
+  is run.
 - **Windows signing:** unsigned for the first builds.
 - **Diagnose:** stays in the CLI for now (it needs admin rights to read a raw disk).
 
@@ -84,6 +89,9 @@ Tested on Linux, without a pedal:
   updaters, passes the unchanged gate and reaches "Waiting for your MX5". Three separate builds
   gave different image bytes (expected, see `docs/GATES.md`) and the **same file-tree hash**.
 - The Rust shell compiles, and the real app window ran the real engine up to its first question.
+- Windows updaters: with only a tools folder built by `build-tools.sh` (its `7zz`), the smoke
+  test built from the two Windows `.exe` updaters and gave the same file-tree hash as from the
+  Mac `.zip`s. That was the Linux build of 7-Zip; the macOS `7zz` and Windows `7za.exe` first run in CI.
 
 Not tested anywhere yet:
 - Revert through the app on a real MX5. (Read-only recon and one Upgrade through libusb have

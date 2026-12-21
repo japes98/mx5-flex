@@ -6,6 +6,8 @@
 #
 # Result:  debugfs e2fsck resize2fs dumpe2fs tune2fs mke2fs  (e2fsprogs, GPL-2.0)
 #          libusb-1.0 shared library                         (LGPL-2.1)
+#          7-Zip console program: 7zz (macOS, Linux) or 7za.exe (Windows), the official build,
+#          so the app can open the WINDOWS HeadRush updaters too (they are 7-Zip archives)
 #          LICENSES/ with both licence texts and SOURCES.txt naming the exact versions
 #
 # No fastboot is built: the app talks to the MX5 through libusb (hrpatch/fastboot_usb.py).
@@ -21,6 +23,18 @@ LIBUSB_VERSION="${LIBUSB_VERSION:-1.0.29}"
 E2FS_SHA256="${E2FS_SHA256:-2cec05f39c20ee621f14926195664e66e6017190ac8e4bbdb16d86082e43c5da}"
 LIBUSB_SRC_SHA256="${LIBUSB_SRC_SHA256:-5977fc950f8d1395ccea9bd48c06b3f808fd3c2c961b44b0c2e6e29fc3a70a85}"
 LIBUSB_WIN_SHA256="${LIBUSB_WIN_SHA256:-964a38152ca9a104cd00ec8d2f0617b89cd814f9b635e29763c68563d951521d}"
+
+# 7-Zip: the author's own builds, from his release page (github.com/ip7z/7zip, which 7-zip.org
+# links to). Not built here. Windows and Linux take the current release. macOS takes 26.05 because
+# the 26.06 Mac package is Apple-Silicon-only; 26.05 is the newest that also runs on Intel Macs.
+#   Windows: 7za.exe from the "extra" package. It has no RAR code at all.
+#   macOS/Linux: 7zz. It can read RAR, so its licence carries the "unRAR restriction" (shipped in
+#   LICENSES/7-Zip-License.txt). The app only ever uses it to unpack 7z archives.
+SEVENZIP_VERSION="${SEVENZIP_VERSION:-26.06}"
+SEVENZIP_MAC_VERSION="${SEVENZIP_MAC_VERSION:-26.05}"
+SEVENZIP_WIN_SHA256="${SEVENZIP_WIN_SHA256:-396c180f12d2247c24b0b1fcd482c6fc2a2700f61211ffede1061dd971f5e104}"
+SEVENZIP_MAC_SHA256="${SEVENZIP_MAC_SHA256:-12ef6830317743cfd3f0ab1724bde43fcc270d8b6d8564f8c12c2a2b7f993570}"
+SEVENZIP_LINUX_SHA256="${SEVENZIP_LINUX_SHA256:-2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e}"
 
 here="$(cd "$(dirname "$0")" && pwd)"
 out="$(mkdir -p "${1:-$here/../src-tauri/resources/tools}" && cd "${1:-$here/../src-tauri/resources/tools}" && pwd)"
@@ -80,7 +94,7 @@ case "$os" in
     # The engine on Windows is native Python, so it needs the native (not Cygwin) libusb DLL:
     # take the project's own release build.
     fetch "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.7z" "libusb-${LIBUSB_VERSION}.7z" "$LIBUSB_WIN_SHA256"
-    rm -rf libusb-win && mkdir libusb-win && ( cd libusb-win && 7z x -y "../libusb-${LIBUSB_VERSION}.7z" >/dev/null )
+    rm -rf libusb-win && mkdir libusb-win && ( cd libusb-win && 7z x -y "../libusb-${LIBUSB_VERSION}.7z" VS2022/MS64/dll/libusb-1.0.dll >/dev/null )   # only what we ship: Cygwin's 7z cannot unpack the ARM64 files in this archive
     cp "$(find libusb-win -ipath '*VS2022/MS64/dll/libusb-1.0.dll' | head -1)" "$out/"
     cp "$(find libusb-win -iname 'COPYING' | head -1)" "$out/LICENSES/libusb-COPYING.txt" 2>/dev/null || true
     # every Cygwin DLL the tools need (cygwin1.dll and friends), found by asking the tools
@@ -99,12 +113,46 @@ case "$os" in
     ;;
 esac
 
+# ---------------------------------------------------------------- 7-Zip (official binary, not built)
+sevenzip_url() { echo "https://github.com/ip7z/7zip/releases/download/$1/7z${1/./}-$2"; }
+rm -rf 7zip-pkg && mkdir 7zip-pkg
+case "$os" in
+  CYGWIN*)
+    sz_ver="$SEVENZIP_VERSION"; sz_file="7z${sz_ver/./}-extra.7z"; sz_sha="$SEVENZIP_WIN_SHA256"; sz_bin="7za.exe"
+    sz_note="7za.exe (x64), no RAR code"
+    fetch "$(sevenzip_url "$sz_ver" extra.7z)" "$sz_file" "$sz_sha"
+    ( cd 7zip-pkg && 7z x -y "../$sz_file" x64/7za.exe License.txt >/dev/null )   # only what we ship
+    cp 7zip-pkg/x64/7za.exe "$out/" ;;
+  Darwin)
+    sz_ver="$SEVENZIP_MAC_VERSION"; sz_file="7z${sz_ver/./}-mac.tar.xz"; sz_sha="$SEVENZIP_MAC_SHA256"; sz_bin="7zz"
+    sz_note="7zz (universal: Intel + Apple Silicon); includes RAR reading, see the unRAR restriction in 7-Zip-License.txt"
+    fetch "$(sevenzip_url "$sz_ver" mac.tar.xz)" "$sz_file" "$sz_sha"
+    tar -C 7zip-pkg -xJf "$sz_file"
+    cp 7zip-pkg/7zz "$out/" ;;
+  Linux)
+    [ "$(uname -m)" = "x86_64" ] || { echo "7-Zip: only the x86_64 Linux build is pinned here" >&2; exit 1; }
+    sz_ver="$SEVENZIP_VERSION"; sz_file="7z${sz_ver/./}-linux-x64.tar.xz"; sz_sha="$SEVENZIP_LINUX_SHA256"; sz_bin="7zz"
+    sz_note="7zz (x86_64); includes RAR reading, see the unRAR restriction in 7-Zip-License.txt"
+    fetch "$(sevenzip_url "$sz_ver" linux-x64.tar.xz)" "$sz_file" "$sz_sha"
+    tar -C 7zip-pkg -xJf "$sz_file"
+    cp 7zip-pkg/7zz "$out/" ;;
+esac
+cp 7zip-pkg/License.txt "$out/LICENSES/7-Zip-License.txt"
+chmod +x "$out/$sz_bin"
+# it must actually run on this machine (wrong architecture or a blocked binary stops the build here,
+# not later in front of a user)
+"$out/$sz_bin" i >/dev/null || { echo "the bundled 7-Zip ($sz_bin) does not run here" >&2; exit 1; }
+
 cat > "$out/LICENSES/SOURCES.txt" <<TXT
 These tools are unmodified builds of:
   e2fsprogs ${E2FS_VERSION}   https://downloads.sourceforge.net/project/e2fsprogs/e2fsprogs/v${E2FS_VERSION}/e2fsprogs-${E2FS_VERSION}.tar.gz   (GPL-2.0; libraries LGPL-2.0)
       sha256 ${E2FS_SHA256}
   libusb ${LIBUSB_VERSION}    https://github.com/libusb/libusb/releases/tag/v${LIBUSB_VERSION}   (LGPL-2.1)
       sha256 $(case "$os" in CYGWIN*) echo "$LIBUSB_WIN_SHA256 (libusb-${LIBUSB_VERSION}.7z)";; *) echo "$LIBUSB_SRC_SHA256 (libusb-${LIBUSB_VERSION}.tar.bz2)";; esac)
+And this program, exactly as its author published it (not rebuilt):
+  7-Zip ${sz_ver}   $(sevenzip_url "$sz_ver" "${sz_file#*-}")   (LGPL-2.1 and others, see 7-Zip-License.txt)
+      ${sz_note}
+      sha256 ${sz_sha} (${sz_file})
 Built by desktop/tools/build-tools.sh in https://github.com/japes98/mx5-flex (GPL-3.0).
 TXT
 echo "tools ->"; ls -la "$out"

@@ -5,7 +5,7 @@
 #   ./setup.sh
 #
 # It installs: e2fsprogs (debugfs/e2fsck/resize2fs/mke2fs/dumpe2fs), the fastboot
-# tool (android platform-tools), and optionally p7zip. It also checks for Python 3.
+# tool (android platform-tools), and optionally 7-Zip (for the Windows HeadRush updaters). It also checks for Python 3.
 #
 # It uses your system package manager (Homebrew on macOS; apt/dnf/pacman/zypper on
 # Linux) and may ask for your password (sudo) on Linux. It never downloads or
@@ -38,7 +38,8 @@ install_mac() {
   fi
   have debugfs  || { say "installing e2fsprogs (keg-only)…"; brew install e2fsprogs; }
   have fastboot || { say "installing android-platform-tools (fastboot)…"; brew install android-platform-tools; }
-  have 7z || have 7za || { say "installing p7zip (optional)…"; brew install p7zip || true; }
+  # optional: only needed to open the WINDOWS HeadRush updaters (the Mac .zips need nothing)
+  have 7zz || have 7z || have 7za || { say "installing 7-Zip (optional, for the Windows updaters)…"; brew install sevenzip || true; }
 }
 
 install_linux() {
@@ -46,7 +47,9 @@ install_linux() {
   [ "$(id -u)" -ne 0 ] && sudo="sudo"
   if have apt-get; then
     say "using apt…"; $sudo apt-get update -y
-    $sudo apt-get install -y e2fsprogs p7zip-full || true
+    $sudo apt-get install -y e2fsprogs || true
+    # optional: only needed to open the WINDOWS HeadRush updaters
+    have 7zz || have 7z || have 7za || $sudo apt-get install -y 7zip 2>/dev/null || $sudo apt-get install -y p7zip-full || true
     $sudo apt-get install -y fastboot 2>/dev/null \
       || $sudo apt-get install -y android-sdk-platform-tools 2>/dev/null \
       || $sudo apt-get install -y android-tools-fastboot 2>/dev/null || true

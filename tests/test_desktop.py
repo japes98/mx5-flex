@@ -210,6 +210,78 @@ def test_allow_list_still_runs_first_with_libusb_backend():
         F.run = orig; os.environ.clear(); os.environ.update(old)
 
 
+# --------------------------------------------------------------------------- Windows updaters / 7-Zip
+def _fake_7z(folder, name):
+    p = os.path.join(folder, name + (".exe" if os.name == "nt" else ""))
+    open(p, "w").write("#!/bin/sh\nexit 0\n"); os.chmod(p, 0o755)
+    return p
+
+def test_bundled_7zip_is_preferred():
+    from hrpatch import installer as I
+    old = dict(os.environ)
+    tools = tempfile.mkdtemp(prefix="hr tools "); sysbin = tempfile.mkdtemp(prefix="hrsys-")
+    try:
+        _fake_7z(sysbin, "7zz"); _fake_7z(sysbin, "7z")
+        os.environ["PATH"] = sysbin
+        os.environ.pop("HRPATCH_TOOLS_DIR", None)
+        ok(I._find_7z() == "7zz", "terminal tool: the system 7-Zip, by name")
+        os.environ["HRPATCH_TOOLS_DIR"] = tools                 # the app: an empty tools folder
+        ok(I._find_7z() == "7zz", "no bundled 7-Zip: fall back to the system one")
+        bundled = _fake_7z(tools, "7za")                        # what the Windows app ships
+        ok(I._find_7z() == bundled, "the bundled 7za wins over a system 7zz/7z")
+        ok(os.path.isabs(I._find_7z()) and " " in I._find_7z(), "full path, folder with a space")
+        os.environ["PATH"] = ""
+        ok(I._find_7z() == bundled and I.has_7z(), "works with nothing on PATH at all")
+        os.remove(bundled)
+        ok(I._find_7z() is None and not I.has_7z(), "nothing anywhere: reported as missing")
+    finally:
+        os.environ.clear(); os.environ.update(old)
+
+def test_windows_updater_that_cannot_be_opened_says_use_mac_zips():
+    """Whatever goes wrong with a Windows updater, the user is told to use the Mac .zip versions —
+    never 'could not locate Update.img', never 'not a HeadRush installer'."""
+    from hrpatch import installer as I
+    old = dict(os.environ)
+    saved = (I._find_7z, I.identify)
+    work = tempfile.mkdtemp(prefix="hrwin-")
+    try:
+        exe = os.path.join(work, "HeadRush MX5 2.7 Firmware Updater - Win.exe")
+        open(exe, "wb").write(b"MZ" + b"\0" * 4096)             # a Windows program with no firmware
+        ok(I.is_windows_updater(exe), "seen as a Windows file")
+
+        def run(tools_dir):
+            os.environ.pop("HRPATCH_TOOLS_DIR", None)
+            if tools_dir:
+                os.environ["HRPATCH_TOOLS_DIR"] = tools_dir
+            ui, out = _ui([])
+            got = A._identify_file(ui, exe)
+            return got, " ".join(e.get("text", "") for e in _events(out))
+
+        # 1. no 7-Zip at all, terminal tool
+        I._find_7z = lambda: None
+        got, text = run(None)
+        ok(got is None and "Use the Mac .zip versions instead." in text, "no 7-Zip: use the Mac zips")
+        ok("setup.sh" in text, "terminal tool also says how to get 7-Zip")
+        ok("Update.img" not in text and "Checking the file" not in text, "stopped before the engine tried")
+        # 2. no 7-Zip in the app (should be impossible, but must still be clear)
+        got, text = run(work)
+        ok(got is None and "Use the Mac .zip versions instead." in text and "setup.sh" not in text,
+           "app: same sentence, no terminal advice")
+        # 3. 7-Zip is there but nothing usable came out (it could not run, or not a HeadRush file)
+        fake = _fake_7z(tempfile.mkdtemp(prefix="hr7z-"), "7zz")
+        I._find_7z = lambda: fake
+        got, text = run(work)
+        ok(got is None and "Use the Mac .zip versions instead." in text, "extraction failed: use the Mac zips")
+        ok("Update.img" not in text and "not a HeadRush installer" not in text, "no cryptic wording")
+        # a good file is passed through untouched
+        I.identify = lambda p, deep=False: I.Identity(product="mx5", label="MX5", version="2.7")
+        got, text = run(work)
+        ok(got is not None and got.product == "mx5" and "Mac .zip" not in text, "a good Windows updater passes")
+    finally:
+        I._find_7z, I.identify = saved
+        os.environ.clear(); os.environ.update(old)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

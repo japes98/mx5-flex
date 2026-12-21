@@ -2,7 +2,7 @@
 """
 End-to-end smoke test of the engine as the desktop app runs it — no MX5 needed.
 
-    python3 desktop/ci/smoke.py --flex <Flex 5.2.0 Mac.zip> --mx5 <MX5 2.7 Mac.zip> \
+    python3 desktop/ci/smoke.py --flex <Flex 5.2.0 updater> --mx5 <MX5 2.7 updater> \
         [--engine <frozen engine>] [--tools <bundled tools dir>] [--manifest out.json]
 
 Drives `install --json` exactly like the app: gives it both updaters, skips the sounds backup, lets
@@ -30,6 +30,16 @@ def main():
     env = dict(os.environ, HRPATCH_FASTBOOT="libusb", PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
     if a.tools:
         env["HRPATCH_TOOLS_DIR"] = os.path.abspath(a.tools)
+    if a.tools:
+        # The app must never need a 7-Zip from the computer: the Windows HeadRush updaters are
+        # 7-Zip archives, and people on Windows will pick those.
+        import shutil
+        if not any(shutil.which(n, path=os.path.abspath(a.tools)) for n in ("7zz", "7z", "7za")):
+            print(f"\nSMOKE FAILED:\n  no 7-Zip (7zz / 7za) in the bundled tools folder {a.tools}"); return 1
+    for label, f in (("flex", a.flex), ("mx5", a.mx5)):
+        with open(f, "rb") as fh:
+            head = fh.read(2)
+        print(f"input {label}: {os.path.basename(f)} ({'Windows .exe' if head == b'MZ' else 'zip' if head == b'PK' else 'other'})")
     cmd = [os.path.abspath(a.engine)] if a.engine else [sys.executable, "-m", "hrpatch"]
     p = subprocess.Popen(cmd + ["install", "--json", "--build-dir", bdir], cwd=REPO, env=env, text=True,
                          encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE)

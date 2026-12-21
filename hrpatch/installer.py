@@ -157,7 +157,16 @@ def _version_flex(ai, ident):
                         "(or it has been modified). Use the official Flex Prime 5.2.0 updater.")
 
 def _find_7z():
-    for c in ("7zz", "7z", "7za"):
+    """A 7-Zip console program: the one bundled with the desktop app if there is one (so the app
+    never depends on what happens to be installed), else 7zz / 7z / 7za from PATH."""
+    from . import hostos
+    names = ("7zz", "7z", "7za")
+    bundled = hostos.tools_dir()
+    if bundled:
+        for c in names:
+            p = shutil.which(c, path=bundled)
+            if p: return p
+    for c in names:
         if shutil.which(c): return c
     return None
 

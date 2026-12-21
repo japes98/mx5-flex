@@ -319,7 +319,8 @@ def _ensure_tools(ui, *, windows_exe=False):
     ui.say("  Some tools this needs aren't installed yet:")
     for m in missing:
         ui.say(f"    - {m}")
-    if windows_exe and not any(shutil.which(c) for c in ("7z", "7za", "7zz")):
+    from . import installer as _I
+    if windows_exe and not _I.has_7z():
         ui.say("    - 7z (needed to open a Windows .exe installer)")
     ans = ui.ask_word("  Install them now? [y/N] ", ["y", "n", "yes", "no"])
     if ans in ("n", "no"):
@@ -356,13 +357,31 @@ def _identify_file(ui, path):
     from . import installer as I
     # A Windows updater (Win.exe / Win.exe.zip) needs 7-Zip. Catch that up front, before the engine
     # fails with a cryptic "could not locate Update.img" message.
-    if I.is_windows_updater(path) and not I.has_7z():
-        ui.say("  This is the Windows version, which needs 7-Zip to open. Install 7-Zip, or")
-        ui.say("  download the Mac .zip instead (it works on any computer).")
+    windows = I.is_windows_updater(path)
+    if windows and not I.has_7z():
+        _say_use_mac_zips(ui, "This is the Windows version, and 7-Zip is needed to open it.")
         return None
     with Stage(ui, "Checking the file"):
         ident = I.identify(path, deep=True)
+    if windows and ident.problem == "not_installer":
+        # 7-Zip is there but nothing usable came out (not a HeadRush updater, or 7-Zip could not
+        # run). Never leave the user with "no firmware image inside" for a Windows file.
+        _say_use_mac_zips(ui, "I couldn't open this Windows file.")
+        return None
     return ident
+
+
+USE_MAC_ZIPS = "Use the Mac .zip versions instead."
+
+
+def _say_use_mac_zips(ui, why):
+    """The one message for a Windows updater that can't be opened. The desktop app bundles 7-Zip,
+    so there it should never appear; the terminal tool also says how to get 7-Zip."""
+    from . import hostos
+    ui.say(f"  {why}")
+    ui.say(f"  {USE_MAC_ZIPS} They work on any computer and need nothing extra.")
+    if not hostos.tools_dir():
+        ui.say("  (Or install 7-Zip and try again: ./setup.sh offers to do it.)")
 
 
 def _problem_line(ident, want_label):
@@ -892,8 +911,8 @@ def _load_unlock(ui, mx5):
         R.load_oem_unlock(mx5)
     except R.FlashError:
         raise AppError("I couldn't read the unlock code from your MX5 installer.",
-                       next_steps="Make sure you used the official MX5 2.7 updater (the Mac .zip, or the "
-                                  "Windows .exe with 7z installed), then try again.")
+                       next_steps="Make sure you used the official MX5 2.7 updater, then try again. "
+                                  "If it was the Windows version, " + USE_MAC_ZIPS[0].lower() + USE_MAC_ZIPS[1:])
 
 
 # --------------------------------------------------------------------------- error handling
