@@ -24,6 +24,7 @@ Mac/Linux-native: pure stdlib + e2fsprogs. Works as a non-root user.
 """
 from __future__ import annotations
 import os, re, tempfile, lzma, hashlib, shutil, subprocess
+from . import ipath
 from . import installer, containers as C, slim, recon
 from .tmpdirs import owned_work
 
@@ -47,8 +48,8 @@ def _exists(img, path):
 
 def _stat(img, path):
     """Return (uid, gid, full_mode) for a path, via debugfs ls -p of its parent."""
-    parent = os.path.dirname(path) or "/"
-    name = os.path.basename(path)
+    parent = ipath.dirname(path) or "/"
+    name = ipath.basename(path)
     for line in _dbg(img, f'ls -p "{parent}"').splitlines():
         f = line.split("/")
         if len(f) >= 7 and f[1].isdigit() and f[1] != "0" and f[5] == name:
@@ -421,7 +422,7 @@ def build_recon_backup(mx5_installer: str, out_img: str, work=None):
     # image that has nothing enabled there — create it (and the other maybe-dirs)
     # if missing so the enable symlink lands instead of failing.
     lrel, ltarget = ADDED_SYMLINK
-    for d in MAYBE_DIRS + [os.path.dirname(lrel)]:
+    for d in MAYBE_DIRS + [ipath.dirname(lrel)]:
         if not _exists(recon_img, d):
             script.append(f'mkdir {d}')              # debugfs mkdir -> root:0 0755
     for dst, asset, mode in ADDED_FILES:

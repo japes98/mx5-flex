@@ -157,15 +157,22 @@ def _version_flex(ai, ident):
                         "(or it has been modified). Use the official Flex Prime 5.2.0 updater.")
 
 def _find_7z():
-    """A 7-Zip console program: the one bundled with the desktop app if there is one (so the app
-    never depends on what happens to be installed), else 7zz / 7z / 7za from PATH."""
+    """A 7-Zip console program. In the desktop app (it sets the tools folder) ONLY the bundled one,
+    by its full path, so the app never depends on, or runs, whatever 7-Zip happens to be installed
+    on the computer or lying in the current folder; without one there, None. In the terminal tool:
+    7zz / 7z / 7za from PATH."""
     from . import hostos
     names = ("7zz", "7z", "7za")
     bundled = hostos.tools_dir()
     if bundled:
+        # looked up by exact file name, not with shutil.which: on Windows that also searches the
+        # current folder and hands back the name with PATHEXT's spelling ("7za.EXE")
         for c in names:
-            p = shutil.which(c, path=bundled)
-            if p: return p
+            for ext in ("", ".exe"):
+                p = os.path.join(bundled, c + ext)
+                if os.path.isfile(p):
+                    return p
+        return None
     for c in names:
         if shutil.which(c): return c
     return None

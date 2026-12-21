@@ -52,7 +52,13 @@ def test_dq_against_real_debugfs():
     try:
         img = os.path.join(work, "t.img")
         subprocess.run(["mke2fs", "-q", "-F", img, "4096"], check=True, capture_output=True)
-        for i, name in enumerate(("plain.bin", "with space.bin", 'with "quotes" too.bin')):
+        # Names for files ON THIS COMPUTER. Windows forbids a double quote in a file name, so there
+        # the quote case is tested where it can exist: in a name INSIDE the image (below), on every
+        # platform. Everything Windows does allow is tested on Windows too.
+        local = ["plain.bin", "with space.bin", "it's (a) name & more, 100%.bin"]
+        if os.name != "nt":
+            local.append('with "quotes" too.bin')
+        for i, name in enumerate(local):
             src = os.path.join(work, name); body = (name * 50).encode()
             open(src, "wb").write(body)
             slim._run_debugfs_script(img, [f'write {slim.dq(src)} "/f{i}"'])       # -f script form
@@ -60,10 +66,21 @@ def test_dq_against_real_debugfs():
             subprocess.run(["debugfs", "-R", f'dump "/f{i}" {slim.dq(out)}', img],  # -R form
                            capture_output=True, text=True)
             assert os.path.exists(out) and open(out, "rb").read() == body, name
+        # A name INSIDE the image may hold a double quote on any computer: write it and read it back.
+        inside = '/with "quotes" too.bin'
+        body = b"quoted " * 40
+        src = os.path.join(work, "plain.bin"); open(src, "wb").write(body)
+        slim._run_debugfs_script(img, [f"write {slim.dq(src)} {slim.dq(inside)}"])
+        listing = subprocess.run(["debugfs", "-R", "ls -p /", img], capture_output=True, text=True).stdout
+        assert '/with "quotes" too.bin/' in listing, listing
+        out = os.path.join(work, "out quoted.bin")
+        slim.debugfs_script(img, f"dump {slim.dq(inside)} {slim.dq(out)}\nquit\n")
+        assert open(out, "rb").read() == body, "a name with a double quote inside the image round-trips"
         assert sorted(os.listdir(work)) == sorted(
-            ["t.img"] + [p + n for n in ("plain.bin", "with space.bin", 'with "quotes" too.bin')
-                         for p in ("", "out ")]), os.listdir(work)   # no stray half-named files
-        print("OK dq_against_real_debugfs: write and dump round-trip names with spaces and quotes")
+            ["t.img", "out quoted.bin"] + [p + n for n in local for p in ("", "out ")]), os.listdir(work)   # no stray half-named files
+        print("OK dq_against_real_debugfs: write and dump round-trip local names with spaces, an apostrophe "
+              "and brackets (and a double quote where this computer allows one), and a double quote in a name "
+              "inside the image")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

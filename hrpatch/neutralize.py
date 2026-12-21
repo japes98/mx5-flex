@@ -23,6 +23,7 @@ assert the rbin condition. All of it runs non-root via debugfs (brew e2fsprogs).
 """
 from __future__ import annotations
 import os, subprocess, tempfile
+from . import ipath
 from . import slim
 
 # Components whose executable must be neutered to a no-op if present. Each is
@@ -116,10 +117,10 @@ def _mask_service(img, unit_path, report):
     anything that pulls it, including socket activation) cannot start. Also drop
     its enable links."""
     meta = slim.capture_metadata(img)
-    base = os.path.basename(unit_path)
+    base = ipath.basename(unit_path)
     # drop any .wants enable links first
     for p, (_u, _g, m) in meta.items():
-        if os.path.basename(p) == base and _is(m, 0o120000) and ".wants/" in p:
+        if ipath.basename(p) == base and _is(m, 0o120000) and ".wants/" in p:
             _dbg_script(img, [f'rm "{p}"'])
             report["dropped_links"].append(p)
     # replace the unit with a symlink to /dev/null (mask)
@@ -140,7 +141,7 @@ def neutralize(img: str, disable_services=None) -> dict:
     # 1. stub the dangerous executables (match by basename, anywhere in the tree)
     for stem, required in STUB_COMPONENTS.items():
         hits = [p for p, (_u, _g, m) in meta.items()
-                if os.path.basename(p) == stem and _is(m, 0o100000)]
+                if ipath.basename(p) == stem and _is(m, 0o100000)]
         for p in hits:
             _stub_file(img, p, meta[p][2])
             report["stubbed"].append(p)
@@ -160,7 +161,7 @@ def neutralize(img: str, disable_services=None) -> dict:
     for stem in DROP_ENABLE_LINKS:
         units = {stem + suf for suf in _DROP_SUFFIXES}
         links = [p for p, (_u, _g, m) in meta.items()
-                 if os.path.basename(p) in units and _is(m, 0o120000) and ".wants/" in p]
+                 if ipath.basename(p) in units and _is(m, 0o120000) and ".wants/" in p]
         for p in links:
             _dbg_script(img, [f'rm "{p}"'])
             report["dropped_links"].append(p)
@@ -169,7 +170,7 @@ def neutralize(img: str, disable_services=None) -> dict:
     for stem in (disable_services if disable_services is not None else DISABLE_SERVICES_DEFAULT):
         unit = stem if stem.endswith(".service") else stem + ".service"
         meta2 = slim.capture_metadata(img)
-        unit_path = next((p for p in meta2 if os.path.basename(p) == unit
+        unit_path = next((p for p in meta2 if ipath.basename(p) == unit
                           and not p.endswith(".wants/" + unit)), None)
         _mask_service(img, unit_path or f"/etc/systemd/system/{unit}", report)
 

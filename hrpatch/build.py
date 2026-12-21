@@ -17,6 +17,7 @@ rootfs plus ONLY the enumerated changes.
 """
 from __future__ import annotations
 import os, tempfile, lzma, hashlib, subprocess, shutil, time, json
+from . import ipath
 from . import installer, containers as C, slim, neutralize, recon, hybrid, stage1 as _stage1, backup
 from .tmpdirs import owned_work
 
@@ -180,7 +181,7 @@ def _build_base(flex_installer, mx5_installer, work, *, include_optional=False,
     # shared gates
     neutralize.assert_no_rbin(base_img)
     hybrid.assert_data_isolated(base_img, data_mp=_iso.get("data_mp"),
-                                data_unit_base=os.path.basename(_iso.get("data_mount_unit", "")))
+                                data_unit_base=ipath.basename(_iso.get("data_mount_unit", "")))
     if mx5 and mx5["mx5_rootfs_img"]:
         hybrid.assert_hybrid_boot_layout(base_img)
     if strip_features:

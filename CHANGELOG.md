@@ -41,6 +41,19 @@ the toolkit — you do those steps yourself.
   Firmware Updater", Mac or Windows). "Adding your own sounds" at the end is a link to that
   README section on GitHub. Links open in your browser; the window can open those two pages
   and nothing else, and the app still downloads nothing.
+- For Windows: paths INSIDE the firmware image now always follow Linux rules
+  (`hrpatch/ipath.py`), on every platform. Before, they went through `os.path`, and on
+  Windows that treats a backslash as a separator, so systemd's unit name
+  `media-az01\x2dinternal.mount` was cut to `x2dinternal.mount` (45 places in `hybrid`,
+  `neutralize`, `stage0`, `stage1`, `build`, `backup`). macOS and Linux builds are unchanged.
+  Two tests keep it that way on every platform: the builders, the gates and a whole build are
+  run again under Windows path rules, and a scan refuses any new `os.path` name call in the
+  engine that is not listed as a path on this computer.
+- Desktop app: it only ever runs the 7-Zip it ships. With no bundled 7-Zip it says so instead
+  of using one that happens to be installed.
+- CI: an installer is offered for download only after all three platforms built the same
+  file tree. Installers from a run where that comparison failed, or did not happen, are
+  deleted.
 - The firmware and everything that writes to the MX5 are unchanged from v7.8: a build in a
   folder with spaces gives the same file tree as the v7.8 image (7951 entries).
 

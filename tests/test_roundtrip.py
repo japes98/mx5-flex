@@ -4119,6 +4119,159 @@ def test_debugfs_never_reads_a_script_from_stdin():
 TESTS += [test_image_walks_agree_without_a_host_tree, test_debugfs_never_reads_a_script_from_stdin]
 
 
+# ---------------------------------------------------------------------------- paths inside the image
+class _WindowsPathRules:
+    """While this is open, os.path.basename / dirname / split behave as they do on Windows, where a
+    backslash is a separator too. Paths on a Mac or Linux computer hold no backslash, so nothing
+    else changes; but any code that hands a path from INSIDE the image to os.path now gets the
+    Windows answer, on any computer. hrpatch.ipath is not affected (that is the point)."""
+    def __enter__(self):
+        import hrpatch.ipath                                 # bound to posixpath before the switch
+        self.saved = (os.path.basename, os.path.dirname, os.path.split)
+        real_base, real_dir, real_split = self.saved
+        self.seen = seen = []                                # image-looking names os.path was given
+        def wsplit(p):
+            if not isinstance(p, str):
+                return real_split(p)
+            if "\\" in p:
+                seen.append(p)
+            m = max(p.rfind("/"), p.rfind("\\"))
+            head, tail = p[:m + 1], p[m + 1:]
+            return (head.rstrip("/\\") or head), tail
+        os.path.split = wsplit
+        os.path.basename = lambda p: wsplit(p)[1] if isinstance(p, str) else real_base(p)
+        os.path.dirname = lambda p: wsplit(p)[0] if isinstance(p, str) else real_dir(p)
+        return self
+    def __exit__(self, *exc):
+        os.path.basename, os.path.dirname, os.path.split = self.saved
+
+
+def test_image_paths_use_posix_rules_on_every_platform():
+    """A path inside the image is a Linux path on every computer: a backslash is part of the name
+    (systemd's "media-az01\x2dinternal.mount"), never a separator. Checked three ways: the helper
+    itself; the builders and gates run again under Windows path rules (this is what failed on
+    Windows, and it fails the same way on a Mac or Linux if an os.path call comes back); and a
+    whole build plus flash gate under those rules."""
+    for t in ("mke2fs", "debugfs", "e2fsck", "tune2fs", "resize2fs"):
+        if not shutil.which(t):
+            print(f"SKIP image_paths_use_posix_rules_on_every_platform: {t} not found"); return
+    from hrpatch import ipath, build as B, stage1 as S1, recon, backup as BK
+    unit = "/etc/systemd/system/media-az01\\x2dinternal.mount"
+    assert ipath.basename(unit) == "media-az01\\x2dinternal.mount"
+    assert ipath.dirname(unit) == "/etc/systemd/system"
+    assert ipath.split(unit) == ("/etc/systemd/system", "media-az01\\x2dinternal.mount")
+    assert ipath.dirname("/boot") == "/" and ipath.basename("C:\\x") == "C:\\x"
+    assert ipath.join("/etc", "a\\b") == "/etc/a\\b" and ipath.splitext("/a\\b.mount") == ("/a\\b", ".mount")
+    assert ipath.dirname(f"/etc/systemd/system/{ipath.basename(unit)}.d/10-az01-hybrid.conf") == \
+        "/etc/systemd/system/media-az01\\x2dinternal.mount.d"
+    with _WindowsPathRules() as rules:
+        assert os.path.basename(unit) == "x2dinternal.mount"          # the Windows answer, here
+        assert ipath.basename(unit) == "media-az01\\x2dinternal.mount"
+        del rules.seen[:]
+        # the builders and gates that name the data unit (the fixtures carry the real unit names)
+        reruns = [test_stage0_builder, test_stage0b_builder, test_hybrid_guards, test_stage1_builder]
+        buf, out = io.StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            for t in reruns:
+                t()
+        finally:
+            sys.stdout = out
+        assert "SKIP" not in buf.getvalue(), buf.getvalue()
+        # a whole build and the flash gate (which builds its own reference with the same code)
+        work = tempfile.mkdtemp(prefix="hrtest-ipath-")
+        saved = (S1.KNOWN_FLEX_ROOTFS_SHA256, set(recon.KNOWN_STOCK_ROOTFS_SHA256), set(recon._ACCEPTED_OEM_UNLOCK_SHA256))
+        try:
+            flex, flex_sha, mx5, mx5_sha = _synthetic_installer_pair(work)
+            S1.KNOWN_FLEX_ROOTFS_SHA256 = flex_sha
+            recon.register_known_stock_rootfs(mx5_sha)
+            out_base = os.path.join(work, "live.img")
+            B.build_one(flex, mx5, out_base, "live")
+            img = out_base + ".rootfs.img"
+            B.assert_stage1_matches_reference(img, flex, mx5, "live", swap_logo=True)
+            tree = BK._walk_ext4(img)
+            names = [p for p in tree if "\\" in p]
+            assert names, "the made-up image should carry systemd's backslash unit names"
+            for p in names:                                  # each one in the folder it belongs to
+                assert ipath.dirname(p) in tree, p
+            dropins = [p for p in tree if p.endswith(".d/10-az01-hybrid.conf")]
+            assert any("\\x2d" in p for p in dropins), ("the data unit's drop-in folder keeps the unit's full name", dropins)
+            assert not [p for p in tree if p.startswith("/etc/systemd/system/x2d")], "no unit cut at its backslash"
+        finally:
+            S1.KNOWN_FLEX_ROOTFS_SHA256 = saved[0]
+            recon.KNOWN_STOCK_ROOTFS_SHA256.clear(); recon.KNOWN_STOCK_ROOTFS_SHA256.update(saved[1])
+            recon._ACCEPTED_OEM_UNLOCK_SHA256.clear(); recon._ACCEPTED_OEM_UNLOCK_SHA256.update(saved[2])
+            shutil.rmtree(work, ignore_errors=True)
+        assert not rules.seen, ("os.path was given a path from inside the image", sorted(set(rules.seen))[:5])
+    print("OK image_paths_use_posix_rules_on_every_platform: hrpatch.ipath keeps a backslash in the name; the "
+          f"{len(reruns)} builder and gate tests and a whole build with its flash gate pass under Windows path "
+          "rules, and os.path never saw a name from inside the image")
+
+
+# os.path calls in the engine that take a path on THIS computer. Anything not listed fails
+# test_engine_never_uses_os_path_for_image_paths until someone decides which kind of path it is:
+# a path inside the image uses hrpatch.ipath; a path on this computer is added here.
+_HOST_PATH_CALLS = {
+    "app.py": ["os.path.dirname(os.path.dirname(os.path.abspath(__file__)))", "os.path.dirname(os.path.abspath(__file__))",
+               "os.path.dirname(path)"],                                       # the log file's folder
+    "backup.py": ["os.path.dirname(__file__)"],
+    "cli.py": ["os.path.basename(path)"],                                      # the updater file the user named
+    "hostos.py": ["os.path.basename(path.rstrip('/\\\\'))"],                   # a dropped folder's name
+    "installer.py": ["os.path.basename(p)", "os.path.dirname(dst)", "os.path.basename(path)"],   # unpacked updater files
+    "receipt.py": ["os.path.dirname(os.path.abspath(__file__))"],
+    "sounds_backup.py": ["os.path.dirname(dst_file)"],                         # the user's backup folder
+    "stage0.py": ["os.path.dirname(__file__)"],
+    "stage1.py": ["os.path.dirname(__file__)", "os.path.basename(src)"],       # the logo PNG on this computer
+    "tmpdirs.py": ["os.path.dirname(path)"],
+    "wizard.py": ["os.path.dirname(os.path.abspath(mx5))"],
+}
+
+def test_engine_never_uses_os_path_for_image_paths():
+    """Static check, so the Windows bug cannot come back: in hrpatch/, os.path.basename / dirname /
+    split / splitext / normpath may only be called on a path on this computer (each such call is
+    listed above). No os.path.join or os.sep on something that starts like an image path, and no
+    ntpath or pathlib in the modules that edit the image."""
+    import ast, glob
+    root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hrpatch")
+    IMAGE_MODULES = {"hybrid.py", "neutralize.py", "stage0.py", "stage1.py", "slim.py", "build.py", "backup.py"}
+    problems, found = [], {}
+    for f in sorted(glob.glob(os.path.join(root, "*.py"))):
+        name = os.path.basename(f)
+        tree = ast.parse(open(f, encoding="utf-8").read())
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Attribute) \
+                    and n.func.value.attr == "path" and ast.unparse(n.func.value).split(".")[0] in ("os", "_os"):
+                call = ast.unparse(n)
+                if n.func.attr in ("basename", "dirname", "split", "splitext", "normpath"):
+                    found.setdefault(name, set()).add(call.replace("_os.", "os."))
+                    if call.replace("_os.", "os.") not in _HOST_PATH_CALLS.get(name, []):
+                        problems.append(f"{name}:{n.lineno}: {call}  (inside the image? use ipath; on this computer? list it)")
+                if n.func.attr == "join" and n.args and isinstance(n.args[0], ast.Constant) \
+                        and isinstance(n.args[0].value, str) and n.args[0].value.startswith("/") and name in IMAGE_MODULES:
+                    problems.append(f"{name}:{n.lineno}: {call}  (an image path joined with os.path)")
+            if name in IMAGE_MODULES:
+                if isinstance(n, ast.Attribute) and n.attr in ("sep", "altsep") and ast.unparse(n.value) in ("os", "os.path"):
+                    problems.append(f"{name}:{n.lineno}: {ast.unparse(n)} in a module that edits the image")
+                if isinstance(n, (ast.Import, ast.ImportFrom)):
+                    mods = [a.name for a in n.names] + [getattr(n, "module", None) or ""]
+                    if any(m in ("ntpath", "pathlib") for m in mods):
+                        problems.append(f"{name}:{n.lineno}: imports {mods} in a module that edits the image")
+    assert not problems, "\n" + "\n".join(problems)
+    stale = [f"{k}: {c}" for k, calls in _HOST_PATH_CALLS.items() for c in calls if c not in found.get(k, set())]
+    assert not stale, ("listed host-path calls that are no longer in the engine", stale)
+    # the check itself catches the bug: the old line is refused
+    old = ast.parse("def f(unit):\n    return os.path.basename(unit)\n")
+    call = next(ast.unparse(n) for n in ast.walk(old) if isinstance(n, ast.Call))
+    assert call not in _HOST_PATH_CALLS.get("hybrid.py", []) and call not in _HOST_PATH_CALLS.get("neutralize.py", [])
+    uses = sum(open(f, encoding="utf-8").read().count("ipath.") for f in glob.glob(os.path.join(root, "*.py")))
+    assert uses >= 40, uses
+    print(f"OK engine_never_uses_os_path_for_image_paths: {sum(len(v) for v in found.values())} os.path name calls in "
+          f"the engine, each a listed path on this computer; {uses} image-path calls go through hrpatch.ipath")
+
+
+TESTS += [test_image_paths_use_posix_rules_on_every_platform, test_engine_never_uses_os_path_for_image_paths]
+
+
 # ---------------------------------------------------------------------------- Windows
 # The ONLY tests Windows may leave out, each with its reason. On Windows the terminal tool does not
 # exist: the desktop app is the only way in, and it talks to the MX5 through libusb. So everything

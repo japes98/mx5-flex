@@ -825,6 +825,29 @@ def _fake_7z(folder, name):
     open(p, "w").write("#!/bin/sh\nexit 0\n"); os.chmod(p, 0o755)
     return p
 
+def test_ci_publishes_an_installer_only_after_all_platforms_compare_equal():
+    """The flash gate on one platform cannot see a mistake that platform makes in both the build and
+    its reference; the workflow's compare job can. So: every build platform must be in the compare,
+    the installers are held as "unverified" by the build job, become downloads only in a job that
+    needs compare, and the held copies are deleted at the end of every run."""
+    import re
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    wf = open(os.path.join(root, ".github", "workflows", "desktop.yml"), encoding="utf-8").read()
+    build, rest = wf.split("\n  compare:\n", 1)
+    compare, rest = rest.split("\n  publish:\n", 1)
+    publish, discard = rest.split("\n  discard:\n", 1)
+    rows = re.findall(r"- \{ name: ([\w-]+),", build)
+    ok(len(rows) == 3 and "windows-x64" in rows, f"build platforms: {rows}")
+    want = re.search(r'PLATFORMS: "([^"]+)"', compare).group(1).split()
+    ok(sorted(want) == sorted(rows), f"compare requires every build platform, Windows included: {want}")
+    ok("sorted(seen) != want" in compare and "!= 1" in compare and "sys.exit(" in compare, "compare fails unless all are present and identical")
+    ok("needs: build" in compare and "if:" not in compare, "compare does not run (and so nothing is published) if any build failed")
+    ok("MX5-flex-" not in build and 'name: "unverified-${{ matrix.name }}"' in build, "the build job only holds installers as unverified")
+    ok("needs: compare" in publish and "if:" not in publish, "installers are published only after compare passed")
+    ok(sorted(re.findall(r"name: MX5-flex-([\w-]+),", publish)) == sorted(rows), "one download per platform")
+    ok("if: always()" in discard and 'startswith("unverified-")' in discard and "-X DELETE" in discard,
+       "unverified installers are deleted at the end of every run")
+
 def test_bundled_7zip_is_preferred():
     from hrpatch import installer as I
     old = dict(os.environ)
@@ -835,14 +858,23 @@ def test_bundled_7zip_is_preferred():
         os.environ.pop("HRPATCH_TOOLS_DIR", None)
         ok(I._find_7z() == "7zz", "terminal tool: the system 7-Zip, by name")
         os.environ["HRPATCH_TOOLS_DIR"] = tools                 # the app: an empty tools folder
-        ok(I._find_7z() == "7zz", "no bundled 7-Zip: fall back to the system one")
+        ok(I._find_7z() is None and not I.has_7z(), "the app never falls back to a system 7-Zip")
         bundled = _fake_7z(tools, "7za")                        # what the Windows app ships
-        ok(I._find_7z() == bundled, "the bundled 7za wins over a system 7zz/7z")
+        same = lambda a, b: a is not None and os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+        ok(same(I._find_7z(), bundled), f"the bundled 7za wins over a system 7zz/7z: {I._find_7z()!r} vs {bundled!r}")
+        ok(I._find_7z() == bundled, f"and it is named exactly as the file is: {I._find_7z()!r}")
         ok(os.path.isabs(I._find_7z()) and " " in I._find_7z(), "full path, folder with a space")
+        cwd = os.getcwd()
+        try:                                                    # a 7-Zip in the current folder is never picked up
+            os.chdir(sysbin)
+            ok(same(I._find_7z(), bundled), "a 7zz in the current folder does not win")
+        finally:
+            os.chdir(cwd)
         os.environ["PATH"] = ""
         ok(I._find_7z() == bundled and I.has_7z(), "works with nothing on PATH at all")
         os.remove(bundled)
-        ok(I._find_7z() is None and not I.has_7z(), "nothing anywhere: reported as missing")
+        os.environ["PATH"] = sysbin
+        ok(I._find_7z() is None and not I.has_7z(), "no bundled 7-Zip: reported as missing, the system one is not used")
     finally:
         os.environ.clear(); os.environ.update(old)
 
