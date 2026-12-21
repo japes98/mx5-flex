@@ -55,7 +55,36 @@ presets.
 - **USB audio** (using the MX5 as a sound card for your computer).
 - **Factory reset.** Avoid it for now: it may erase files you've added.
 
-## How it works
+## How it works, and why it's built to be safe
+
+Think of the MX5 as a small computer with three parts:
+
+- **A startup chip (the bootloader).** It starts the pedal and runs update mode
+  (footswitches 1 and 2 at power-on).
+- **A system drive.** It holds the operating system and the HeadRush app together.
+  This is what HeadRush's updaters replace.
+- **A separate drive for your stuff:** rigs, presets, IRs and settings.
+
+The MX5 and the Flex Prime use the same processor, so the Flex Prime's system can run
+on the MX5. MX5-flex takes the Flex Prime system out of HeadRush's own Flex Prime 5.2.0
+updater and adds two small files from HeadRush's MX5 2.7 updater: the startup
+instructions and the map of the MX5's hardware. It also makes a few small changes so it
+fits the MX5, such as the control mapping and blocking in-app updates. The Flex Prime
+app itself is not modified at all. Then it writes the result to the MX5's system drive.
+
+**What makes this as safe as we could make it:**
+
+- **The startup chip is never touched,** so update mode always works, even if an
+  install goes wrong.
+- **Only the system drive is ever written.** Your rigs and settings live on the other
+  drive, so they're still there when you go back.
+- **Going back writes HeadRush's original MX5 2.7 system back to the system drive,**
+  taken straight from HeadRush's own updater. It's the same system every MX5 on 2.7 has.
+- **Nothing is downloaded from us.** Everything is built on your own computer from
+  HeadRush's official files, and checked against a known-good result before anything is
+  written. The tool stops if your MX5 doesn't look exactly as expected.
+
+### The details
 
 **Same chip, two pedals.** The MX5 and the Flex Prime are built on the same
 Rockchip RK3288 platform. HeadRush's firmware identifies each board by a hardware
