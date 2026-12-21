@@ -32,10 +32,15 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
     steps:
       - uses: actions/checkout@v4
+      # Signing only when the secrets exist. An EMPTY signing variable still makes Tauri try to
+      # sign, so the unsigned build must not see these variables at all.
+      - name: Is signing set up?
+        id: sig
+        env:
+          ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: echo "signed=$([ -n "$ID" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - uses: actions/setup-node@v4
@@ -70,8 +75,8 @@ jobs:
       - name: Fetch the two official updaters (test input only, never published)
         run: |
           mkdir -p "$RUNNER_TEMP/upd"
-          curl -fsSL -o "$RUNNER_TEMP/upd/flex.zip" "$FLEX_URL"
-          curl -fsSL -o "$RUNNER_TEMP/upd/mx5.zip" "$MX5_URL"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/upd/flex.zip" "$FLEX_URL"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/upd/mx5.zip" "$MX5_URL"
       - name: Build + unchanged gate with the frozen engine and bundled tools
         run: |
           python desktop/ci/smoke.py --flex "$RUNNER_TEMP/upd/flex.zip" --mx5 "$RUNNER_TEMP/upd/mx5.zip" \
@@ -83,8 +88,9 @@ jobs:
 
       # ---- macOS: sign what's inside the app before Tauri signs and notarizes the app itself
       - name: Import signing certificate and sign nested binaries (macOS)
-        if: runner.os == 'macOS' && env.APPLE_SIGNING_IDENTITY != ''
+        if: runner.os == 'macOS' && steps.sig.outputs.signed == 'true'
         env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
@@ -98,7 +104,7 @@ jobs:
           security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
           bash desktop/ci/sign-macos.sh
       - name: Write the notarization key (macOS)
-        if: runner.os == 'macOS' && env.APPLE_SIGNING_IDENTITY != ''
+        if: runner.os == 'macOS' && steps.sig.outputs.signed == 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/keys"
           echo "${{ secrets.APPLE_API_KEY_P8 }}" > "$RUNNER_TEMP/keys/AuthKey.p8"
@@ -108,9 +114,16 @@ jobs:
       - name: Install app build dependencies
         working-directory: desktop
         run: npm install --no-audit --no-fund
-      - name: Build the app
+      - name: Build the app (unsigned)
+        if: steps.sig.outputs.signed != 'true'
+        uses: tauri-apps/tauri-action@v0
+        with:
+          projectPath: desktop
+      - name: Build the app (signed and notarized)
+        if: steps.sig.outputs.signed == 'true'
         uses: tauri-apps/tauri-action@v0
         env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
