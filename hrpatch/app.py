@@ -370,24 +370,153 @@ class Stage:
 
 
 # --------------------------------------------------------------------------- tools
+E2FS_TOOLS = ("e2fsck", "debugfs", "resize2fs", "mke2fs", "dumpe2fs")
+USB_PART = "the USB connection (libusb)"
+
+
 def _required_tools_missing():
-    """Return the list of required tools that are not on PATH (reuses preflight's list)."""
-    from . import preflight, slim, recon
+    """Return the list of required tools that are not on PATH (reuses preflight's list). With the
+    libusb transport there is no fastboot program to look for: whether libusb loads, and why not,
+    is _tools_that_cannot_run's business."""
+    from . import preflight, slim, recon, hostos
     slim._ensure_tools_path()
     missing = []
-    if not recon.have_fastboot():             # the program, or libusb, per hostos.fastboot_backend()
+    if hostos.fastboot_backend() != "libusb" and not recon.have_fastboot():
         missing.append("fastboot")
-    for name in ("e2fsck", "debugfs", "resize2fs", "mke2fs", "dumpe2fs"):
+    for name in E2FS_TOOLS:
         if not shutil.which(name):
             missing.append(name)
     return missing
 
 
+def _run_problem(argv):
+    """None if the program starts and ends like a program (these tools answer -V with 0 or 1), else
+    why not, in the system's own words: it cannot be started (no permission, not a program for
+    this computer), or it dies at once (on Windows a missing DLL ends it with a huge status)."""
+    import subprocess
+    try:
+        p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return str(e) or type(e).__name__
+    if p.returncode in (0, 1):
+        return None
+    said = ((p.stderr or "") + (p.stdout or "")).strip().splitlines()
+    code = f"0x{p.returncode & 0xFFFFFFFF:08X}" if p.returncode > 255 or p.returncode < 0 else str(p.returncode)
+    return f"it stopped at once with status {code}" + (f" ({said[0][:200]})" if said else "")
+
+
+def _in_tools_folder(name):
+    """The file for a tool in the app's tools folder, whether or not it can be run, else None."""
+    from . import hostos
+    d = hostos.tools_dir()
+    for cand in ((name, name + ".exe") if d else ()):
+        if os.path.isfile(os.path.join(d, cand)):
+            return os.path.join(d, cand)
+    return None
+
+
+def _is_in_tools_folder(p):
+    """True if this file on the computer sits directly in the app's tools folder."""
+    from . import hostos
+    return os.path.dirname(os.path.abspath(p)) == os.path.abspath(hostos.tools_dir())
+
+
+def _tools_that_cannot_run(deep=False):
+    """[(name, path tried, the real reason)] for every needed part that IS here but cannot be loaded
+    or run. Never just "missing": the reason is what the system said. deep=True (the check-tools
+    command) also starts libusb (libusb_init / libusb_exit) and runs tune2fs and the bundled 7-Zip."""
+    from . import hostos, slim
+    slim._ensure_tools_path()
+    out = []
+    if hostos.fastboot_backend() == "libusb":
+        from . import fastboot_usb
+        why = fastboot_usb.load_problem(start=deep)
+        if not why and deep and hostos.tools_dir():
+            why = _not_the_bundled_libusb(*fastboot_usb.loaded_from())
+        if why:
+            out.append((USB_PART, "", why))
+    for name in E2FS_TOOLS + (("tune2fs",) if deep else ()):
+        path = shutil.which(name) or _in_tools_folder(name)   # there, though the system will not run it
+        if path:
+            why = _run_problem([path, "-V"])
+            if not why and deep and hostos.tools_dir() and not _is_in_tools_folder(path):
+                why = "it is not the copy in the app's tools folder"
+            if why:
+                out.append((name, path, why))
+    if deep and hostos.tools_dir():
+        from . import installer as _I
+        sevenz = _I._find_7z()
+        why = _run_problem([sevenz, "i"]) if sevenz else "it is not in the app's tools folder"
+        if why:
+            out.append(("7-Zip", sevenz or hostos.tools_dir(), why))
+    return out
+
+
+def _not_the_bundled_libusb(used, refused):
+    """check-tools, with a tools folder: libusb must have come FROM that folder. If a copy elsewhere
+    on this computer was loaded instead, say what was wrong with the app's own."""
+    from . import hostos
+    d = os.path.abspath(hostos.tools_dir())
+    inside = lambda p: _is_in_tools_folder(p) and os.path.isfile(p)
+    if used and inside(used):
+        return None
+    mine = [why if c in why else f"{c}: {why}" for c, why in refused if inside(c)]
+    return ("; ".join(mine) if mine else f"there is no libusb library in {d}") + f" (a copy outside the app loaded instead: {used})"
+
+
+def _cannot_run_text(name, path, why):
+    if name == USB_PART:
+        if why.startswith("libusb loaded but"):
+            return f"{USB_PART} couldn't be started: {why}"
+        return f"{USB_PART} couldn't be loaded: {why}"
+    return f"{name} is here but can't be run ({path}): {why}"
+
+
+def check_tools(args):
+    """`check-tools`: every part the flows need, loaded or run for real, each with its own error.
+    Exit 0 only if all of them work. CI runs it right after the tools are built, and again on the
+    installed app, with the app's own settings (HRPATCH_TOOLS_DIR, HRPATCH_FASTBOOT=libusb)."""
+    from . import hostos
+    hostos.apply_tools_path()
+    missing = _required_tools_missing()
+    broken = _tools_that_cannot_run(deep=True)
+    missing = [m for m in missing if m not in [b[0] for b in broken]]
+    print(f"tools folder: {hostos.tools_dir() or '(none: tools come from PATH)'}; USB through: {hostos.fastboot_backend()}")
+    for name in missing:
+        print(f"MISSING  {name}")
+    for name, path, why in broken:
+        print("BROKEN   " + _cannot_run_text(name, path, why))
+    if missing or broken:
+        return 1
+    if hostos.fastboot_backend() == "libusb":
+        from . import fastboot_usb
+        print(f"OK       libusb loads and starts: {fastboot_usb.loaded_from()[0]}")
+    from . import installer as _I
+    for name in E2FS_TOOLS + ("tune2fs",):
+        print(f"OK       {name} runs: {shutil.which(name)}")
+    if hostos.tools_dir():
+        print(f"OK       7-Zip runs: {_I._find_7z()}")
+    print("OK       every part loads and runs")
+    return 0
+
+
 def _ensure_tools(ui, *, windows_exe=False):
     missing = _required_tools_missing()
-    if not missing:
+    broken = _tools_that_cannot_run()
+    missing = [m for m in missing if m not in [b[0] for b in broken]]   # there but unusable is not "missing"
+    if not missing and not broken:
         ui.say("  " + ui.green("Tools ready."))
         return
+    if broken:
+        # Here but refused by the system. Nothing a setup script can install; say exactly what the
+        # system said, on the screen and in the log.
+        lines = [_cannot_run_text(*b) for b in broken]
+        for line in lines:
+            ui.say("  " + (line[0].upper() + line[1:] if line.startswith("the ") else line))
+        raise AppError("; ".join(lines) + ".",
+                       next_steps=ui.t("Reinstall the tools (./setup.sh), then run this again.",
+                                       "Download the app again and reinstall it. If it happens again, "
+                                       "send us this message."))
     ui.say("  Some tools this needs aren't installed yet:")
     for m in missing:
         ui.say(f"    - {m}")

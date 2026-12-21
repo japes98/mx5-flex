@@ -73,6 +73,21 @@ jobs:
         if: runner.os == 'macOS'
         run: bash desktop/tools/build-tools.sh
 
+      # ---- every bundled part must load or run HERE, under the native Python that runs the engine
+      # (on Windows that is not Cygwin, which built them). `check-tools` goes the engine's own way:
+      # ctypes loads the libusb in the tools folder by its full path and calls libusb_init and
+      # libusb_exit; debugfs, e2fsck, resize2fs, mke2fs, dumpe2fs and tune2fs are run with -V and the
+      # bundled 7-Zip with `i`. A part that is there but cannot load or run fails this step with
+      # its own error (a DLL without the "execute" right on NTFS: access denied), not a later one.
+      - name: Every bundled tool loads and runs (native Python)
+        env:
+          HRPATCH_FASTBOOT: libusb
+          HRPATCH_TOOLS_DIR: ${{ github.workspace }}/desktop/src-tauri/resources/tools
+        run: |
+          ls -la desktop/src-tauri/resources/tools
+          if [ "$RUNNER_OS" = "Windows" ]; then icacls 'desktop\src-tauri\resources\tools\libusb-1.0.dll' || true; fi
+          python -m hrpatch check-tools
+
       # ---- engine: tests, freeze, then the no-pedal smoke test with ONLY the bundled tools
       # All three suites always run, so one failure does not hide the others. A SKIP is a failure on
       # macOS. On Windows only the tests NAMED in WINDOWS_SKIPS (tests/test_roundtrip.py) and
@@ -157,6 +172,28 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
         with:
           projectPath: desktop
+      # ---- Windows: what the INSTALLER puts on the disk must still load and run. Install it silently
+      # into a scratch folder, then ask the installed engine to check the installed tools folder.
+      - name: The installed app's tools load and run (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          if (-not $setup) { throw "no NSIS installer was built" }
+          $dir = Join-Path $env:RUNNER_TEMP "installed-app"
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList "/S", "/D=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "the installer ended with status $($p.ExitCode)" }
+          $dll = Get-ChildItem -Path $dir -Recurse -Filter libusb-1.0.dll | Select-Object -First 1
+          $engine = Get-ChildItem -Path $dir -Recurse -Filter mx5flex-engine.exe | Select-Object -First 1
+          if (-not $dll -or -not $engine) {
+            Get-ChildItem -Path $dir -Recurse | ForEach-Object { $_.FullName }
+            throw "the installed app has no tools folder with libusb-1.0.dll, or no engine"
+          }
+          icacls $dll.FullName
+          $env:HRPATCH_TOOLS_DIR = $dll.DirectoryName
+          $env:HRPATCH_FASTBOOT = "libusb"
+          & $engine.FullName check-tools
+          if ($LASTEXITCODE -ne 0) { throw "a part of the INSTALLED app does not load or run (status $LASTEXITCODE)" }
       # NOT the download yet: an installer is only offered once `compare` has shown that all three
       # platforms built the same file tree (the `publish` job). Until then it is held under a name
       # that says so, and the `discard` job deletes it when the run ends, whatever happened.

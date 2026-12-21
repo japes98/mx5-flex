@@ -4237,7 +4237,8 @@ def test_image_paths_use_posix_rules_on_every_platform():
 # a path inside the image uses hrpatch.ipath; a path on this computer is added here.
 _HOST_PATH_CALLS = {
     "app.py": ["os.path.dirname(os.path.dirname(os.path.abspath(__file__)))", "os.path.dirname(os.path.abspath(__file__))",
-               "os.path.dirname(path)"],                                       # the log file's folder
+               "os.path.dirname(path)",                                        # the log file's folder
+               "os.path.dirname(os.path.abspath(p))"],                         # is a tool in the app's tools folder?
     "backup.py": ["os.path.dirname(__file__)"],
     "cli.py": ["os.path.basename(path)"],                                      # the updater file the user named
     "hostos.py": ["os.path.basename(path.rstrip('/\\\\'))"],                   # a dropped folder's name

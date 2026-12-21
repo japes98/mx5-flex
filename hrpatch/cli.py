@@ -139,6 +139,9 @@ def main(argv=None):
     if argv and argv[0] == "wizard":
         from . import wizard
         return wizard.run(argv[1:])
+    if argv and argv[0] == "check-tools":
+        from . import app as A
+        return A.check_tools(list(argv[1:]))
     if argv and argv[0] in ("install", "restore", "diagnose"):
         # the plain-language, one-command front-end (what `./mx5-flex` runs)
         from . import app as A

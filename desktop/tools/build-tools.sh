@@ -164,4 +164,17 @@ TXT
 for f in e2fsprogs-NOTICE.txt libusb-COPYING.txt 7-Zip-License.txt SOURCES.txt; do
   [ -s "$out/LICENSES/$f" ] || { echo "missing licence file: LICENSES/$f" >&2; exit 1; }
 done
+# ---------------------------------------------------------------- permissions
+# Everything at the top of the tools folder is a program or a library the engine loads, so every
+# one of them must be readable AND executable by everyone. This matters most on Windows: a DLL
+# unpacked by Cygwin's 7z and copied with Cygwin's cp arrives rw-r----- ; on NTFS that is an ACL
+# with no "execute" right, and Windows then refuses to load it (LoadLibrary: access denied), though
+# the file is there. The licence texts only need to be readable.
+chmod 755 "$out" "$out/LICENSES"
+find "$out" -maxdepth 1 -type f -exec chmod 755 {} +
+find "$out/LICENSES" -type f -exec chmod 644 {} +
+for f in "$out"/*; do
+  [ -f "$f" ] || continue
+  [ -r "$f" ] && [ -x "$f" ] || { echo "not readable and executable after chmod: $f" >&2; ls -la "$f" >&2; exit 1; }
+done
 echo "tools ->"; ls -la "$out"

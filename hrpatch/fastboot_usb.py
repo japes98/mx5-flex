@@ -208,11 +208,22 @@ def run(args, serial=None, timeout=10):
 
 def available() -> bool:
     """True if libusb can be loaded (so this transport can be used at all)."""
+    return load_problem() is None
+
+
+def load_problem(start=False):
+    """None when libusb loads, else the real reason as text: the file that was tried and what the
+    system said about it. A library that is there but cannot be loaded (no permission, a missing
+    dependency, the wrong architecture) must never be reported as merely "missing".
+    start=True also starts and stops it (libusb_init / libusb_exit), as `check-tools` does."""
     try:
-        _load_libusb()
-        return True
-    except TransportError:
-        return False
+        if start:
+            _Usb().close()
+        else:
+            _load_libusb()
+        return None
+    except TransportError as e:
+        return str(e)
 
 
 # =========================================================================== libusb (ctypes)
@@ -246,16 +257,18 @@ class _ConfigDescriptor(Structure):
 
 
 _lib = None
+_lib_path = None
+_lib_refused = []
 def _load_libusb():
-    global _lib
+    global _lib, _lib_path, _lib_refused
     if _lib is not None:
         return _lib
-    last = None
+    tried = []                                   # (what was tried, what the system said)
     for cand in hostos.libusb_candidates():
         try:
             lib = ctypes.CDLL(cand)
         except OSError as e:
-            last = e
+            tried.append((cand, str(e) or type(e).__name__))
             continue
         lib.libusb_init.argtypes = [POINTER(c_void_p)]
         lib.libusb_exit.argtypes = [c_void_p]; lib.libusb_exit.restype = None
@@ -277,9 +290,35 @@ def _load_libusb():
         lib.libusb_set_auto_detach_kernel_driver.argtypes = [c_void_p, c_int]
         lib.libusb_get_string_descriptor_ascii.argtypes = [c_void_p, c_uint8, c_char_p, c_int]
         lib.libusb_bulk_transfer.argtypes = [c_void_p, c_ubyte, c_void_p, c_int, POINTER(c_int), c_uint]
-        _lib = lib
+        _lib, _lib_path, _lib_refused = lib, cand, tried
         return lib
-    raise TransportError(f"libusb could not be loaded ({last})")
+    raise TransportError(_why_not_loaded(tried))
+
+
+def loaded_from():
+    """(the name or path libusb was loaded from, [(candidate tried before it, the system's error)]),
+    or (None, []) before a successful load. `check-tools` uses it to make sure the library in use
+    is the app's own copy and not one that happened to be on this computer."""
+    return _lib_path, list(_lib_refused)
+
+
+def _error_name(lib, rc):
+    """libusb's own name for an error code (", LIBUSB_ERROR_ACCESS"), or "" if it will not say."""
+    try:
+        lib.libusb_error_name.argtypes = [c_int]; lib.libusb_error_name.restype = ctypes.c_char_p
+        return ", " + lib.libusb_error_name(rc).decode("ascii", "replace")
+    except Exception:
+        return ""
+
+
+def _why_not_loaded(tried):
+    """The reason libusb could not be loaded, for the user and the log. A file that IS on this
+    computer and was refused is the real story (the system's own error, with the path); only when
+    there is no such file is the answer "not found", with everything that was tried."""
+    there = [(c, why) for c, why in tried if os.path.isfile(c)]
+    if there:
+        return "; ".join(why if c in why else f"{c}: {why}" for c, why in there)   # some systems name the file themselves
+    return "no libusb library was found (tried: " + ", ".join(c for c, _ in tried) + ")"
 
 
 class _Found:
@@ -322,8 +361,10 @@ class _Usb:
     def __init__(self):
         self.lib = _load_libusb()
         self.ctx = c_void_p()
-        if self.lib.libusb_init(byref(self.ctx)) != 0:
-            raise TransportError("libusb could not start")
+        rc = self.lib.libusb_init(byref(self.ctx))
+        if rc != 0:
+            raise TransportError(f"libusb loaded but could not start (libusb_init returned {rc}"
+                                 f"{_error_name(self.lib, rc)})")
         self._refs = []
 
     def close(self):

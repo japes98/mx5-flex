@@ -810,6 +810,72 @@ def test_app_wording_never_names_a_terminal_command():
     text = " ".join(e.get("text", "") for e in ev)
     ok("missing some of its parts: debugfs." in text and "Download the app again" in text, "missing parts: " + text)
     ok(not any(e.get("event") == "prompt" for e in ev) and _terminal_words_in(ev) == [], "and nothing to answer")
+    # a part that is THERE but cannot be loaded or run: the real reason, never "missing" or "fastboot"
+    tools = tempfile.mkdtemp(prefix="hr tools ")
+    old_env = dict(os.environ); saved = (A._required_tools_missing, H._path_applied, F._lib, F._lib_path, F._lib_refused)
+    try:
+        lib = os.path.join(tools, "libusb-1.0.dll" if H.IS_WINDOWS else "libusb-1.0.0.dylib" if H.IS_MAC else "libusb-1.0.so.0")
+        open(lib, "w").write("this is not a library")
+        os.environ.update(HRPATCH_TOOLS_DIR=tools, HRPATCH_FASTBOOT="libusb")
+        os.environ["PATH"] = tools                       # nothing else to find
+        A._required_tools_missing = lambda: []
+        F._lib = None
+        saved_cands = H.libusb_candidates
+        H.libusb_candidates = lambda: [lib, "libusb-not-anywhere"]
+        try:
+            why = F.load_problem()
+            ok(why and lib in why and "libusb-not-anywhere" not in why, f"the reason names the file that was refused: {why!r}")
+            try:
+                ctypes_said = None
+                import ctypes; ctypes.CDLL(lib)
+            except OSError as e:
+                ctypes_said = str(e)
+            ok(ctypes_said and ctypes_said in why, f"and carries the system's own error text {ctypes_said!r}: {why!r}")
+            ev = shown(A._ensure_tools)
+            text = " ".join(e.get("text", "") for e in ev)
+            ok("the USB connection (libusb) couldn't be loaded: " in text and lib in text and ctypes_said in text,
+               "the user sees the reason and the path: " + text)
+            ok("fastboot" not in text.lower() and "missing some of its parts" not in text, "and is not told fastboot is missing: " + text)
+            ok("Download the app again" in text and _terminal_words_in(ev) == [], "with the app's next step: " + text)
+            H.libusb_candidates = lambda: ["libusb-not-anywhere", "libusb-nor-here"]
+            why = F.load_problem()
+            ok(why == "no libusb library was found (tried: libusb-not-anywhere, libusb-nor-here)", f"nothing there at all: {why!r}")
+            # libusb loads but will not start: its own error code is the reason
+            import types
+            F._lib = types.SimpleNamespace(libusb_init=lambda ctx: -3, libusb_error_name=lambda rc: b"LIBUSB_ERROR_ACCESS")
+            why = F.load_problem(start=True)
+            ok(why == "libusb loaded but could not start (libusb_init returned -3, LIBUSB_ERROR_ACCESS)", f"start failure: {why!r}")
+            ok(F.load_problem() is None, "the app's own check is the load, as before")
+        finally:
+            H.libusb_candidates = saved_cands; F._lib = None
+        # a tool that is in the tools folder but is not a program this computer can run
+        os.environ["HRPATCH_FASTBOOT"] = "exe"
+        A._required_tools_missing = lambda: []
+        bad = os.path.join(tools, "debugfs" + (".exe" if os.name == "nt" else ""))
+        open(bad, "wb").write(b"\x00not a program\x00" * 8); os.chmod(bad, 0o755)
+        got = A._tools_that_cannot_run()
+        ok(len(got) == 1 and got[0][0] == "debugfs" and os.path.samefile(got[0][1], bad) and got[0][2],
+           f"a tool that cannot be started is reported with its path and the system's reason: {got}")
+        ev = shown(A._ensure_tools)
+        text = " ".join(e.get("text", "") for e in ev)
+        ok("debugfs is here but can't be run (" in text and got[0][2] in text and "missing some of its parts" not in text,
+           "and the user sees that: " + text)
+        ok(_terminal_words_in(ev) == [], "in the app's words")
+        # one that starts and dies at once (on Windows: a missing DLL) is reported with its status
+        ok(A._run_problem([sys.executable, "-c", "import sys; sys.stderr.write('cannot open shared object\\n'); sys.exit(127)"])
+           == "it stopped at once with status 127 (cannot open shared object)", "a tool that dies at once")
+        ok(A._run_problem([sys.executable, "-c", "import sys; sys.exit(1)"]) is None, "status 1 (usage) still counts as running")
+        # check-tools: exit status 1 and one BROKEN line per part, each with its reason
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = A.check_tools([])
+        out = buf.getvalue()
+        ok(rc == 1 and "BROKEN   debugfs is here but can't be run (" in out and "OK " not in out, "check-tools fails with the reason: " + out)
+    finally:
+        os.environ.clear(); os.environ.update(old_env)
+        A._required_tools_missing, H._path_applied, F._lib, F._lib_path, F._lib_refused = saved
+        shutil.rmtree(tools, ignore_errors=True)
     # and the terminal tool still says exactly what it said
     tui = A.UI()
     ok(tui.in_app is False and tui.t("terminal", "app") == "terminal", "terminal wording is the default")
@@ -847,6 +913,23 @@ def test_ci_publishes_an_installer_only_after_all_platforms_compare_equal():
     ok(sorted(re.findall(r"name: MX5-flex-([\w-]+),", publish)) == sorted(rows), "one download per platform")
     ok("if: always()" in discard and 'startswith("unverified-")' in discard and "-X DELETE" in discard,
        "unverified installers are deleted at the end of every run")
+    # every bundled part is loaded or run right after the tools are built, on every platform, and
+    # on Windows once more from where the installer put it, before anything is uploaded
+    names = re.findall(r"- name: (.+)", build)
+    first = "Every bundled tool loads and runs (native Python)"
+    ok(first in names and names.index(first) == names.index("Build bundled tools (macOS)") + 1, f"tools are checked right after they are built: {names}")
+    step = build.split("- name: " + first, 1)[1].split("- name:", 1)[0]
+    ok("if:" not in step and "HRPATCH_FASTBOOT: libusb" in step and "HRPATCH_TOOLS_DIR:" in step and "python -m hrpatch check-tools" in step,
+       "by the native Python, with the app's settings, on every platform")
+    inst = "The installed app's tools load and run (Windows)"
+    ok(inst in names and names.index(inst) > names.index("Build the app (unsigned)"), "the installed copy is checked after the app is built")
+    step = build.split("- name: " + inst, 1)[1]
+    ok(step.index("check-tools") < step.index("upload-artifact") and '"/S"' in step and "$LASTEXITCODE -ne 0" in step,
+       "and before the installer is uploaded")
+    tools_sh = open(os.path.join(root, "desktop", "tools", "build-tools.sh"), encoding="utf-8").read()
+    ok('find "$out" -maxdepth 1 -type f -exec chmod 755 {} +' in tools_sh
+       and tools_sh.index("-exec chmod 755") > tools_sh.index('cp 7zip-pkg/x64/7za.exe "$out/"'),
+       "the tools build makes every shipped program and library executable, after the last one is copied in")
 
 def test_bundled_7zip_is_preferred():
     from hrpatch import installer as I

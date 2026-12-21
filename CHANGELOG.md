@@ -22,6 +22,16 @@ the toolkit — you do those steps yourself.
 - For Windows: files written into the image keep Unix line ends, and a 7-Zip that cannot
   start is treated like one that found nothing. On macOS and Linux both give the same bytes
   and the same answers as before.
+- Desktop app (not released): **a part that is there but cannot be loaded or run is reported
+  with the system's own reason**, not as "missing". On Windows the bundled `libusb-1.0.dll` came
+  out of the tools build without the "execute" right, Windows refused to load it, and the app
+  said "missing some of its parts: fastboot". Now: "the USB connection (libusb) couldn't be
+  loaded: <file>: <what the system said>", and for a tool "debugfs is here but can't be run
+  (<file>): <reason>". `build-tools.sh` makes every shipped program and library readable and
+  executable. New command `check-tools` loads libusb (and starts it), runs each e2fsprogs tool
+  and the bundled 7-Zip, and prints each failure with its reason; CI runs it right after the
+  tools build and, on Windows, again on the copy the installer puts on the disk. The terminal
+  tool's messages for missing tools are unchanged.
 - **Temp folders are removed again.** Each build and each check unpacked several hundred MB
   into the system temp folder and left it there (`hrs1gate-*`, `hrstock-*`, `hrstage1-*`,
   `hrmatch-*`, `hrbackup-*` and others), so a few runs could fill the disk. Every folder the

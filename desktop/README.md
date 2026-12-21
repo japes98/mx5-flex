@@ -140,14 +140,19 @@ Not tested anywhere yet:
 
 ## Building a release (CI)
 
-Run the "desktop app" workflow by hand. Per platform it builds the tools, runs the tests, freezes
+Run the "desktop app" workflow by hand. Per platform it builds the tools, checks that every one of
+them loads or runs under the native Python (`python -m hrpatch check-tools`: libusb is loaded from
+the tools folder and started, each e2fsprogs tool and the bundled 7-Zip is run, and a failure
+prints the system's own reason), runs the tests, freezes
 the engine, runs the smoke test using only the bundled tools, signs (if secrets are present) and
 builds the app. The `compare` job then fails unless all three platforms produced the same firmware
 file tree. That job matters: each platform's flash gate compares the build with a reference made
 by the same code on the same platform, so only the comparison across platforms can catch a
 platform that builds something different. The installers are held as `unverified-*` until
 `compare` passes, then offered as `MX5-flex-*` by the `publish` job; the held copies are deleted
-at the end of every run.
+at the end of every run. On Windows the job also installs the NSIS installer silently into a scratch
+folder and runs `check-tools` with the installed engine on the installed tools folder, so a
+library that the installer leaves unloadable stops the run.
 
 **Paths inside the image** go through `hrpatch/ipath.py` (Linux rules everywhere), never `os.path`
 (this computer's rules: on Windows a backslash is a separator, and systemd unit names contain
