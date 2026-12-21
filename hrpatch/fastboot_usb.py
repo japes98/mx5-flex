@@ -215,7 +215,8 @@ def load_problem(start=False):
     """None when libusb loads, else the real reason as text: the file that was tried and what the
     system said about it. A library that is there but cannot be loaded (no permission, a missing
     dependency, the wrong architecture) must never be reported as merely "missing".
-    start=True also starts and stops it (libusb_init / libusb_exit), as `check-tools` does."""
+    start=True also starts and stops it (libusb_init / libusb_exit), as the tools check at the
+    beginning of every flow and `check-tools` do."""
     try:
         if start:
             _Usb().close()

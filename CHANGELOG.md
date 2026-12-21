@@ -32,6 +32,12 @@ the toolkit — you do those steps yourself.
   and the bundled 7-Zip, and prints each failure with its reason; CI runs it right after the
   tools build and, on Windows, again on the copy the installer puts on the disk. The terminal
   tool's messages for missing tools are unchanged.
+- Desktop app (not released): **the app uses only its own libusb**, loaded by its full path
+  from the app's tools folder, the same rule as for 7-Zip; a copy elsewhere on the computer is
+  never used, and `HRPATCH_LIBUSB` is ignored there. The tools check at the start of every flow
+  now also starts libusb (`libusb_init` / `libusb_exit`, no device is touched), so a USB layer
+  that cannot start stops at step 1 with libusb's own error, not after the build. The terminal
+  tool finds libusb as before.
 - **Temp folders are removed again.** Each build and each check unpacked several hundred MB
   into the system temp folder and left it there (`hrs1gate-*`, `hrstock-*`, `hrstage1-*`,
   `hrmatch-*`, `hrbackup-*` and others), so a few runs could fill the disk. Every folder the

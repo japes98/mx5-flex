@@ -152,7 +152,15 @@ def test_hostos_backend_and_tools_path():
         H._path_applied = False
         H.apply_tools_path()
         ok(os.environ["PATH"].split(os.pathsep)[0] == d, "tools dir first on PATH")
-        ok(H.libusb_candidates()[0].startswith(d), "bundled libusb tried first")
+        cands = H.libusb_candidates()
+        ok(cands and all(os.path.dirname(c) == d and os.path.isabs(c) for c in cands),
+           f"in the app only the bundled libusb is tried, by its full path: {cands}")
+        os.environ["HRPATCH_LIBUSB"] = os.path.join(tempfile.gettempdir(), "another-libusb")
+        ok(H.libusb_candidates() == cands, "and no setting points the app at another copy")
+        os.environ.pop("HRPATCH_TOOLS_DIR")
+        term = H.libusb_candidates()
+        ok(term[0] == os.environ["HRPATCH_LIBUSB"] and any(not os.path.isabs(c) for c in term),
+           f"the terminal tool still looks where it always did: {term}")
     finally:
         os.environ.clear(); os.environ.update(old); H._path_applied = False
 
@@ -303,21 +311,36 @@ def _small_ext4(path, blocks="2048"):
 
 _TEST_UNLOCK = b"inmusic-unlock-magic-0123456789abcdef"        # made-up; a test-only pin
 
+def _no_real_libusb(name, *a, **k):
+    """Stands in for ctypes.CDLL while the MX5 is simulated: the library is simulated too, so
+    nothing may be loaded from this computer. An attempt is a test failure on every machine, not
+    only on one that happens to have no libusb installed."""
+    if "usb" in str(name).lower():
+        raise AssertionError(f"a simulated-MX5 test tried to load a real libusb: {name}")
+    return _REAL_CDLL(name, *a, **k)
+
+_REAL_CDLL = F.ctypes.CDLL
+
 class _LibusbRoute:
     """with _LibusbRoute() as work: the engine is set up as the app sets it (libusb backend), the USB
-    side is _FakeUsb, and a made-up unlock code is the one verified code. Everything is put back."""
+    side is _FakeUsb, the libusb library itself is simulated as well (its load is a stand-in and
+    any real load fails the test), and a made-up unlock code is the one verified code. Everything
+    is put back."""
     def __enter__(self):
         import hashlib
         self.env = dict(os.environ)
         self.saved = (F._Usb, F.available, set(R._ACCEPTED_OEM_UNLOCK_SHA256), sys.stdin, sys.stdout)
+        self.saved_lib = (F._load_libusb, F._lib, F.ctypes.CDLL)
         os.environ["HRPATCH_FASTBOOT"] = "libusb"
         F._Usb = _FakeUsb; F.available = lambda: True
+        F._lib = None; F._load_libusb = lambda: object(); F.ctypes.CDLL = _no_real_libusb
         _FakeUsb.plugged = []
         R.register_known_oem_unlock(hashlib.sha256(_TEST_UNLOCK).hexdigest())
         self.work = tempfile.mkdtemp(prefix="hr libusb route ")
         return self.work
     def __exit__(self, *exc):
         F._Usb, F.available, pins, sys.stdin, sys.stdout = self.saved
+        F._load_libusb, F._lib, F.ctypes.CDLL = self.saved_lib
         R._ACCEPTED_OEM_UNLOCK_SHA256.clear(); R._ACCEPTED_OEM_UNLOCK_SHA256.update(pins)
         R.clear_oem_unlock()
         _FakeUsb.plugged = []
@@ -845,7 +868,26 @@ def test_app_wording_never_names_a_terminal_command():
             F._lib = types.SimpleNamespace(libusb_init=lambda ctx: -3, libusb_error_name=lambda rc: b"LIBUSB_ERROR_ACCESS")
             why = F.load_problem(start=True)
             ok(why == "libusb loaded but could not start (libusb_init returned -3, LIBUSB_ERROR_ACCESS)", f"start failure: {why!r}")
-            ok(F.load_problem() is None, "the app's own check is the load, as before")
+            ok(F.load_problem() is None, "loading alone is fine")
+            ev = shown(A._ensure_tools)
+            text = " ".join(e.get("text", "") for e in ev)
+            ok("The USB connection (libusb) couldn't be started: libusb loaded but could not start "
+               "(libusb_init returned -3, LIBUSB_ERROR_ACCESS)" in text and "Tools ready" not in text,
+               "the first step of a flow starts libusb too, and stops there if it will not start: " + text)
+            # the app never falls back to a libusb elsewhere on the computer: with the real
+            # candidate list and a tools folder whose library is refused, nothing else is tried
+            F._lib = None; H.libusb_candidates = saved_cands
+            tried = []
+            real_cdll = F.ctypes.CDLL
+            def _watch(name, *a, **k):
+                tried.append(name); return real_cdll(name, *a, **k)
+            F.ctypes.CDLL = _watch
+            try:
+                why = F.load_problem(start=True)
+            finally:
+                F.ctypes.CDLL = real_cdll
+            ok(why and lib in why and tried and all(os.path.dirname(t) == tools for t in tried),
+               f"only the app's own copy was tried: {tried} -> {why!r}")
         finally:
             H.libusb_candidates = saved_cands; F._lib = None
         # a tool that is in the tools folder but is not a program this computer can run

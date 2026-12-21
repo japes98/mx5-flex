@@ -66,7 +66,9 @@ switch placed *after* the allow-list in `recon._fb_run` (default: Google's fastb
 
 ## Decisions taken (change any of these freely)
 
-- **USB:** the app uses libusb on both platforms, as HeadRush's own updater does. The CLI still
+- **USB:** the app uses libusb on both platforms, as HeadRush's own updater does. It loads only
+  its own copy, by full path from its tools folder, never one found elsewhere on the computer,
+  and loads and starts it in the tools check at step 1; if that fails it says why and stops. The CLI still
   defaults to Google's fastboot. `MX5FLEX_FASTBOOT=exe` switches the app back.
 - **Updaters:** the user still picks the two HeadRush updater files; the app does not download them.
   Safari unzips downloads by default, so a Mac user may have the updater as a `.app` instead of

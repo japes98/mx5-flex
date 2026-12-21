@@ -65,17 +65,22 @@ def fastboot_backend() -> str:
 
 
 def libusb_candidates():
-    """Library names/paths to try for libusb-1.0, most specific first."""
-    out = []
-    explicit = os.environ.get("HRPATCH_LIBUSB", "").strip()
-    if explicit:
-        out.append(explicit)
+    """Library names/paths to try for libusb-1.0, most specific first.
+
+    In the app (a tools folder is set) that is ONLY the app's own copy, by its full path: the same
+    rule as for 7-Zip. A copy that happens to be elsewhere on the computer is never used, so if the
+    app's own cannot be loaded the app says so, with the reason, and stops. The terminal tool
+    looks where it always did."""
     names = (("libusb-1.0.dll",) if IS_WINDOWS else
              ("libusb-1.0.0.dylib", "libusb-1.0.dylib") if IS_MAC else
              ("libusb-1.0.so.0", "libusb-1.0.so"))
     d = tools_dir()
     if d:
-        out += [os.path.join(d, n) for n in names]
+        return [os.path.join(d, n) for n in names]
+    out = []
+    explicit = os.environ.get("HRPATCH_LIBUSB", "").strip()
+    if explicit:
+        out.append(explicit)
     try:
         import ctypes.util
         found = ctypes.util.find_library("usb-1.0")

@@ -424,13 +424,17 @@ def _is_in_tools_folder(p):
 def _tools_that_cannot_run(deep=False):
     """[(name, path tried, the real reason)] for every needed part that IS here but cannot be loaded
     or run. Never just "missing": the reason is what the system said. deep=True (the check-tools
-    command) also starts libusb (libusb_init / libusb_exit) and runs tune2fs and the bundled 7-Zip."""
+    command) also runs tune2fs and the bundled 7-Zip, and insists that every part is the copy in
+    the app's tools folder."""
     from . import hostos, slim
     slim._ensure_tools_path()
     out = []
     if hostos.fastboot_backend() == "libusb":
         from . import fastboot_usb
-        why = fastboot_usb.load_problem(start=deep)
+        # Loaded AND started (libusb_init / libusb_exit: no device is touched, it takes
+        # milliseconds). A USB layer that will not start must stop the flow here at step 1, not
+        # after the build, at the moment of the install.
+        why = fastboot_usb.load_problem(start=True)
         if not why and deep and hostos.tools_dir():
             why = _not_the_bundled_libusb(*fastboot_usb.loaded_from())
         if why:
@@ -513,8 +517,12 @@ def _ensure_tools(ui, *, windows_exe=False):
         lines = [_cannot_run_text(*b) for b in broken]
         for line in lines:
             ui.say("  " + (line[0].upper() + line[1:] if line.startswith("the ") else line))
+        # loaded but not started is this computer's USB system, not a damaged copy of the app
+        only_start = all(b[0] == USB_PART and b[2].startswith("libusb loaded but") for b in broken)
         raise AppError("; ".join(lines) + ".",
                        next_steps=ui.t("Reinstall the tools (./setup.sh), then run this again.",
+                                       "Restart this computer and try again. If it happens again, send us this message."
+                                       if only_start else
                                        "Download the app again and reinstall it. If it happens again, "
                                        "send us this message."))
     ui.say("  Some tools this needs aren't installed yet:")
