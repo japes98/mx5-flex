@@ -229,7 +229,8 @@ class UI:
 
     def ask_path(self, prompt, what):
         """Ask for a file path and keep asking until it exists. Accepts a path dragged
-        into the terminal (escaped spaces), quoted, or with ~."""
+        into the terminal (escaped spaces), quoted, or with ~. For an installer, a FOLDER is
+        accepted too: Safari unzips downloads, which leaves the Mac updater as a ".app" folder."""
         while True:
             raw = self._raw_input(prompt)
             p = _clean_path(raw)
@@ -238,6 +239,8 @@ class UI:
                 continue
             if os.path.isfile(p):
                 return p
+            if what == "installer" and os.path.isdir(p):
+                return p.rstrip("/\\") or p          # a dragged-in folder ends with a slash
             self.say(f"  I couldn't find that {what}: {p!r}. Try dragging the file into this window, then press Enter.")
 
 

@@ -92,6 +92,9 @@ pedal's bootloader and power. If anything differs, it stops with a specific reas
   [headrushfx.com/downloads](https://www.headrushfx.com/downloads). Use the Mac
   `.zip` whatever computer you're on. The tool only reads these files and never runs
   them, so the Mac version works on any computer.
+- **Safari may unzip the downloads for you**, leaving
+  `HeadRush MX5 2.7 Firmware Updater.app` (and the Flex Prime one) instead of the
+  `.zip`. Either form works: drag in the `.zip` or the unzipped `.app`.
 - The **Windows** updaters work too (the firmware inside is identical), but in the
   terminal tool they need **7-Zip** installed to open, so the Mac `.zip` is still the
   one to use there. `./setup.sh` installs 7-Zip if it can. The MX5 one downloads as

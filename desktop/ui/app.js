@@ -39,7 +39,7 @@ const bridge = T ? {
   answer: (id, answer) => T.core.invoke("answer", { id, answer }),
   stop: (atPrompt) => T.core.invoke("stop", { atPrompt }),
   pickFile: () => T.dialog.open({ multiple: false, directory: false,
-    filters: [{ name: "HeadRush updater", extensions: ["zip", "exe", "img"] }, { name: "All files", extensions: ["*"] }] }),
+    filters: [{ name: "HeadRush updater", extensions: ["zip", "app", "exe", "img"] }, { name: "All files", extensions: ["*"] }] }),
   pickFolder: () => T.dialog.open({ directory: true }),
   reveal: (path) => T.opener.revealItemInDir(path),
 } : demoBridge();

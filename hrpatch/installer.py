@@ -239,6 +239,72 @@ def _scan_for_update_img(blob: bytes) -> bytes | None:
                 return cand
         start = i + 4   # keep looking for the next FDT
 
+# ---- an UNZIPPED Mac updater: the "<name>.app" folder -------------------------------------------
+# Safari unzips downloads by default, so a Mac user often has "HeadRush MX5 2.7 Firmware
+# Updater.app" (a folder) and no .zip. It holds the same files as the zip: the firmware at
+# Contents/Resources/Update.img and the updater program at Contents/MacOS/. A folder is treated
+# exactly like the zip it came from — read only, nothing in it is run, and it is identified by its
+# CONTENTS, never by its name.
+_BUNDLE_SCAN_LIMIT = 5000        # a folder with more files than this is not an updater
+
+
+def is_bundle(path: str) -> bool:
+    """True if `path` is a folder (an unzipped Mac updater is one). Says nothing about whether it
+    is a real updater — identify() decides that from what is inside."""
+    return os.path.isdir(path)
+
+
+def _bundle_files(root: str) -> list[str]:
+    """Every regular file in the folder, in a fixed order. Symbolic links are never followed or
+    returned, so nothing outside the folder can be pulled in. Raises if the folder is too big to
+    be an updater (someone picked Downloads or a whole disk)."""
+    out = []
+    for r, dirs, fs in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(r, d)))
+        for f in sorted(fs):
+            p = os.path.join(r, f)
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            out.append(p)
+            if len(out) > _BUNDLE_SCAN_LIMIT:
+                raise FileNotFoundError("that folder is too large to be a HeadRush updater")
+    return out
+
+
+def _bundle_update_img(root: str) -> str:
+    """The Update.img inside an unzipped updater folder: the standard place first, else the ONE
+    Update.img anywhere in the folder. Two or more (a folder holding both updaters) is refused —
+    guessing which one was meant is not safe."""
+    std = os.path.join(root, "Contents", "Resources", "Update.img")
+    if os.path.isfile(std) and not os.path.islink(std):
+        return std
+    found = [p for p in _bundle_files(root) if os.path.basename(p) == "Update.img"]
+    if len(found) != 1:
+        raise FileNotFoundError("could not locate exactly one Update.img inside the folder")
+    return found[0]
+
+
+def installer_digest(path: str) -> str:
+    """One SHA-256 that changes if anything in the installer changes. For a file it is simply the
+    file's SHA-256 (as before). For an unzipped updater folder it covers every file's relative
+    path, size and SHA-256."""
+    def _file(p):
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for c in iter(lambda: f.read(1 << 20), b""):
+                h.update(c)
+        return h.hexdigest()
+    if not is_bundle(path):
+        return _file(path)
+    h = hashlib.sha256(b"hrpatch-folder-v1\0")
+    for p in _bundle_files(path):
+        rel = os.path.relpath(p, path).replace(os.sep, "/")
+        h.update(rel.encode("utf-8", "surrogateescape")); h.update(b"\0")
+        h.update(str(os.path.getsize(p)).encode()); h.update(b"\0")
+        h.update(_file(p).encode()); h.update(b"\0")
+    return h.hexdigest()
+
+
 def extract_installer_files(path: str, workdir: str) -> list[str]:
     """Extract EVERY file from an installer to workdir and return their paths.
 
@@ -249,7 +315,14 @@ def extract_installer_files(path: str, workdir: str) -> list[str]:
     `FirmwareUpdater.exe`), which is where the fastboot unlock code lives. Never runs
     anything. Needs `7z` only for a Windows SFX .exe; a macOS .zip needs nothing extra."""
     os.makedirs(workdir, exist_ok=True)
-    if zipfile.is_zipfile(path):
+    if is_bundle(path):
+        # an unzipped Mac updater (.app folder): copy its files in, as unzipping the .zip would
+        # have. The user's folder is only read.
+        for src in _bundle_files(path):
+            dst = os.path.join(workdir, os.path.relpath(src, path))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(src, dst)
+    elif zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as z:
             z.extractall(workdir)
     else:
@@ -276,6 +349,12 @@ def extract_installer_files(path: str, workdir: str) -> list[str]:
 def extract_update_img(path: str, workdir: str) -> str:
     """Return the path to an extracted Update.img under workdir."""
     os.makedirs(workdir, exist_ok=True)
+    if is_bundle(path):
+        # an unzipped Mac updater (.app folder). Hand back a COPY, never a path inside the user's
+        # folder, so nothing downstream can touch their files.
+        out = os.path.join(workdir, "Update.img")
+        shutil.copyfile(_bundle_update_img(path), out)
+        return out
     data = open(path, "rb").read()
 
     # bare Update.img?

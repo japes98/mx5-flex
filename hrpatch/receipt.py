@@ -14,6 +14,7 @@ pre-write SHA-256 check in flash_rootfs still runs regardless of any receipt.
 """
 from __future__ import annotations
 import os, json, hashlib, time
+from . import installer as _installer
 
 RECEIPT_VERSION = 2
 
@@ -64,8 +65,9 @@ def compute_fields(image_path: str, mode: str, flex_installer: str, mx5_installe
         "image_sha256": _sha256_file(image_path),
         "image_size": os.path.getsize(image_path),
         "mode": mode,
-        "flex_installer_sha256": _sha256_file(flex_installer),
-        "mx5_installer_sha256": _sha256_file(mx5_installer),
+        # a file's own SHA-256, or for an unzipped updater folder a digest of everything in it
+        "flex_installer_sha256": _installer.installer_digest(flex_installer),
+        "mx5_installer_sha256": _installer.installer_digest(mx5_installer),
         "code_fingerprint": code_fingerprint(),
     }
 

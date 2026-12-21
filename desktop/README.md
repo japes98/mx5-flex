@@ -55,6 +55,8 @@ switch placed *after* the allow-list in `recon._fb_run` (default: Google's fastb
 - **USB:** the app uses libusb on both platforms, as HeadRush's own updater does. The CLI still
   defaults to Google's fastboot. `MX5FLEX_FASTBOOT=exe` switches the app back.
 - **Updaters:** the user still picks the two HeadRush updater files; the app does not download them.
+  Safari unzips downloads by default, so a Mac user may have the updater as a `.app` instead of
+  the `.zip`; both forms are accepted, by drag-in or the file picker, and are only read.
   The app accepts either version of each: the Mac `.zip`, or the Windows one (`Win.exe` for
   Flex Prime, `Win.exe.zip` for the MX5). The Windows ones are 7-Zip archives, so the app
   carries the official 7-Zip console program in its tools folder (`7zz` on macOS, `7za.exe` on

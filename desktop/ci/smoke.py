@@ -37,9 +37,13 @@ def main():
         if not any(shutil.which(n, path=os.path.abspath(a.tools)) for n in ("7zz", "7z", "7za")):
             print(f"\nSMOKE FAILED:\n  no 7-Zip (7zz / 7za) in the bundled tools folder {a.tools}"); return 1
     for label, f in (("flex", a.flex), ("mx5", a.mx5)):
-        with open(f, "rb") as fh:
-            head = fh.read(2)
-        print(f"input {label}: {os.path.basename(f)} ({'Windows .exe' if head == b'MZ' else 'zip' if head == b'PK' else 'other'})")
+        if os.path.isdir(f):
+            kind = "unzipped Mac updater folder"
+        else:
+            with open(f, "rb") as fh:
+                head = fh.read(2)
+            kind = "Windows .exe" if head == b"MZ" else "zip" if head == b"PK" else "other"
+        print(f"input {label}: {os.path.basename(os.path.normpath(f))} ({kind})")
     cmd = [os.path.abspath(a.engine)] if a.engine else [sys.executable, "-m", "hrpatch"]
     p = subprocess.Popen(cmd + ["install", "--json", "--build-dir", bdir], cwd=REPO, env=env, text=True,
                          encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE)

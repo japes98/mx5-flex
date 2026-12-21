@@ -282,6 +282,124 @@ def test_windows_updater_that_cannot_be_opened_says_use_mac_zips():
         os.environ.clear(); os.environ.update(old)
 
 
+# --------------------------------------------------------------------------- unzipped Mac updater (.app)
+def _make_app_folder(parent, name="HeadRush MX5 2.7 Firmware Updater.app", img=None):
+    """A stand-in for what Safari leaves after unzipping the Mac updater: a ".app" FOLDER with the
+    firmware at Contents/Resources/Update.img and the updater program in Contents/MacOS/."""
+    from hrpatch import containers as C
+    import lzma
+    if img is None:
+        img = C.build_mx5_image("inmusic,hg04", "0763301a", [
+            C.Payload("splash", "Splash", "xz", lzma.compress(b"SPLASH" * 100, preset=1)),
+            C.Payload("rootfs", "Root filesystem", "xz", lzma.compress(b"ROOTFS" * 5000, preset=1)),
+        ], description="HG04 upgrade image")
+    app = os.path.join(parent, name)
+    os.makedirs(os.path.join(app, "Contents", "Resources")); os.makedirs(os.path.join(app, "Contents", "MacOS"))
+    open(os.path.join(app, "Contents", "Resources", "Update.img"), "wb").write(img)
+    open(os.path.join(app, "Contents", "MacOS", "Firmware Updater"), "wb").write(b"\xcf\xfa\xed\xfe" + b"PROGRAM-BYTES" * 50)
+    open(os.path.join(app, "Contents", "Info.plist"), "w").write("<plist/>")
+    return app, img
+
+def _snapshot(folder):
+    return sorted((os.path.relpath(os.path.join(r, f), folder), open(os.path.join(r, f), "rb").read())
+                  for r, _d, fs in os.walk(folder) for f in fs)
+
+def test_unzipped_mac_updater_folder_is_accepted():
+    import shutil, zipfile
+    from hrpatch import installer as I
+    base = tempfile.mkdtemp(prefix="hr app test ")                 # a path with spaces, on purpose
+    try:
+        app, img = _make_app_folder(os.path.join(base, "My Downloads"))
+        ok(" " in app and os.path.isdir(app), "the updater is a folder, in a path with spaces")
+        before = _snapshot(app)
+
+        # the firmware comes out as a COPY in the work folder, byte for byte
+        got = I.extract_update_img(app, os.path.join(base, "w1"))
+        ok(open(got, "rb").read() == img, "Update.img read from Contents/Resources")
+        ok(not os.path.abspath(got).startswith(os.path.abspath(app)), "a copy, never a path inside the user's folder")
+        # identified by content, exactly like the zip of the same folder
+        ident = I.identify(app)
+        ok(ident.product == "mx5" and ident.ok, "identified as an MX5 updater by its contents")
+        ok(I.identify(app + os.sep).product == "mx5", "a trailing slash (dragged-in folder) is fine")
+        zpath = os.path.join(base, "Updater - Mac.zip")
+        with zipfile.ZipFile(zpath, "w") as z:                      # what Finder > Compress makes
+            for rel, data in before:
+                z.writestr(os.path.basename(app) + "/" + rel.replace(os.sep, "/"), data)
+        zi = I.identify(zpath)
+        ok((zi.product, zi.ok, zi.problem) == (ident.product, ident.ok, ident.problem), "same answer as the .zip")
+        # the name is never trusted: a renamed folder still works, an empty ".app" does not
+        plain = os.path.join(base, "some folder"); shutil.copytree(app, plain)
+        ok(I.identify(plain).product == "mx5", "a renamed folder is still identified")
+        fake = os.path.join(base, "HeadRush MX5 2.7 Firmware Updater 2.app"); os.makedirs(fake)
+        ok(I.identify(fake).problem == "not_installer", "a .app with no firmware is not an installer")
+
+        # every file is available for the unlock-code scan, as from the zip
+        files = I.extract_installer_files(app, os.path.join(base, "w2"))
+        rels = sorted(os.path.relpath(f, os.path.join(base, "w2")).replace(os.sep, "/") for f in files)
+        ok("Contents/MacOS/Firmware Updater" in rels and "Contents/Resources/Update.img" in rels, "updater program copied for scanning")
+        zfiles = I.extract_installer_files(zpath, os.path.join(base, "w3"))
+        ok(sorted(os.path.basename(f) for f in zfiles) == sorted(os.path.basename(f) for f in files), "same files as from the zip")
+
+        # a folder holding BOTH updaters is refused rather than guessed at
+        both = os.path.join(base, "Downloads with both")
+        _make_app_folder(both, "HeadRush MX5 2.7 Firmware Updater.app")
+        _make_app_folder(both, "HeadRush Flex Prime 5.2.0 Firmware Updater.app")
+        ok(I.identify(both).problem == "not_installer", "two updaters in one folder: refused")
+        # links are never followed out of the folder
+        if hasattr(os, "symlink"):
+            outside = os.path.join(base, "outside.bin"); open(outside, "wb").write(b"SECRET")
+            linked = os.path.join(base, "linked"); shutil.copytree(app, linked)
+            try:
+                os.symlink(outside, os.path.join(linked, "Contents", "MacOS", "link"))
+                os.symlink(base, os.path.join(linked, "Contents", "loop"))
+                got_files = I.extract_installer_files(linked, os.path.join(base, "w4"))
+                ok(all(open(f, "rb").read() != b"SECRET" for f in got_files) and len(got_files) == len(files),
+                   "symbolic links are skipped")
+            except OSError:
+                pass                                                # no permission to make links (Windows)
+
+        # the digest used for the reuse receipt: stable, and sensitive to any change
+        d1 = I.installer_digest(app)
+        ok(d1 == I.installer_digest(app + os.sep) == I.installer_digest(plain), "digest depends on contents only")
+        open(os.path.join(plain, "Contents", "MacOS", "Firmware Updater"), "ab").write(b"!")
+        ok(I.installer_digest(plain) != d1, "digest changes when a file changes")
+        import hashlib
+        ok(I.installer_digest(zpath) == hashlib.sha256(open(zpath, "rb").read()).hexdigest(), "a file's digest is still its SHA-256")
+
+        ok(_snapshot(app) == before, "the user's folder was only read")
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+def test_path_prompt_accepts_a_folder_only_for_installers():
+    import shutil
+    base = tempfile.mkdtemp(prefix="hr app prompt ")
+    old_in = sys.stdin
+    try:
+        app, _ = _make_app_folder(base)
+        # the desktop app: the picker / drag-in hands over the literal path
+        ui, out = _ui([{"id": 1, "answer": app}])
+        ok(ui.ask_path("Choose: ", "installer") == app, "app: a .app folder is accepted as an installer")
+        ui, out = _ui([{"id": 1, "answer": app}, {"id": 2, "answer": os.path.join(app, "Contents", "Info.plist")}])
+        ok(ui.ask_path("Choose: ", "file").endswith("Info.plist"), "other prompts still want a file")
+        ok(any("couldn't find" in e.get("text", "") for e in _events(out)), "and say so for a folder")
+        # the terminal tool: dragged into Terminal = escaped spaces and a trailing slash; or quoted
+        for typed in (app.replace(" ", "\\ ") + "/", '"%s/"' % app, "'%s'" % app):
+            sys.stdin = io.StringIO(typed + "\n")
+            tui = A.UI()
+            _o, sys.stdout = sys.stdout, io.StringIO()
+            try:
+                got = tui.ask_path("Drag: ", "installer")
+            finally:
+                sys.stdout = _o
+            ok(got == app, f"terminal: accepted {typed[:12]}...")
+        missing = os.path.join(base, "nope.app")
+        ui, out = _ui([{"id": 1, "answer": missing}, {"id": 2, "answer": app}])
+        ok(ui.ask_path("Choose: ", "installer") == app, "a missing folder re-asks")
+    finally:
+        sys.stdin = old_in
+        shutil.rmtree(base, ignore_errors=True)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

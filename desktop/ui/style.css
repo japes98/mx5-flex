@@ -38,6 +38,7 @@ button:disabled { cursor: default; }
 .backup-row b { color: var(--text); font-weight: 500; }
 .link { color: var(--red); text-decoration: underline; text-underline-offset: 3px; }
 .fineprint { color: var(--dim); font-size: 12px; margin: 6px 0 0; }
+.risk { color: var(--text); font-size: 16px; font-weight: 700; line-height: 1.4; margin: 18px 0 0; }
 
 /* ---------- run */
 .topbar { display: flex; align-items: center; gap: 16px; }
