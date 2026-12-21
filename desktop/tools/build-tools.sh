@@ -50,7 +50,9 @@ os="$(uname -s)"
 case "$os" in
   Darwin)  exe="";     usb_lib="libusb/.libs/libusb-1.0.0.dylib"; usb_flags=""
            export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}" ;;
-  CYGWIN*) exe=".exe"; usb_lib=""; usb_flags="" ;;            # libusb: official Windows DLL, below
+  CYGWIN*) exe=".exe"; export CPPFLAGS="${CPPFLAGS:-} -include io.h"; usb_lib=""; usb_flags="" ;;            # libusb: official Windows DLL, below
+           # ^ e2fsprogs' getsize.c calls _get_osfhandle without including <io.h>; GCC 14 makes that
+           #   an error (and the HANDLE cast is wrong without the declaration), so include it.
   Linux)   exe="";     usb_lib="libusb/.libs/libusb-1.0.so.0"; usb_flags="--disable-udev" ;;
   *) echo "unsupported build host: $os" >&2; exit 1 ;;
 esac
