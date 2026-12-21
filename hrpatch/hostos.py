@@ -28,13 +28,15 @@ def tools_dir():
 
 def drive_phrase(path):
     """Where a folder's disk space is, in the user's words: "on drive C:", "on this Mac's drive",
-    or for a Mac volume mounted separately, the name of that drive."""
+    or for a Mac volume mounted separately, the name of that drive. Each platform's paths are read
+    by that platform's own rules (ntpath / posixpath), which on that platform is exactly os.path."""
     if IS_WINDOWS:
         import ntpath
         drive = ntpath.splitdrive(ntpath.abspath(path))[0]
         return f"on drive {drive.upper()}" if len(drive) == 2 and drive.endswith(":") else "on this computer's drive"
     if IS_MAC:
-        parts = os.path.abspath(path).split("/")
+        import posixpath                      # a Mac path, by Mac rules (what os.path is on a Mac)
+        parts = posixpath.abspath(path).split("/")
         if len(parts) > 2 and parts[1] == "Volumes" and parts[2]:
             return f'on the drive "{parts[2]}"'
         return "on this Mac's drive"

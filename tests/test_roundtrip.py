@@ -4120,27 +4120,44 @@ TESTS += [test_image_walks_agree_without_a_host_tree, test_debugfs_never_reads_a
 
 
 # ---------------------------------------------------------------------------- paths inside the image
+def _looks_like_image_path(p):
+    """True for a path from INSIDE the image that os.path must never be given: it starts at the
+    image's root ("/") and has a backslash in a name. A path on a Windows computer also has
+    backslashes, but it starts with a drive letter ("C:\\Users\\...") or "\\\\server", never with one
+    "/"; and a path on a Mac or Linux computer starts with "/" but has no backslash."""
+    return isinstance(p, str) and p.startswith("/") and not p.startswith("//") and "\\" in p
+
+
 class _WindowsPathRules:
-    """While this is open, os.path.basename / dirname / split behave as they do on Windows, where a
-    backslash is a separator too. Paths on a Mac or Linux computer hold no backslash, so nothing
-    else changes; but any code that hands a path from INSIDE the image to os.path now gets the
-    Windows answer, on any computer. hrpatch.ipath is not affected (that is the point)."""
+    """While this is open, os.path.basename / dirname / split follow Windows rules, where a
+    backslash is a separator too, and every path from inside the image that they are handed is
+    recorded in .seen. On a Mac or Linux computer the three are swapped for versions that split at
+    a backslash as well (paths on such a computer hold none, so nothing else changes). On Windows
+    they already work that way, so there they are only watched. hrpatch.ipath is not affected
+    (that is the point)."""
     def __enter__(self):
         import hrpatch.ipath                                 # bound to posixpath before the switch
         self.saved = (os.path.basename, os.path.dirname, os.path.split)
         real_base, real_dir, real_split = self.saved
-        self.seen = seen = []                                # image-looking names os.path was given
-        def wsplit(p):
-            if not isinstance(p, str):
-                return real_split(p)
-            if "\\" in p:
+        self.seen = seen = []                                # image paths os.path was given
+        simulate = os.name != "nt"
+        def note(p):
+            if _looks_like_image_path(p):
                 seen.append(p)
+        def wsplit(p):
+            note(p)
+            if not simulate or not isinstance(p, str):
+                return real_split(p)
             m = max(p.rfind("/"), p.rfind("\\"))
             head, tail = p[:m + 1], p[m + 1:]
             return (head.rstrip("/\\") or head), tail
-        os.path.split = wsplit
-        os.path.basename = lambda p: wsplit(p)[1] if isinstance(p, str) else real_base(p)
-        os.path.dirname = lambda p: wsplit(p)[0] if isinstance(p, str) else real_dir(p)
+        def wbase(p):
+            note(p)
+            return wsplit(p)[1] if simulate and isinstance(p, str) else real_base(p)
+        def wdir(p):
+            note(p)
+            return wsplit(p)[0] if simulate and isinstance(p, str) else real_dir(p)
+        os.path.split, os.path.basename, os.path.dirname = wsplit, wbase, wdir
         return self
     def __exit__(self, *exc):
         os.path.basename, os.path.dirname, os.path.split = self.saved
@@ -4167,6 +4184,13 @@ def test_image_paths_use_posix_rules_on_every_platform():
     with _WindowsPathRules() as rules:
         assert os.path.basename(unit) == "x2dinternal.mount"          # the Windows answer, here
         assert ipath.basename(unit) == "media-az01\\x2dinternal.mount"
+        assert set(rules.seen) == {unit}, rules.seen                   # ...and the watcher saw it
+        # the watcher tells the two kinds of path apart, whatever computer this is
+        for host in ("C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\hroem-h9mw2cp1", "C:\\Temp\\hrs1gate-lzqrmemb\\fx",
+                     "\\\\server\\share\\build", "D:/work\\x", "/tmp/hrs1gate-abc/fx", "/Users/Some One/build", "rel\\x", ""):
+            assert not _looks_like_image_path(host), host
+        for inside in (unit, "/usr/lib/systemd/system/system-systemd\\x2dcryptsetup.slice", "/a\\b"):
+            assert _looks_like_image_path(inside), inside
         del rules.seen[:]
         # the builders and gates that name the data unit (the fixtures carry the real unit names)
         reruns = [test_stage0_builder, test_stage0b_builder, test_hybrid_guards, test_stage1_builder]
