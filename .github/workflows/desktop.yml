@@ -56,6 +56,10 @@ jobs:
         if: runner.os == 'Windows'
         uses: cygwin/cygwin-install-action@v6
         with:
+          # Keep Cygwin's bash OFF the PATH for later steps: it can't read GitHub's CRLF step scripts.
+          # The tools step below names its bash explicitly.
+          add-to-path: false
+          install-dir: C:\cygwin
           packages: gcc-core make autoconf automake libtool pkg-config curl p7zip
       - name: Build bundled tools (Windows, in Cygwin)
         if: runner.os == 'Windows'

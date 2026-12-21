@@ -43,7 +43,8 @@
     "licenseFile": "../../LICENSE",
     "macOS": {
       "minimumSystemVersion": "11.0",
-      "hardenedRuntime": true
+      "hardenedRuntime": true,
+      "signingIdentity": "-"
     },
     "windows": {
       "nsis": {
