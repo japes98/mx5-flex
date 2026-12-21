@@ -224,7 +224,8 @@ def _manual_steps(ui):
     ui.say("    2. On this computer, open the HeadRush drive.")
     ui.say("    3. Copy everything on it into a folder somewhere safe.")
     ui.say("    4. Eject the HeadRush drive, then tap Sync on the MX5 and wait for it to finish.")
-    ans = ui.ask_word('  Type "continue" to install without an automatic backup, or "stop": ',
+    ans = ui.ask_word(ui.t('  Type "continue" to install without an automatic backup, or "stop": ',
+                           "  Continue to install without an automatic backup, or stop? "),
                       ["continue", "stop"])
     if ans == "stop":
         from .app import AppAbort
@@ -249,7 +250,8 @@ def _wait_eject_and_sync(ui, drive, *, sleep=time.sleep, now=time.time, exists=N
     ui._clear_status()
     ui.say("  Waiting for you to eject the HeadRush drive ... " + ui.green("done."))
     ui.say("  " + ui.bold("2. Tap Sync on the MX5 and wait for it to finish."))
-    ui.ask_word('  Type "synced" when it has finished: ', ["synced"])
+    ui.ask_word(ui.t('  Type "synced" when it has finished: ',
+                     '  Choose "synced" when it has finished: '), ["synced"])
 
 
 def back_up(ui, *, dest_parent=None, find=None, sleep=time.sleep, now=time.time,
@@ -295,7 +297,8 @@ def _do_backup(ui, drive, dest_parent, now):
             free_mb = free // (1024 * 1024)
             ui.say(f"  There isn't enough free space here to copy your files "
                    f"({free_mb} MB free, about {need_mb} MB needed).")
-            ans = ui.ask_word('  Free up some space, then type "retry", or "skip": ', ["retry", "skip"])
+            ans = ui.ask_word(ui.t('  Free up some space, then type "retry", or "skip": ',
+                                   "  Free up some space, then retry, or skip? "), ["retry", "skip"])
             if ans == "skip":
                 return None
             continue        # retry -> rescan the drive
@@ -345,8 +348,10 @@ def _do_backup(ui, drive, dest_parent, now):
         if len(bad) > 20:
             ui.say(f"    ... and {len(bad) - 20} more.")
         shutil.rmtree(tmp, ignore_errors=True)   # not a complete backup — don't leave a .partial
-        ans = ui.ask_word('  Type "retry" to scan the drive and copy again, or "skip" to go on '
-                          'without a complete backup: ', ["retry", "skip"])
+        ans = ui.ask_word(ui.t('  Type "retry" to scan the drive and copy again, or "skip" to go on '
+                               'without a complete backup: ',
+                               "  Retry to scan the drive and copy again, or skip to go on "
+                               "without a complete backup? "), ["retry", "skip"])
         if ans == "retry":
             continue        # rescan the whole drive
         ui.say("  No complete backup was saved.")

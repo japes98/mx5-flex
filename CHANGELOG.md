@@ -13,6 +13,12 @@ the toolkit — you do those steps yourself.
   Global Settings → Info). The tool can't read the firmware version itself. If you answer
   "no" it stops with "Update it with HeadRush's MX5 2.7 updater first". The bootloader check
   is unchanged. README "What you need" says the same (`test_app_requires_firmware_27`).
+- Desktop app (not released): it has its own wording where the terminal tool names a command
+  ("To install Flex Prime again, choose Upgrade."), and its intros say what it accepts (the
+  Mac .zip or .app, or the Windows version). The terminal tool's wording is unchanged.
+- For Windows: files written into the image keep Unix line ends, and a 7-Zip that cannot
+  start is treated like one that found nothing. On macOS and Linux both give the same bytes
+  and the same answers as before.
 - The firmware and everything that writes to the MX5 are unchanged from v7.8: a build in a
   folder with spaces gives the same file tree as the v7.8 image (7951 entries).
 

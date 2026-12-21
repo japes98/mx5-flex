@@ -3910,26 +3910,95 @@ TESTS = [
     test_app_requires_firmware_27,
 ]
 
-if __name__ == "__main__":
-    import io
-    ran = skipped = 0
-    for t in TESTS:
+# ---------------------------------------------------------------------------- Windows
+# The ONLY tests Windows may leave out, each with its reason. On Windows the terminal tool does not
+# exist: the desktop app is the only way in, and it talks to the MX5 through libusb. So everything
+# the app uses (builds, gates, debugfs quoting, the updaters, the flows) runs there, and only what
+# belongs to a terminal, to a POSIX shell or to the terminal tool's fastboot program is left out.
+# Anything else that skips on Windows is a failure, exactly like any skip on macOS and Linux.
+_TERMINAL = "terminal only: "
+_PEDAL_SH = ("runs the MX5's own shell script on this computer; that script only ever runs on the "
+             "pedal, and the macOS and Linux jobs test it")
+_FB_PROGRAM = ("drives a stand-in for Google's fastboot program (a shell script), which only the terminal "
+               "tool uses; the app's libusb route is tested with a simulated MX5 in tests/test_desktop.py")
+_POSIX_MODE = "needs POSIX file permissions to make a file or folder unreadable"
+WINDOWS_SKIPS = {
+    "test_wizard_path_parsing":          _TERMINAL + "paths dragged into a terminal (backslash-escaped spaces)",
+    "test_app_ui_prompts":               _TERMINAL + "typed prompts on a terminal (termios)",
+    "test_app_flash_sigint_pty":         _TERMINAL + "Ctrl-C (SIGINT) on a pseudo-terminal",
+    "test_app_flash_lines_pty":          _TERMINAL + "live line drawing on a pseudo-terminal",
+    "test_app_ensure_tools":             _TERMINAL + "the offer to run setup.sh",
+    "test_app_ensure_tools_runs_bash":   _TERMINAL + "running setup.sh with bash",
+    "test_ensure_tools_path_finds_all_e2fsprogs": _TERMINAL + "finding Homebrew's e2fsprogs (shell stand-ins)",
+    "test_flash_rootfs_fake_fastboot":        _FB_PROGRAM,
+    "test_app_install_restore_fake_fastboot": _FB_PROGRAM,
+    "test_app_flash_normal_lines":            _FB_PROGRAM,
+    "test_backup_gadget_readonly_and_ready":          _PEDAL_SH,
+    "test_backup_gadget_boot_luns":                   _PEDAL_SH,
+    "test_backup_gadget_boot_lun_drop":               _PEDAL_SH,
+    "test_backup_gadget_refuses_without_emmc_or_udc": _PEDAL_SH,
+    "test_backup_gadget_assert_rejects_writable_lun": _PEDAL_SH,
+    "test_az01_backup_data_unmounted":                _PEDAL_SH,
+    "test_stage0b_probe_cannot_block_disk":           _PEDAL_SH,
+    "test_sounds_backup_failed_copy":             _POSIX_MODE,
+    "test_sounds_backup_unreadable_folder_retry": _POSIX_MODE,
+}
+_unknown = sorted(set(WINDOWS_SKIPS) - {t.__name__ for t in TESTS})
+assert not _unknown, f"WINDOWS_SKIPS names tests that do not exist: {_unknown}"
+
+
+def skips_here(platform=None):
+    """{test name: reason} for the tests this platform may leave out. Empty except on Windows."""
+    return dict(WINDOWS_SKIPS) if (platform or os.name) == "nt" else {}
+
+
+def run_all(tests, allowed=None):
+    """Run every test (one failure does not hide the next) and return (passed, named_skips,
+    other_skips, failed) as lists of names. `allowed` is skips_here(): those tests are not run."""
+    import io, traceback
+    allowed = skips_here() if allowed is None else allowed
+    passed, named, other, failed = [], [], [], []
+    for t in tests:
+        name = t.__name__
+        if name in allowed:
+            print(f"SKIP (Windows) {name}: {allowed[name]}")
+            named.append(name); continue
         buf = io.StringIO()
-        _stdout = sys.stdout; sys.stdout = buf
+        _stdout, _stdin = sys.stdout, sys.stdin
+        sys.stdout = buf
         try:
             t()
+            err = None
+        except BaseException as e:                       # noqa: BLE001 - report it and go on
+            if isinstance(e, KeyboardInterrupt):
+                raise
+            err = "".join(traceback.format_exception(type(e), e, e.__traceback__))
         finally:
-            sys.stdout = _stdout
+            sys.stdout, sys.stdin = _stdout, _stdin
         out = buf.getvalue().strip()
-        print(out)
-        if "SKIP" in out:
-            skipped += 1
+        if out:
+            print(out)
+        if err is not None:
+            print(f"FAIL {name}\n{err.rstrip()}")
+            failed.append(name)
+        elif "SKIP" in out:
+            other.append(name)
         else:
-            ran += 1
+            passed.append(name)
+    return passed, named, other, failed
+
+
+if __name__ == "__main__":
+    passed, named, other, failed = run_all(TESTS)
     print("-" * 60)
-    if skipped:
-        print(f"{ran} passed, {skipped} SKIPPED (install e2fsprogs / sha256sum to run them) "
-              f"— NOT a full pass")
+    if named:
+        print(f"{len(named)} left out on Windows by name (see WINDOWS_SKIPS): " + ", ".join(named))
+    if failed:
+        print(f"{len(failed)} FAILED: " + ", ".join(failed))
+    if other:
+        print(f"{len(other)} SKIPPED (install e2fsprogs / sha256sum to run them) "
+              f"— NOT a full pass: " + ", ".join(other))
+    if failed or other:
+        print(f"{len(passed)} passed — NOT a full pass")
         raise SystemExit(1)   # a SKIP is not a pass: CI must have the tools (M4)
-    else:
-        print(f"ALL {ran} TESTS PASSED")
+    print(f"ALL {len(passed)} TESTS PASSED" + (f" ({len(named)} named Windows skips)" if named else ""))

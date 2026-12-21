@@ -58,7 +58,7 @@ def _write_file(img, path, text, mode=0o100644, uid=0, gid=0):
     parent = os.path.dirname(path)
     if parent and parent != "/" and not _exists(img, parent):
         _mkdir_p(img, parent)
-    tf = tempfile.NamedTemporaryFile("w", delete=False)
+    tf = tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8", newline="\n")
     try:
         tf.write(text); tf.close()
         lines = ([f'rm "{path}"'] if _exists(img, path) else []) + [

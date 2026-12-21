@@ -77,7 +77,7 @@ def assert_no_rbin(img: str):
                            f"build a hybrid that could flash the control surface: {rbins[:10]}")
 
 def _stub_file(img, path, mode):
-    tf = tempfile.NamedTemporaryFile("w", suffix=".stub", delete=False)
+    tf = tempfile.NamedTemporaryFile("w", suffix=".stub", delete=False, encoding="utf-8", newline="\n")
     try:
         tf.write(_STUB); tf.close()
         # keep it a regular executable owned by root:0
@@ -101,7 +101,7 @@ def _strip_qml_sysex(img, report):
     if len(kept) == len(lines):
         report["qml_sysex"] = "no DFU SysEx line found (left unchanged)"
         return
-    tf = tempfile.NamedTemporaryFile("w", suffix=".qml", delete=False)
+    tf = tempfile.NamedTemporaryFile("w", suffix=".qml", delete=False, encoding="utf-8", newline="\n")
     try:
         tf.write("".join(kept)); tf.close()
         _dbg_script(img, [f'rm "{QML_ASSIGNMENT}"', f'write {slim.dq(tf.name)} "{QML_ASSIGNMENT}"',

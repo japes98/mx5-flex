@@ -81,8 +81,24 @@ class _StdoutGuard:
         return False
 
 
+def _force_utf8(stream, **kw):
+    try:
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace", **kw)
+    except Exception:          # not a real text stream (a test double): leave it alone
+        pass
+
+
 class JsonUI(UI):
+    in_app = True           # the flows pick the app's own wording (ui.t) instead of terminal commands
+
     def __init__(self, logger=None, debug=False, *, flow="", stdin=None, stdout=None):
+        # The wire is UTF-8 with "\n" line ends on every platform, whatever the computer's own
+        # code page is. A frozen engine ignores PYTHONUTF8 / PYTHONIOENCODING, and on Windows the
+        # default (cp1252 and "\r\n") cannot even carry the arrow in "Global Settings \u2192 Info".
+        if stdout is None:
+            _force_utf8(sys.stdout, newline="\n")
+        if stdin is None:
+            _force_utf8(sys.stdin)
         self._wire_out = stdout if stdout is not None else sys.stdout
         self._wire_in = stdin if stdin is not None else sys.stdin
         self._wire_lock = threading.Lock()

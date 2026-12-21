@@ -1,3 +1,8 @@
 # Shell scripts must keep Unix line endings on every checkout (the Windows build runs them in Cygwin).
 *.sh text eol=lf
 mx5-flex text eol=lf
+# Files that are copied into the firmware image, and the app's demo script, must be the same bytes
+# on every checkout (a Windows checkout would otherwise turn their line ends into CRLF).
+hrpatch/assets/*.service text eol=lf
+hrpatch/assets/*.png binary
+*.jsonl text eol=lf

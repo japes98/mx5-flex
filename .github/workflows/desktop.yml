@@ -36,6 +36,10 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      # Python reads, writes and prints UTF-8 on every platform (Windows would use its code page).
+      # The frozen engine does not see this variable; desktop/engine/freeze.py builds that in.
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
       # Signing only when the secrets exist. An EMPTY signing variable still makes Tauri try to
@@ -60,7 +64,7 @@ jobs:
           # The tools step below names its bash explicitly.
           add-to-path: false
           install-dir: C:\cygwin
-          packages: gcc-core make autoconf automake libtool pkg-config curl p7zip
+          packages: gcc-core make autoconf automake libtool pkg-config curl p7zip bzip2
       - name: Build bundled tools (Windows, in Cygwin)
         if: runner.os == 'Windows'
         shell: C:\cygwin\bin\bash.exe --login -eo pipefail -o igncr '{0}'
@@ -70,12 +74,18 @@ jobs:
         run: bash desktop/tools/build-tools.sh
 
       # ---- engine: tests, freeze, then the no-pedal smoke test with ONLY the bundled tools
+      # All three suites always run, so one failure does not hide the others. A SKIP is a failure on
+      # macOS. On Windows only the tests NAMED in WINDOWS_SKIPS (tests/test_roundtrip.py) and
+      # WINDOWS_PART_SKIPS (tests/test_desktop.py) are left out: terminal-only behaviour, the MX5's
+      # own shell scripts, and the terminal tool's fastboot program. Any other skip fails the job.
       - name: Unit tests
         run: |
           export PATH="$PWD/desktop/src-tauri/resources/tools:$PATH"
-          python tests/test_roundtrip.py
-          python tests/test_desktop.py
-          python tests/test_spaces.py
+          rc=0
+          python tests/test_roundtrip.py || rc=1
+          python tests/test_desktop.py || rc=1
+          python tests/test_spaces.py || rc=1
+          exit $rc
       - name: Freeze the engine
         run: |
           python -m pip install pyinstaller

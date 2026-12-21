@@ -9,14 +9,15 @@
 {"v": 1, "event": "say", "text": ""}
 {"v": 1, "event": "say", "text": "Run Flex Prime 5.2.0 on your HeadRush MX5, including NAM."}
 {"v": 1, "event": "say", "text": ""}
-{"v": 1, "event": "say", "text": "This tool builds the firmware from HeadRush's own updaters, then"}
+{"v": 1, "event": "say", "text": "This app builds the firmware from HeadRush's own updaters, then"}
 {"v": 1, "event": "say", "text": "installs it on your MX5 over USB. It takes about 10 minutes."}
 {"v": 1, "event": "say", "text": ""}
 {"v": 1, "event": "say", "text": "You'll need:"}
 {"v": 1, "event": "say", "text": "  - your MX5, its power supply and a USB cable"}
-{"v": 1, "event": "say", "text": "  - the Flex Prime 5.2.0 updater (Mac .zip)"}
-{"v": 1, "event": "say", "text": "  - the MX5 2.7 updater (Mac .zip)"}
-{"v": 1, "event": "say", "text": "Get both from headrushfx.com/downloads. Use the Mac versions on any computer."}
+{"v": 1, "event": "say", "text": "  - the Flex Prime 5.2.0 updater"}
+{"v": 1, "event": "say", "text": "  - the MX5 2.7 updater"}
+{"v": 1, "event": "say", "text": "Get both from headrushfx.com/downloads. For each one, use the Mac .zip"}
+{"v": 1, "event": "say", "text": "or .app, or the Windows version. Any of them works on any computer."}
 {"v": 1, "event": "say", "text": ""}
 {"v": 1, "event": "say", "text": "Nothing on your MX5 changes until you type FLASH."}
 {"v": 1, "event": "say", "text": "You can go back to the original firmware any time."}
@@ -27,15 +28,15 @@
 {"v": 1, "event": "say", "text": "  You need: Your MX5 updated to 2.7 with HeadRush's own updater"}
 {"v": 1, "event": "say", "text": "  (check under Global Settings → Info)."}
 {"v": 1, "event": "say", "text": ""}
-{"v": 1, "event": "prompt", "id": 1, "text": "  Does your MX5 show 2.7? Type \"yes\" or \"no\": ", "kind": "word", "accept": ["yes", "no"]}
+{"v": 1, "event": "prompt", "id": 1, "text": "  Does your MX5 show 2.7? ", "kind": "word", "accept": ["yes", "no"]}
 {"v": 1, "event": "say", "text": ""}
 {"v": 1, "event": "say", "text": "1 of 4 - Your HeadRush updaters", "spans": [[0, 31, "bold"]]}
 {"v": 1, "event": "say", "text": "  Tools ready.", "spans": [[2, 14, "green"]]}
-{"v": 1, "event": "prompt", "id": 2, "text": "  Drag in either updater and press Enter: ", "kind": "path", "what": "installer"}
+{"v": 1, "event": "prompt", "id": 2, "text": "  Drag in either updater, or choose it: ", "kind": "path", "what": "installer"}
 {"v": 1, "event": "say", "text": "  Checking the file ..."}
 {"v": 1, "event": "say", "text": "  Checking the file ... done (0:08)"}
 {"v": 1, "event": "say", "text": "  Flex Prime 5.2.0 - OK", "spans": [[2, 23, "green"]]}
-{"v": 1, "event": "prompt", "id": 3, "text": "  Now drag in the MX5 2.7 updater and press Enter: ", "kind": "path", "what": "installer"}
+{"v": 1, "event": "prompt", "id": 3, "text": "  Now drag in the MX5 2.7 updater, or choose it: ", "kind": "path", "what": "installer"}
 {"v": 1, "event": "say", "text": "  Checking the file ..."}
 {"v": 1, "event": "say", "text": "  Checking the file ... done (0:03)"}
 {"v": 1, "event": "say", "text": "  MX5 2.7 - OK", "spans": [[2, 14, "green"]]}
@@ -44,7 +45,7 @@
 {"v": 1, "event": "say", "text": "  We recommend saving a copy of your rigs, presets and other"}
 {"v": 1, "event": "say", "text": "  files before you install. This tool can copy them for you."}
 {"v": 1, "event": "say", "text": ""}
-{"v": 1, "event": "prompt", "id": 4, "text": "  Type \"backup\" or \"skip\": ", "kind": "word", "accept": ["backup", "skip"]}
+{"v": 1, "event": "prompt", "id": 4, "text": "  Back up now, or skip? ", "kind": "word", "accept": ["backup", "skip"]}
 {"v": 1, "event": "say", "text": ""}
 {"v": 1, "event": "say", "text": "3 of 4 - Building your firmware", "spans": [[0, 31, "bold"]]}
 {"v": 1, "event": "say", "text": "  This takes a few minutes. You don't need to do anything."}

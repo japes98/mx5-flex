@@ -95,6 +95,17 @@ Tested on Linux, without a pedal:
   test built from the two Windows `.exe` updaters and gave the same file-tree hash as from the
   Mac `.zip`s. That was the Linux build of 7-Zip; the macOS `7zz` and Windows `7za.exe` first run in CI.
 
+What the Windows job runs. The terminal tool does not exist on Windows, so the app is the only
+way in, and everything the app uses is tested there: builds, gates, `debugfs` quoting, the
+updaters and 7-Zip, `.app` folders, the JSON screen, and the flash gates plus a whole Upgrade
+and Revert through libusb with a simulated MX5 (`tests/test_desktop.py`). Only tests named in
+`WINDOWS_SKIPS` (`tests/test_roundtrip.py`) and `WINDOWS_PART_SKIPS` (`tests/test_desktop.py`)
+are left out, each with its reason: terminal-only behaviour (drag-in escaping, tty drawing,
+Ctrl-C, `setup.sh`), the MX5's own shell scripts, the terminal tool's fastboot program, and
+two tests that need POSIX file permissions. Any other skip fails the job, and on macOS and
+Linux every skip still does. The frozen engine is built in UTF-8 mode
+(`--python-option "X utf8=1"`), because a frozen engine ignores `PYTHONUTF8`.
+
 Not tested anywhere yet:
 - Revert through the app on a real MX5. (Read-only recon and one Upgrade through libusb have
   worked, on one Mac with one MX5.)

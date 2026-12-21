@@ -107,7 +107,7 @@ _INNER = r"""
 import sys
 sys.path.insert(0, "tests"); sys.path.insert(0, ".")
 import test_roundtrip as T
-skip = set(sys.argv[1:])
+skip = set(sys.argv[1:]) | set(T.skips_here())      # plus the named Windows skips, on Windows
 for t in T.TESTS:
     if t.__name__ in skip:
         continue
@@ -142,7 +142,7 @@ def test_suite_passes_from_folders_with_spaces():
         assert not failed, "failed in folders with spaces:\n  " + "\n  ".join(failed)
         assert not skipped, "skipped in folders with spaces:\n  " + "\n  ".join(skipped)
         import test_roundtrip as T
-        want = len(T.TESTS) - len(DEVICE_SCRIPT_TESTS)
+        want = len(T.TESTS) - len(set(DEVICE_SCRIPT_TESTS) | set(T.skips_here()))
         assert len(ran) == want, (len(ran), want)
         assert all(n in [t.__name__ for t in T.TESTS] for n in DEVICE_SCRIPT_TESTS)
         leftovers = [n for n in os.listdir(base) if n not in ("My Stuff", "First Last")] + \

@@ -57,6 +57,44 @@ You'll need:
 
 Nothing on your MX5 changes until you type FLASH."""
 
+# The desktop app's own intros and wording. The app bundles 7-Zip and takes a dropped or chosen
+# file or folder, so it says what it accepts; and it never names a terminal command. Every place
+# that differs goes through ui.t(terminal wording, app wording) — the terminal text is unchanged.
+APP_INSTALL_INTRO = """Run Flex Prime 5.2.0 on your HeadRush MX5, including NAM.
+
+This app builds the firmware from HeadRush's own updaters, then
+installs it on your MX5 over USB. It takes about 10 minutes.
+
+You'll need:
+  - your MX5, its power supply and a USB cable
+  - the Flex Prime 5.2.0 updater
+  - the MX5 2.7 updater
+Get both from headrushfx.com/downloads. For each one, use the Mac .zip
+or .app, or the Windows version. Any of them works on any computer.
+
+Nothing on your MX5 changes until you type FLASH.
+You can go back to the original firmware any time.
+
+Unofficial, and at your own risk. Tested on one MX5."""
+
+APP_RESTORE_INTRO = """This puts the original MX5 2.7 firmware back on your MX5.
+It takes about 5 minutes.
+
+You'll need:
+  - your MX5, its power supply and a USB cable
+  - the MX5 2.7 updater from headrushfx.com/downloads:
+    the Mac .zip or .app, or the Windows version
+
+Nothing on your MX5 changes until you type FLASH."""
+
+APP_FLOW_BUTTON = {"install": "Upgrade", "restore": "Revert"}     # the start-screen buttons
+
+
+def _again(ui, flow, terminal):
+    """How to start this flow again: the terminal command, or the app's start-screen button."""
+    return ui.t(terminal, f"choose {APP_FLOW_BUTTON.get(flow, 'Upgrade')} again")
+
+
 # measured requirement for a build, incl. temp files (base + mode + reference + xz),
 # with headroom. The live rootfs is 448 MiB; the gate rebuilds a second copy; slim/
 # neutralise keep working copies. 6 GiB is comfortably above what a full run touches.
@@ -200,13 +238,21 @@ class UI:
             self.logger.write(prompt + line)
         return line
 
+    in_app = False          # True only for the desktop app's screen (jsonui.JsonUI)
+
+    def t(self, terminal, app):
+        """Pick the wording for where the user is: the terminal tool, or the desktop app (which has
+        buttons and a file chooser, and no command line)."""
+        return app if self.in_app else terminal
+
     def ask_word(self, prompt, accept, *, retries=100):
         """Ask until the user types one of `accept` (case-insensitive). A bare Enter is
         NEVER accepted — it re-asks."""
         for _ in range(retries):
             raw = self._raw_input(prompt).strip()
             if not raw:
-                self.say("  Please type one of: " + " / ".join(accept) + " (just pressing Enter won't do it).")
+                self.say(self.t("  Please type one of: " + " / ".join(accept) + " (just pressing Enter won't do it).",
+                                "  Please choose one of: " + " / ".join(accept) + "."))
                 continue
             low = raw.lower()
             for a in accept:
@@ -235,13 +281,16 @@ class UI:
             raw = self._raw_input(prompt)
             p = _clean_path(raw)
             if not p:
-                self.say("  Please enter a file (or press Ctrl-C to stop).")
+                self.say(self.t("  Please enter a file (or press Ctrl-C to stop).",
+                                "  Please choose a file."))
                 continue
             if os.path.isfile(p):
                 return p
             if what == "installer" and os.path.isdir(p):
                 return p.rstrip("/\\") or p          # a dragged-in folder ends with a slash
-            self.say(f"  I couldn't find that {what}: {p!r}. Try dragging the file into this window, then press Enter.")
+            self.say(f"  I couldn't find that {what}: {p!r}. " +
+                     self.t("Try dragging the file into this window, then press Enter.",
+                            "Drag the file into this window, or use Choose file."))
 
 
 def _isatty(stream):
@@ -325,6 +374,10 @@ def _ensure_tools(ui, *, windows_exe=False):
     from . import installer as _I
     if windows_exe and not _I.has_7z():
         ui.say("    - 7z (needed to open a Windows .exe installer)")
+    if ui.in_app:
+        # The app carries its own tools; there is nothing to install by hand and no setup script.
+        raise AppError("this copy of the app is missing some of its parts: " + ", ".join(missing) + ".",
+                       next_steps="Download the app again and reinstall it.")
     ans = ui.ask_word("  Install them now? [y/N] ", ["y", "n", "yes", "no"])
     if ans in ("n", "no"):
         ui.say("\n  No problem. Install them yourself, then run this again.")
@@ -432,7 +485,8 @@ def _get_both_installers(ui):
     idents = {}
     # First file: accept either product.
     while "flex" not in paths and "mx5" not in paths:
-        path = ui.ask_path("  Drag in either updater and press Enter: ", "installer")
+        path = ui.ask_path(ui.t("  Drag in either updater and press Enter: ",
+                                 "  Drag in either updater, or choose it: "), "installer")
         ident = _identify_file(ui, path)
         if ident is None:
             continue
@@ -449,8 +503,8 @@ def _get_both_installers(ui):
     # Second file: ask only for the one we still need.
     need = "mx5" if "flex" in paths else "flex"
     have_label = "MX5 2.7" if "mx5" in paths else "Flex Prime 5.2.0"
-    want_prompt = ("  Now drag in the MX5 2.7 updater and press Enter: " if need == "mx5"
-                   else "  Now drag in the Flex Prime 5.2.0 updater and press Enter: ")
+    want_prompt = ("  Now drag in the MX5 2.7 updater" if need == "mx5"
+                   else "  Now drag in the Flex Prime 5.2.0 updater") + ui.t(" and press Enter: ", ", or choose it: ")
     while True:
         path = ui.ask_path(want_prompt, "installer")
         if os.path.abspath(path) == next(iter(paths.values())):
@@ -620,18 +674,20 @@ def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
             raise AppError("the firmware was written, but the MX5 didn't confirm its restart.",
                            device_written=True,
                            next_steps="Unplug the MX5's power, wait a few seconds, and plug it back in. "
-                                      "Do NOT re-install. If it doesn't come up, run: ./mx5-flex restore")
+                                      "Do NOT re-install. If it doesn't come up, " +
+                                      ui.t("run: ./mx5-flex restore", "choose Revert."))
         if _flash_sent(tr):
             # the `flash` command WAS sent, so the firmware may be half-written. NEVER say
             # "unchanged" from here (item 2).
             raise AppError(
                 f"the {verb_lc} didn't finish, so the firmware on your MX5 may be incomplete.",
                 device_written=True,
-                next_steps=f"Keep it plugged in and in update mode, and run this again: {resume_cmd}")
+                next_steps="Keep it plugged in and in update mode, and " +
+                           _again(ui, flow, f"run this again: {resume_cmd}") + ui.t("", "."))
         # failure came BEFORE `flash` was sent: the MX5 really is untouched.
         raise AppError(f"the {verb_lc} didn't finish.", device_written=False,
-                       next_steps=f"Your MX5 is unchanged. Keep it in update mode and run this again: "
-                                  f"{resume_cmd}")
+                       next_steps="Your MX5 is unchanged. Keep it in update mode and " +
+                                  _again(ui, flow, f"run this again: {resume_cmd}") + ui.t("", "."))
     tr = result.get("tr", [])
     for cmd, out in tr:
         logger.write(f"$ fastboot {cmd}\n{out}")
@@ -676,7 +732,8 @@ def _check_free_space(ui, path, need=BUILD_FREE_BYTES_REQUIRED):
     if free < need:
         raise AppError(f"there isn't enough free disk space to build "
                        f"({free // (1024*1024)} MB free, about {need // (1024*1024)} MB needed).",
-                       next_steps="Free up some space on this computer and run this again.")
+                       next_steps="Free up some space on this computer and " +
+                                  _again(ui, "install", "run this again") + ".")
 
 
 # --------------------------------------------------------------------------- intro
@@ -708,10 +765,11 @@ def _confirm_firmware_27(ui):
     ui.say(f"  You need: {FIRMWARE_27_NEED}")
     ui.say(f"  {FIRMWARE_27_HINT}.")
     ui.say("")
-    ans = ui.ask_word('  Does your MX5 show 2.7? Type "yes" or "no": ', ["yes", "no"])
+    ans = ui.ask_word(ui.t('  Does your MX5 show 2.7? Type "yes" or "no": ',
+                           "  Does your MX5 show 2.7? "), ["yes", "no"])
     if ans == "no":
         ui.say("")
-        ui.say(f"  {FIRMWARE_27_STOP}, then run this again.")
+        ui.say(f"  {FIRMWARE_27_STOP}, then " + _again(ui, "install", "run this again") + ".")
         ui.say("  Nothing was changed on your MX5.")
         return False
     ui.say("")
@@ -721,7 +779,7 @@ def _confirm_firmware_27(ui):
 def install(args):
     ui, logger = _start("install", args)
     try:
-        _intro(ui, "Install Flex Prime on your HeadRush MX5", INSTALL_INTRO)
+        _intro(ui, "Install Flex Prime on your HeadRush MX5", ui.t(INSTALL_INTRO, APP_INSTALL_INTRO))
 
         if not _confirm_firmware_27(ui):
             return 1
@@ -735,7 +793,7 @@ def install(args):
         ui.say("  We recommend saving a copy of your rigs, presets and other")
         ui.say("  files before you install. This tool can copy them for you.")
         ui.say("")
-        ans = ui.ask_word('  Type "backup" or "skip": ', ["backup", "skip"])
+        ans = ui.ask_word(ui.t('  Type "backup" or "skip": ', "  Back up now, or skip? "), ["backup", "skip"])
         if ans == "backup":
             from . import sounds_backup as BK
             BK.back_up(ui, dest_parent=_backup_dir(args))
@@ -758,7 +816,8 @@ def install(args):
         ui.say("")
         ui.say("  " + ui.bold("Don't unplug or turn off the MX5 until this says it's finished."))
         if not ui.ask_exact(f"  Type {ui.bold('FLASH')} to install: ", "FLASH"):
-            ui.say("\n  That wasn't FLASH, so nothing was installed. Run this again when you're ready.")
+            ui.say("\n  That wasn't FLASH, so nothing was installed. " +
+                   ui.t("Run this again", "Choose Upgrade again") + " when you're ready.")
             return 1
         _flash_with_timer(ui, live_img, ref_sha, exp_size, logger, flow="install")
 
@@ -766,7 +825,8 @@ def install(args):
         ui.say(ui.bold("Finished!") + " Your MX5 is restarting into Flex Prime.")
         ui.say("  If it asks about loading your last saved state, either answer is fine.")
         ui.say("  To add NAM files, songs and more, see 'Adding your own sounds' in the README.")
-        ui.say("  To go back to the original firmware: ./mx5-flex restore")
+        ui.say(ui.t("  To go back to the original firmware: ./mx5-flex restore",
+                    "  To go back to the original firmware, choose Revert."))
         return 0
     except (AppAbort, KeyboardInterrupt):
         return _on_abort(ui, "install")
@@ -782,11 +842,12 @@ def install(args):
 def restore(args):
     ui, logger = _start("restore", args)
     try:
-        _intro(ui, "Restore your HeadRush MX5", RESTORE_INTRO)
+        _intro(ui, "Restore your HeadRush MX5", ui.t(RESTORE_INTRO, APP_RESTORE_INTRO))
 
         ui.say(ui.bold("1 of 2 - Your MX5 updater"))
         _ensure_tools(ui)                 # restore needs the same tools as install (item 3)
-        mx5, _ = _get_installer(ui, "mx5", "  Drag in the MX5 2.7 updater and press Enter: ")
+        mx5, _ = _get_installer(ui, "mx5", ui.t("  Drag in the MX5 2.7 updater and press Enter: ",
+                                              "  Drag in the MX5 2.7 updater, or choose it: "))
 
         ui.say("")
         ui.say(ui.bold("2 of 2 - Restore"))
@@ -814,7 +875,8 @@ def restore(args):
             ui.say("  If anything is missing, open USB Transfer on the MX5 and copy")
             ui.say(f"  it back from your backup: {latest}")
             ui.say("  Then eject the HeadRush drive and tap Sync on the MX5.")
-        ui.say("  To install Flex Prime again: ./mx5-flex")
+        ui.say(ui.t("  To install Flex Prime again: ./mx5-flex",
+                    "  To install Flex Prime again, choose Upgrade."))
         return 0
     except (AppAbort, KeyboardInterrupt):
         return _on_abort(ui, "restore")
@@ -854,7 +916,8 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
         when = _receipt_when(img, mode, flex, mx5)
         # ask OUTSIDE the try: AppAbort / KeyboardInterrupt here must propagate and leave the
         # existing image untouched.
-        a = ui.ask_word(f"  A ready {FIRMWARE} from {when} is here. Use it? [use/rebuild] ",
+        a = ui.ask_word(f"  A ready {FIRMWARE} from {when} is here. " +
+                        ui.t("Use it? [use/rebuild] ", "Use it, or rebuild? "),
                         ["use", "rebuild"])
         if a == "use":
             ui.say("  Using the firmware already built.")
@@ -938,7 +1001,7 @@ def _start(flow, args):
 def _on_abort(ui, flow):
     ui.say("\n  Stopped. Nothing was changed on your MX5.")
     suffix = {"install": "", "restore": " restore", "diagnose": " diagnose"}.get(flow, "")
-    ui.say("  To pick up where you left off, run: ./mx5-flex" + suffix)
+    ui.say("  To pick up where you left off, " + _again(ui, flow, "run: ./mx5-flex" + suffix) + ui.t("", "."))
     return 1
 
 
@@ -966,10 +1029,11 @@ def _on_unexpected(ui, logger, e, flow):
         resume = "./mx5-flex restore" if flow == "restore" else "./mx5-flex"
         ui.say("  The " + ("restore" if flow == "restore" else "install") + " had already started, so "
                "the firmware on your MX5 may be incomplete.")
-        ui.say(f"  Keep it plugged in and in update mode, and run this again: {resume}")
+        ui.say("  Keep it plugged in and in update mode, and " +
+               _again(ui, flow, f"run this again: {resume}") + ui.t("", "."))
     else:
         ui.say("  Your MX5 was not changed.")
-        ui.say("  You can run this again.")
+        ui.say("  You can " + _again(ui, flow, "run this again") + ".")
     ui.say(f"  Details were saved to: {getattr(ui, '_logpath', logger.path)}")
     if ui.debug:
         raise e

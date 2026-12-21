@@ -176,6 +176,17 @@ def has_7z() -> bool:
     return _find_7z() is not None
 
 
+def _run_7z(sevenz, outdir, archive):
+    """Unpack `archive` into `outdir` with 7-Zip. Its exit code was never trusted (the callers look
+    for the files they need), and a 7-Zip that cannot even start (damaged, or blocked by the
+    system) is treated the same way: nothing came out."""
+    try:
+        subprocess.run([sevenz, "x", "-y", f"-o{outdir}", archive],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    except OSError:
+        pass
+
+
 def is_windows_updater(path: str) -> bool:
     """True if this is a HeadRush WINDOWS updater — a 7-Zip self-extracting `.exe`, or a `.zip`
     that wraps one (the MX5 one downloads as `Win.exe.zip`, the Flex one as `Win.exe`). Both forms
@@ -342,8 +353,7 @@ def extract_installer_files(path: str, workdir: str) -> list[str]:
         for f in list(_walk(workdir)):
             if f.lower().endswith(".exe"):
                 sub = tempfile.mkdtemp(dir=workdir)
-                subprocess.run([sevenz, "x", "-y", f"-o{sub}", f],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                _run_7z(sevenz, sub, f)
     return list(_walk(workdir))
 
 def extract_update_img(path: str, workdir: str) -> str:
@@ -386,8 +396,7 @@ def extract_update_img(path: str, workdir: str) -> str:
     for exe in exes:
         if sevenz:
             sub = tempfile.mkdtemp(dir=workdir)
-            subprocess.run([sevenz, "x", "-y", f"-o{sub}", exe],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            _run_7z(sevenz, sub, exe)
             for root, _, files in os.walk(sub):
                 for f in files:
                     if f == "Update.img":

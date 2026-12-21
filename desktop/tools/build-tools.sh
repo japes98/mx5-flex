@@ -89,6 +89,14 @@ rm -rf "e2fsprogs-${E2FS_VERSION}" && tar xzf "e2fsprogs-${E2FS_VERSION}.tar.gz"
   cp NOTICE "$out/LICENSES/e2fsprogs-NOTICE.txt" )
 
 # ---------------------------------------------------------------- libusb
+# The licence text comes from the pinned SOURCE tarball on every platform. (The Windows DLL pack
+# carries no licence file, and LGPL-2.1 section 1 wants a copy of the licence to go with the library.)
+fetch "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2" "libusb-${LIBUSB_VERSION}.tar.bz2" "$LIBUSB_SRC_SHA256"
+rm -rf libusb-licence && mkdir libusb-licence
+tar xjf "libusb-${LIBUSB_VERSION}.tar.bz2" -C libusb-licence "libusb-${LIBUSB_VERSION}/COPYING"
+cp "libusb-licence/libusb-${LIBUSB_VERSION}/COPYING" "$out/LICENSES/libusb-COPYING.txt"
+grep -q "GNU LESSER GENERAL PUBLIC LICENSE" "$out/LICENSES/libusb-COPYING.txt" && grep -q "Version 2.1" "$out/LICENSES/libusb-COPYING.txt" \
+  || { echo "LICENSES/libusb-COPYING.txt is not the LGPL-2.1 text" >&2; exit 1; }
 case "$os" in
   CYGWIN*)
     # The engine on Windows is native Python, so it needs the native (not Cygwin) libusb DLL:
@@ -96,20 +104,17 @@ case "$os" in
     fetch "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.7z" "libusb-${LIBUSB_VERSION}.7z" "$LIBUSB_WIN_SHA256"
     rm -rf libusb-win && mkdir libusb-win && ( cd libusb-win && 7z x -y "../libusb-${LIBUSB_VERSION}.7z" VS2022/MS64/dll/libusb-1.0.dll >/dev/null )   # only what we ship: Cygwin's 7z cannot unpack the ARM64 files in this archive
     cp "$(find libusb-win -ipath '*VS2022/MS64/dll/libusb-1.0.dll' | head -1)" "$out/"
-    cp "$(find libusb-win -iname 'COPYING' | head -1)" "$out/LICENSES/libusb-COPYING.txt" 2>/dev/null || true
     # every Cygwin DLL the tools need (cygwin1.dll and friends), found by asking the tools
     for t in debugfs e2fsck resize2fs dumpe2fs tune2fs mke2fs; do
       cygcheck "$out/$t.exe" | tr -d '\r' | sed 's/^ *//' | grep -i '\\cyg[^\\]*\.dll$' || true
     done | sort -u | while read -r dll; do cp "$(cygpath -u "$dll")" "$out/"; done
     ;;
   *)
-    fetch "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2" "libusb-${LIBUSB_VERSION}.tar.bz2" "$LIBUSB_SRC_SHA256"
     rm -rf "libusb-${LIBUSB_VERSION}" && tar xjf "libusb-${LIBUSB_VERSION}.tar.bz2"
     ( cd "libusb-${LIBUSB_VERSION}"
       ./configure --disable-static $usb_flags
       make -j"$jobs"
-      cp -L "$usb_lib" "$out/"
-      cp COPYING "$out/LICENSES/libusb-COPYING.txt" )
+      cp -L "$usb_lib" "$out/" )
     ;;
 esac
 
@@ -148,11 +153,15 @@ These tools are unmodified builds of:
   e2fsprogs ${E2FS_VERSION}   https://downloads.sourceforge.net/project/e2fsprogs/e2fsprogs/v${E2FS_VERSION}/e2fsprogs-${E2FS_VERSION}.tar.gz   (GPL-2.0; libraries LGPL-2.0)
       sha256 ${E2FS_SHA256}
   libusb ${LIBUSB_VERSION}    https://github.com/libusb/libusb/releases/tag/v${LIBUSB_VERSION}   (LGPL-2.1)
-      sha256 $(case "$os" in CYGWIN*) echo "$LIBUSB_WIN_SHA256 (libusb-${LIBUSB_VERSION}.7z)";; *) echo "$LIBUSB_SRC_SHA256 (libusb-${LIBUSB_VERSION}.tar.bz2)";; esac)
+      sha256 $(case "$os" in CYGWIN*) echo "$LIBUSB_WIN_SHA256 (libusb-${LIBUSB_VERSION}.7z, the library); $LIBUSB_SRC_SHA256 (libusb-${LIBUSB_VERSION}.tar.bz2, the licence text)";; *) echo "$LIBUSB_SRC_SHA256 (libusb-${LIBUSB_VERSION}.tar.bz2)";; esac)
 And this program, exactly as its author published it (not rebuilt):
   7-Zip ${sz_ver}   $(sevenzip_url "$sz_ver" "${sz_file#*-}")   (LGPL-2.1 and others, see 7-Zip-License.txt)
       ${sz_note}
       sha256 ${sz_sha} (${sz_file})
 Built by desktop/tools/build-tools.sh in https://github.com/japes98/mx5-flex (GPL-3.0).
 TXT
+# every licence text must be there and non-empty, on every platform
+for f in e2fsprogs-NOTICE.txt libusb-COPYING.txt 7-Zip-License.txt SOURCES.txt; do
+  [ -s "$out/LICENSES/$f" ] || { echo "missing licence file: LICENSES/$f" >&2; exit 1; }
+done
 echo "tools ->"; ls -la "$out"

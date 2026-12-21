@@ -25,6 +25,10 @@ def main():
     subprocess.run([
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--console",
         "--name", NAME,
+        # UTF-8 everywhere inside the frozen engine. A frozen program ignores the PYTHONUTF8
+        # environment variable, and on Windows the default is the computer's code page: the JSON
+        # sent to the app, the tools' output and every text file would then depend on it.
+        "--python-option", "X utf8=1",
         "--paths", REPO,
         "--add-data", f"{pkg}{os.pathsep}hrpatch",
         "--distpath", os.path.join(WORK, "dist"),
