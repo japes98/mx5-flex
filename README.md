@@ -84,6 +84,7 @@ pedal's bootloader and power. If anything differs, it stops with a specific reas
 
 ## What you need
 
+- Your MX5 updated to 2.7 with HeadRush's own updater (check under Global Settings → Info).
 - A **Mac or Linux computer** (on Windows, use WSL2 — Ubuntu). A USB cable to the
   MX5. A guitar, to check the sound after.
 - **Both official HeadRush updaters, the Mac `.zip` version of each:** the

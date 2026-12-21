@@ -566,7 +566,7 @@ def _rewrite_prefix_in_unit(img, meta, unit, old_prefix, new_prefix):
 def _dump_bytes(src_img, path):
     fd, tmp = tempfile.mkstemp(prefix="hrcopy-"); os.close(fd)
     try:
-        subprocess.run(["debugfs", "-R", f'dump "{path}" {tmp}', src_img],
+        subprocess.run(["debugfs", "-R", f'dump "{path}" {slim.dq(tmp)}', src_img],
                        capture_output=True, text=True)
         with open(tmp, "rb") as f:
             return f.read()
@@ -583,7 +583,7 @@ def _write_bytes(dst_img, path, data, mode, uid, gid):
         with open(tmp, "wb") as f:
             f.write(data)
         lines = ([f'rm "{path}"'] if hybrid._exists(dst_img, path) else []) + [
-            f'write {tmp} "{path}"', f'sif "{path}" mode 0{mode:o}',
+            f'write {slim.dq(tmp)} "{path}"', f'sif "{path}" mode 0{mode:o}',
             f'sif "{path}" uid {uid}', f'sif "{path}" gid {gid}']
         slim._run_debugfs_script(dst_img, lines)
     finally:

@@ -210,6 +210,19 @@ def _delete_list(meta: dict, include_optional: bool, empty_drum_kits: bool):
 _DBG_ERR_MARKERS = ("not found", "ext2_lookup", "Invalid", "couldn't", "Bad ",
                     "No such", "not empty", "File exists", "Illegal")
 
+def dq(path) -> str:
+    """Quote a path for a debugfs command line (`-R` or a `-f` script), so a path with spaces stays
+    ONE argument. debugfs splits a command on whitespace and understands double quotes only: inside
+    quotes a doubled quote is a literal quote, and a backslash is an ordinary character (so Windows
+    paths pass through unchanged). Every LOCAL file named in a debugfs command must go through
+    this — a build or temp folder with a space in its name otherwise makes `dump`/`write` silently
+    use the wrong file names. A line break cannot be expressed at all, so it is refused."""
+    s = os.fspath(path)
+    if "\n" in s or "\r" in s:
+        raise ValueError(f"path cannot be used in a debugfs command (line break in name): {s!r}")
+    return '"' + s.replace('"', '""') + '"'
+
+
 def _run_debugfs_script(img: str, lines: list):
     """Run a debugfs -w script and fail closed on any real error line (the prompt
     echo and version banner are ignored; the delete list is built only from paths

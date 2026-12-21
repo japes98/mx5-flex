@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MX5-flex</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- HOME: the only screen with words of its own. Everything after it is the engine talking. -->
+  <main id="home" class="screen">
+    <img class="wordmark" src="wordmark.png" alt="MX5-flex">
+    <p class="tagline">Flex Prime 5.2.0 for the HeadRush MX5</p>
+    <div class="cards">
+      <button class="card primary" data-flow="install">
+        <span class="led"></span>
+        <strong>Upgrade</strong>
+        <span>Install Flex Prime 5.2.0 on your MX5. The firmware is built from HeadRush's own updaters.</span>
+      </button>
+      <button class="card" data-flow="restore">
+        <span class="led"></span>
+        <strong>Revert</strong>
+        <span>Put the original MX5 2.7 firmware back, any time.</span>
+      </button>
+    </div>
+    <div class="backup-row">
+      <span>Sound backups are saved to <b id="backup-dir-label">your home folder</b></span>
+      <button id="choose-backup" class="link">Change…</button>
+    </div>
+    <p class="fineprint">Want to check your MX5 first? <b>Diagnose</b> is in the command-line tool for now.</p>
+    <p class="fineprint">Unofficial, and at your own risk. Nothing on your MX5 changes until you type FLASH.</p>
+  </main>
+
+  <main id="run" class="screen" hidden>
+    <header class="topbar">
+      <img class="wordmark small" src="wordmark.png" alt="MX5-flex">
+      <h1 id="flow-title"></h1>
+      <button id="stop" class="ghost">Stop</button>
+    </header>
+
+    <div id="critical" class="critical" hidden>
+      <span class="pulse"></span>
+      <div><strong>Don't unplug or turn off the MX5.</strong> The firmware is being written.</div>
+    </div>
+
+    <ol id="steps" class="steps"></ol>
+
+    <section class="meter">
+      <div class="bar"><div id="bar-fill" class="fill"></div></div>
+      <div class="activity"><span id="activity"></span><span id="elapsed"></span></div>
+    </section>
+
+    <section id="console" class="console" aria-live="polite"></section>
+
+    <section id="prompt" class="prompt" hidden></section>
+
+    <section id="result" class="result" hidden>
+      <strong id="result-title"></strong>
+      <span class="spacer"></span>
+      <button id="show-log" class="ghost">Show log file</button>
+      <button id="back-home" class="solid">Back to start</button>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

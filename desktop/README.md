@@ -1,0 +1,101 @@
+# MX5-flex desktop app (work in progress)
+
+A small Mac and Windows app in front of the existing engine. **Status: not released; one
+install on one real MX5 so far (see below).** The command-line tool (`./mx5-flex`) is unchanged and remains the proven path.
+
+## Read this first
+
+- **The app talks to the MX5 through libusb by default, on every platform** (macOS and Windows
+  alike). It does not use Google's `fastboot` program unless you set `MX5FLEX_FASTBOOT=exe`.
+- **The libusb route has been proven on one Mac with one MX5 only.** One install of Flex Prime
+  through the app has worked on that pair. Revert through the app, Windows, and any other Mac or
+  MX5 have not been tried.
+- **If an install from the app fails partway, the way back is `./mx5-flex restore` in a terminal.**
+  That uses Google's `fastboot`, the route the command-line tool has always used. Leave the MX5
+  plugged in and in update mode and run it.
+
+## How it is put together
+
+```
+ ┌──────────────── desktop/ui (HTML/CSS/JS, shared by every platform) ───────────────┐
+ │ renders engine events: status window, steps, progress bar, file pickers, FLASH box  │
+ └───────────────▲──────────────────────────────────────────────┬─────────────────────┘
+                 │ JSON lines (events)                           │ JSON lines (answers)
+ ┌───────────────┴──────── desktop/src-tauri (Rust shell) ───────▼─────────────────────┐
+ │ starts the engine, relays lines, refuses to quit while the MX5 is being written      │
+ └───────────────▲──────────────────────────────────────────────┬─────────────────────┘
+ ┌───────────────┴────── hrpatch (the engine, same code as the CLI) ▼───────────────────┐
+ │ app.py flows ─ jsonui.JsonUI (screen) ─ build / gate / recon (UNCHANGED safety code) │
+ │ recon._fb_run: allow-list FIRST, then transport: fastboot program | fastboot_usb     │
+ └───────────────┬──────────────────────────────────────────────┬─────────────────────┘
+        bundled e2fsprogs (debugfs, e2fsck, …)             bundled libusb → MX5
+```
+
+One of everything:
+
+| Concern | Where it lives | Platform-specific part |
+| --- | --- | --- |
+| Flows, wording, prompts, safety decisions | `hrpatch/app.py` and below (shared with the CLI) | none |
+| Screen protocol | `hrpatch/jsonui.py` | none |
+| Host differences | `hrpatch/hostos.py` | tool folder, libusb file name, drive letters vs `/Volumes` |
+| USB transport | `hrpatch/fastboot_usb.py` (libusb) or Google's fastboot, chosen by `HRPATCH_FASTBOOT` | none (libusb hides it) |
+| Window | `desktop/ui/` | none |
+| Shell | `desktop/src-tauri/src/lib.rs` | `platform.rs` (engine file name, hide console on Windows) |
+| Freezing the engine | `desktop/engine/freeze.py` | none |
+| Bundled tools | `desktop/tools/build-tools.sh` | two `case` blocks (Cygwin on Windows) |
+| CI | `.github/workflows/desktop.yml` | matrix rows and three `if:` steps |
+
+What did **not** change: firmware contents, the gate, hash pins, the fastboot allow-list, unlock-code
+handling and the final pre-write hash check. The engine edits are: a `--json` screen, a
+`--backup-dir` option, bundled-tool lookup, drive discovery through `hostos`, and a transport
+switch placed *after* the allow-list in `recon._fb_run` (default: Google's fastboot, as before).
+
+## Decisions taken (change any of these freely)
+
+- **USB:** the app uses libusb on both platforms, as HeadRush's own updater does. The CLI still
+  defaults to Google's fastboot. `MX5FLEX_FASTBOOT=exe` switches the app back.
+- **Updaters:** the user still picks the two HeadRush updater files; the app does not download them.
+- **Windows signing:** unsigned for the first builds.
+- **Diagnose:** stays in the CLI for now (it needs admin rights to read a raw disk).
+
+## Try it on a Mac from source (first test, with a real MX5)
+
+Needs what the CLI already needs (`./setup.sh`), plus `brew install libusb`, Node 20+ and Rust.
+
+1. **Read-only check.** Put the MX5 in update mode (hold footswitches 1 and 2 while powering on),
+   plug it in, then run both and compare. Neither writes anything.
+   ```
+   python3 -m hrpatch recon                              # Google's fastboot (known good)
+   HRPATCH_FASTBOOT=libusb python3 -m hrpatch recon      # the new libusb transport
+   ```
+   Both should list one device and the same bootloader version (`0.4`), power source and
+   `max-download-size`. If the second differs or shows no device, stop and send the output.
+2. **Run the app.** `cd desktop && npm install && npm run dev`
+3. **Revert first**, then **Upgrade**. Reverting flashes stock 2.7, which is the safest first write
+   through the new transport. If anything goes wrong, the way back is the proven one:
+   `./mx5-flex restore` in a terminal (Google's fastboot).
+
+## What has and hasn't been tested
+
+Tested on Linux, without a pedal:
+- `tests/test_roundtrip.py` (existing suite) and `tests/test_desktop.py` (JSON screen, platform
+  adapter, libusb transport against a simulated device, allow-list ordering).
+- `desktop/ci/smoke.py`: the frozen engine, driven like the app, builds the firmware from both real
+  updaters, passes the unchanged gate and reaches "Waiting for your MX5". Three separate builds
+  gave different image bytes (expected, see `docs/GATES.md`) and the **same file-tree hash**.
+- The Rust shell compiles, and the real app window ran the real engine up to its first question.
+
+Not tested anywhere yet:
+- Revert through the app on a real MX5. (Read-only recon and one Upgrade through libusb have
+  worked, on one Mac with one MX5.)
+- macOS: bundled-tools build, freezing, signing, notarization, the `.dmg`.
+- Windows: everything. In particular e2fsprogs built with Cygwin being driven by a native engine
+  (Windows-style paths inside `debugfs` commands and `/dev/stdin` scripts are the likely trouble
+  spots), and the libusb transport, which waits on the read-only test with a Windows PC.
+- `.github/workflows/desktop.yml` has never run. Runner names and action versions are best guesses.
+
+## Building a release (CI)
+
+Run the "desktop app" workflow by hand. Per platform it builds the tools, runs the tests, freezes
+the engine, runs the smoke test using only the bundled tools, signs (if secrets are present) and
+builds the app. A final job fails unless every platform produced the same firmware file tree.

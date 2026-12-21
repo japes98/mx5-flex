@@ -39,17 +39,14 @@ def is_wsl():
 
 
 def mount_roots():
-    """Directories that hold mounted removable volumes, per platform."""
-    roots = []
-    if sys.platform == "darwin":
-        roots.append("/Volumes")
-    else:
-        roots.append("/media")
-        roots.append("/run/media")
-        # /media/<user> and /run/media/<user> are common; include one level down too.
+    """Directories that hold mounted removable volumes, per platform (see hostos)."""
+    from . import hostos
     out = []
-    for r in roots:
+    for r in hostos.volume_parents():
         out.append(r)
+        # /media/<user> and /run/media/<user> are common; include one level down too.
+        if hostos.IS_MAC:
+            continue
         try:
             for sub in sorted(os.listdir(r)):
                 p = os.path.join(r, sub)
@@ -61,8 +58,8 @@ def mount_roots():
 
 
 def _looks_like_headrush(path):
-    base = os.path.basename(path.rstrip("/\\"))
-    if NAME_MARKER not in base.lower():
+    from . import hostos
+    if NAME_MARKER not in hostos.volume_name(path).lower():
         return False
     try:
         return all(os.path.isdir(os.path.join(path, f)) for f in FOLDER_MARKERS)
@@ -72,8 +69,11 @@ def _looks_like_headrush(path):
 
 def find_headrush_drives(roots=None):
     """Return the list of mounted volumes that look like a HeadRush drive (name AND folders)."""
-    roots = roots if roots is not None else mount_roots()
-    found = []
+    direct = []
+    if roots is None:
+        from . import hostos
+        roots, direct = mount_roots(), hostos.volume_paths()    # drive letters on Windows
+    found = [p for p in direct if _looks_like_headrush(p)]
     for r in roots:
         try:
             entries = sorted(os.listdir(r))

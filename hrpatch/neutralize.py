@@ -82,7 +82,7 @@ def _stub_file(img, path, mode):
         tf.write(_STUB); tf.close()
         # keep it a regular executable owned by root:0
         new_mode = 0o100000 | 0o755
-        _dbg_script(img, [f'rm "{path}"', f'write {tf.name} "{path}"',
+        _dbg_script(img, [f'rm "{path}"', f'write {slim.dq(tf.name)} "{path}"',
                           f'sif "{path}" mode 0{new_mode:o}',
                           f'sif "{path}" uid 0', f'sif "{path}" gid 0'])
     finally:
@@ -104,7 +104,7 @@ def _strip_qml_sysex(img, report):
     tf = tempfile.NamedTemporaryFile("w", suffix=".qml", delete=False)
     try:
         tf.write("".join(kept)); tf.close()
-        _dbg_script(img, [f'rm "{QML_ASSIGNMENT}"', f'write {tf.name} "{QML_ASSIGNMENT}"',
+        _dbg_script(img, [f'rm "{QML_ASSIGNMENT}"', f'write {slim.dq(tf.name)} "{QML_ASSIGNMENT}"',
                           f'sif "{QML_ASSIGNMENT}" mode 0{mode:o}',
                           f'sif "{QML_ASSIGNMENT}" uid {uid}', f'sif "{QML_ASSIGNMENT}" gid {gid}'])
         report["qml_sysex"] = f"stripped {len(lines)-len(kept)} DFU SysEx line(s)"

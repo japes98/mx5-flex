@@ -204,6 +204,15 @@ def _fb_run(*args, serial=None, timeout=10):
     interrupted write is the one thing that can brick the unit. The front-end also installs a
     SIGINT handler for the whole flash; this is the belt to that braces."""
     _assert_safe_fastboot(args)
+    # Transport choice happens only AFTER the allow-list above has approved the command. The default
+    # is Google's fastboot program, exactly as before; "libusb" sends the same command directly.
+    from . import hostos
+    if hostos.fastboot_backend() == "libusb":
+        from . import fastboot_usb
+        try:
+            return fastboot_usb.run(args, serial=serial, timeout=timeout)
+        except Exception as e:
+            return 255, f"<error: {e}>"
     fb = shutil.which("fastboot") or "fastboot"
     cmd = [fb] + (["-s", serial] if serial else []) + list(args)
     try:
@@ -357,7 +366,7 @@ def assert_backup_image_content(rootfs_img):
         want = open(os.path.join(BK.ASSETS, asset), "rb").read()
         fd, tmp = tempfile.mkstemp(prefix="hrflash-ck-"); os.close(fd)
         try:
-            subprocess.run(["debugfs", "-R", f'dump "{dst}" {tmp}', rootfs_img],
+            subprocess.run(["debugfs", "-R", f'dump "{dst}" {slim.dq(tmp)}', rootfs_img],
                            capture_output=True, text=True)
             try:
                 with open(tmp, "rb") as f:
@@ -391,6 +400,10 @@ def assert_backup_image_content(rootfs_img):
                          f"rootfs (the enable link was altered or redirected).")
 
 def have_fastboot() -> bool:
+    from . import hostos
+    if hostos.fastboot_backend() == "libusb":
+        from . import fastboot_usb
+        return fastboot_usb.available()
     return shutil.which("fastboot") is not None
 
 def devices():

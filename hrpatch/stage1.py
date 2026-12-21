@@ -529,7 +529,7 @@ def swap_lockscreen_logo(img: str, report: dict, logo_png: str | None = None):
     if "File not found" in stat or not stat.strip():
         raise RuntimeError(f"logo swap: {LOGO_PATH} not present in the Flex rootfs — refusing.")
     slim._run_debugfs_script(img, [
-        f'rm "{LOGO_PATH}"', f'write {src} "{LOGO_PATH}"',
+        f'rm "{LOGO_PATH}"', f'write {slim.dq(src)} "{LOGO_PATH}"',
         f'sif "{LOGO_PATH}" mode 0100644', f'sif "{LOGO_PATH}" uid 0', f'sif "{LOGO_PATH}" gid 0'])
     report.setdefault("changes", []).append(f"logo: {LOGO_PATH} <- {os.path.basename(src)}")
 
@@ -588,7 +588,7 @@ def inject_release_notes_notice(img: str, report: dict):
         with open(tmp, "wb") as f:
             f.write(modified)
         slim._run_debugfs_script(img, [
-            f'rm "{RELNOTES_PATH}"', f'write {tmp} "{RELNOTES_PATH}"',
+            f'rm "{RELNOTES_PATH}"', f'write {slim.dq(tmp)} "{RELNOTES_PATH}"',
             f'sif "{RELNOTES_PATH}" mode 0100644', f'sif "{RELNOTES_PATH}" uid 0',
             f'sif "{RELNOTES_PATH}" gid 0'])
     finally:

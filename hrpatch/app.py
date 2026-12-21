@@ -300,10 +300,12 @@ class Stage:
 # --------------------------------------------------------------------------- tools
 def _required_tools_missing():
     """Return the list of required tools that are not on PATH (reuses preflight's list)."""
-    from . import preflight, slim
+    from . import preflight, slim, recon
     slim._ensure_tools_path()
     missing = []
-    for name in ("fastboot", "e2fsck", "debugfs", "resize2fs", "mke2fs", "dumpe2fs"):
+    if not recon.have_fastboot():             # the program, or libusb, per hostos.fastboot_backend()
+        missing.append("fastboot")
+    for name in ("e2fsck", "debugfs", "resize2fs", "mke2fs", "dumpe2fs"):
         if not shutil.which(name):
             missing.append(name)
     return missing
@@ -634,6 +636,16 @@ def _build_dir(args):
     return bd
 
 
+def _backup_dir(args):
+    """Where the sounds backup is saved: --backup-dir <folder> (the desktop app's folder picker), or
+    None for the default (the home folder)."""
+    if "--backup-dir" in args:
+        i = args.index("--backup-dir")
+        if i + 1 < len(args) and os.path.isdir(args[i + 1]):
+            return args[i + 1]
+    return None
+
+
 def _check_free_space(ui, path, need=BUILD_FREE_BYTES_REQUIRED):
     try:
         free = shutil.disk_usage(path).free
@@ -660,10 +672,37 @@ def _intro(ui, heading, intro_text):
 
 
 # --------------------------------------------------------------------------- install
+FIRMWARE_27_NEED = "Your MX5 updated to 2.7 with HeadRush's own updater"
+FIRMWARE_27_HINT = "(check under Global Settings \u2192 Info)"
+FIRMWARE_27_STOP = "Update it with HeadRush's MX5 2.7 updater first"
+
+
+def _confirm_firmware_27(ui):
+    """Ask the user to confirm the MX5 is on firmware 2.7 before anything is built. The tool cannot
+    read the firmware version itself: update mode only reports the bootloader version, and the
+    MX5's USB drive carries no version file. So this is the user's word — the bootloader check in
+    the device wait stays exactly as it is. Returns False (after saying why) if they say no."""
+    ui.say(ui.bold("Before you start"))
+    ui.say(f"  You need: {FIRMWARE_27_NEED}")
+    ui.say(f"  {FIRMWARE_27_HINT}.")
+    ui.say("")
+    ans = ui.ask_word('  Does your MX5 show 2.7? Type "yes" or "no": ', ["yes", "no"])
+    if ans == "no":
+        ui.say("")
+        ui.say(f"  {FIRMWARE_27_STOP}, then run this again.")
+        ui.say("  Nothing was changed on your MX5.")
+        return False
+    ui.say("")
+    return True
+
+
 def install(args):
     ui, logger = _start("install", args)
     try:
         _intro(ui, "Install Flex Prime on your HeadRush MX5", INSTALL_INTRO)
+
+        if not _confirm_firmware_27(ui):
+            return 1
 
         ui.say(ui.bold("1 of 4 - Your HeadRush updaters"))
         _ensure_tools(ui)
@@ -677,7 +716,7 @@ def install(args):
         ans = ui.ask_word('  Type "backup" or "skip": ', ["backup", "skip"])
         if ans == "backup":
             from . import sounds_backup as BK
-            BK.back_up(ui)
+            BK.back_up(ui, dest_parent=_backup_dir(args))
 
         ui.say("")
         ui.say(ui.bold("3 of 4 - Building your firmware"))
@@ -748,7 +787,7 @@ def restore(args):
         ui.say(ui.bold("Finished!") + " Your MX5 is restarting with the original firmware.")
         ui.say("  Your rigs and presets should be just as you left them.")
         from . import sounds_backup as BK
-        latest = BK.find_latest_backup()
+        latest = BK.find_latest_backup(_backup_dir(args))
         if latest:
             ui.say("  If anything is missing, open USB Transfer on the MX5 and copy")
             ui.say(f"  it back from your backup: {latest}")
@@ -859,11 +898,17 @@ def _load_unlock(ui, mx5):
 
 # --------------------------------------------------------------------------- error handling
 def _start(flow, args):
+    from . import hostos
+    hostos.apply_tools_path()                 # bundled tools first, when the desktop app set them
     debug = "--debug" in args
     logdir = os.path.join(_build_dir(args), "logs")
     logpath = os.path.join(logdir, f"{flow}-{time.strftime('%Y%m%d-%H%M%S')}.log")
     logger = Logger(logpath)
-    ui = UI(logger=logger, debug=debug)
+    if "--json" in args:                      # the desktop app's screen: same flows, JSON lines
+        from .jsonui import JsonUI
+        ui = JsonUI(logger=logger, debug=debug, flow=flow)
+    else:
+        ui = UI(logger=logger, debug=debug)
     ui._logpath = logpath
     return ui, logger
 

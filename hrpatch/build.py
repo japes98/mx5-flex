@@ -62,13 +62,13 @@ def _inject_mx5_boot(slim_img, mx5_rootfs_img, work, report):
         if not _dbg_exists(mx5_rootfs_img, src):
             report["boot_missing"].append(name); continue
         tmp = os.path.join(work, f"boot-{name}")
-        subprocess.run(["debugfs", "-R", f'dump "{src}" {tmp}', mx5_rootfs_img],
+        subprocess.run(["debugfs", "-R", f'dump "{src}" {slim.dq(tmp)}', mx5_rootfs_img],
                        capture_output=True, text=True)
         if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
             report["boot_missing"].append(name); continue
         dst = f"/boot/{name}"
         lines = ([f'rm "{dst}"'] if _dbg_exists(slim_img, dst) else []) + [
-            f'write {tmp} "{dst}"', f'sif "{dst}" mode 0100644',
+            f'write {slim.dq(tmp)} "{dst}"', f'sif "{dst}" mode 0100644',
             f'sif "{dst}" uid 0', f'sif "{dst}" gid 0']
         slim._run_debugfs_script(slim_img, lines)
         report["boot_injected"].append(name)

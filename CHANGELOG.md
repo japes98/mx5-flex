@@ -3,6 +3,19 @@
 Unofficial. Tested on one HeadRush MX5. Nothing is flashed, pushed or published by
 the toolkit — you do those steps yourself.
 
+## v7.8.2 — folders with spaces, and a firmware 2.7 check
+- **Folders with a space in their name no longer break the build.** Every local file named in
+  a `debugfs` command is now quoted (`slim.dq`, 15 places). Before, if the toolkit was unzipped
+  into a folder with a space, or the build or temp folder had one, boot files went missing from
+  the image and the build stopped safely at `assert_hybrid_boot_layout`. Nothing was sent to the
+  MX5 in that case. New `tests/test_spaces.py` builds and checks in folders with spaces.
+- **The install now asks you to confirm your MX5 is on firmware 2.7 first** (check under
+  Global Settings → Info). The tool can't read the firmware version itself. If you answer
+  "no" it stops with "Update it with HeadRush's MX5 2.7 updater first". The bootloader check
+  is unchanged. README "What you need" says the same (`test_app_requires_firmware_27`).
+- The firmware and everything that writes to the MX5 are unchanged from v7.8: a build in a
+  folder with spaces gives the same file tree as the v7.8 image (7951 entries).
+
 ## v7.8.1 — wording and README
 - While flashing there is now one line, "Installing ... 0:45 (usually takes about a
   minute)". The odd "This is normal. Keep the MX5 plugged in." line is gone.

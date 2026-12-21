@@ -1,0 +1,142 @@
+# Builds the MX5-flex desktop app for macOS (Apple Silicon + Intel) and Windows from ONE job
+# definition. Platform differences are limited to the matrix rows and three `if:` steps.
+#
+# Runs only when started by hand or on a `desktop-v*` tag. It uploads build artifacts; it does not
+# publish a release.
+#
+# Optional secrets (the build is unsigned without them):
+#   APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
+#   APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_P8   (notarization via App Store Connect API key)
+name: desktop app
+
+on: { workflow_dispatch: {}, push: { tags: ["desktop-v*"] } }
+
+permissions:
+  contents: read
+
+env:
+  FLEX_URL: "https://cdn.inmusicbrands.com/Software/SGEE/52/HeadRush%20Flex%20Prime%205.2.0%20Firmware%20Updater%20-%20Mac.zip"
+  MX5_URL: "https://cdn.inmusicbrands.com/HeadRush/FW/Aug24_Firmware_Updates/MX5%20v2.7/MacOS%20Updater/HeadRush%20MX5%202.7%20Firmware%20Updater%20-%20Mac.zip"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, os: macos-15,       shell: bash }
+          - { name: macos-x64,   os: macos-15-intel, shell: bash }
+          - { name: windows-x64, os: windows-2022,   shell: bash }
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.name }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - uses: dtolnay/rust-toolchain@stable
+
+      # ---- bundled tools: the same script everywhere; on Windows it runs inside Cygwin
+      - name: Install Cygwin (Windows)
+        if: runner.os == 'Windows'
+        uses: cygwin/cygwin-install-action@v6
+        with:
+          packages: gcc-core make autoconf automake libtool pkg-config curl p7zip
+      - name: Build bundled tools (Windows, in Cygwin)
+        if: runner.os == 'Windows'
+        shell: C:\cygwin\bin\bash.exe --login -eo pipefail -o igncr '{0}'
+        run: cd "$(cygpath -u "$GITHUB_WORKSPACE")" && bash desktop/tools/build-tools.sh
+      - name: Build bundled tools (macOS)
+        if: runner.os == 'macOS'
+        run: bash desktop/tools/build-tools.sh
+
+      # ---- engine: tests, freeze, then the no-pedal smoke test with ONLY the bundled tools
+      - name: Unit tests
+        run: |
+          export PATH="$PWD/desktop/src-tauri/resources/tools:$PATH"
+          python tests/test_roundtrip.py
+          python tests/test_desktop.py
+          python tests/test_spaces.py
+      - name: Freeze the engine
+        run: |
+          python -m pip install pyinstaller
+          python desktop/engine/freeze.py
+      - name: Fetch the two official updaters (test input only, never published)
+        run: |
+          mkdir -p "$RUNNER_TEMP/upd"
+          curl -fsSL -o "$RUNNER_TEMP/upd/flex.zip" "$FLEX_URL"
+          curl -fsSL -o "$RUNNER_TEMP/upd/mx5.zip" "$MX5_URL"
+      - name: Build + unchanged gate with the frozen engine and bundled tools
+        run: |
+          python desktop/ci/smoke.py --flex "$RUNNER_TEMP/upd/flex.zip" --mx5 "$RUNNER_TEMP/upd/mx5.zip" \
+            --engine "desktop/src-tauri/resources/engine/mx5flex-engine${{ runner.os == 'Windows' && '.exe' || '' }}" \
+            --tools desktop/src-tauri/resources/tools \
+            --manifest "manifest-${{ matrix.name }}.json"
+      - uses: actions/upload-artifact@v4
+        with: { name: "manifest-${{ matrix.name }}", path: "manifest-*.json" }
+
+      # ---- macOS: sign what's inside the app before Tauri signs and notarizes the app itself
+      - name: Import signing certificate and sign nested binaries (macOS)
+        if: runner.os == 'macOS' && env.APPLE_SIGNING_IDENTITY != ''
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          KC="$RUNNER_TEMP/sign.keychain-db"; PW="$(uuidgen)"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$PW" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$PW" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$PW" "$KC"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          bash desktop/ci/sign-macos.sh
+      - name: Write the notarization key (macOS)
+        if: runner.os == 'macOS' && env.APPLE_SIGNING_IDENTITY != ''
+        run: |
+          mkdir -p "$RUNNER_TEMP/keys"
+          echo "${{ secrets.APPLE_API_KEY_P8 }}" > "$RUNNER_TEMP/keys/AuthKey.p8"
+          echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/keys/AuthKey.p8" >> "$GITHUB_ENV"
+
+      # ---- the app
+      - name: Install app build dependencies
+        working-directory: desktop
+        run: npm install --no-audit --no-fund
+      - name: Build the app
+        uses: tauri-apps/tauri-action@v0
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        with:
+          projectPath: desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "MX5-flex-${{ matrix.name }}"
+          path: |
+            desktop/src-tauri/target/release/bundle/dmg/*.dmg
+            desktop/src-tauri/target/release/bundle/nsis/*.exe
+
+  # Images are not byte-identical between any two builds (docs/GATES.md), so compare what IS
+  # meant to match: every file's path, type, mode, owner and content hash.
+  compare:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: "manifest-*", merge-multiple: true }
+      - name: File trees must match across platforms
+        run: |
+          python3 - <<'PY'
+          import glob, json, sys
+          seen = {f: json.load(open(f))["tree_sha256"] for f in sorted(glob.glob("manifest-*.json"))}
+          for f, h in seen.items(): print(h, f)
+          sys.exit(0 if len(set(seen.values())) == 1 and len(seen) >= 2 else 1)
+          PY

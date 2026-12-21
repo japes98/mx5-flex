@@ -12,6 +12,7 @@ Run:  python3 tests/test_roundtrip.py
 import sys, os, hashlib, lzma, struct, shutil, tempfile, io
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hrpatch import containers as C, installer as I
+from hrpatch.slim import dq as _dq          # quote local paths in debugfs commands (folders with spaces)
 
 def _xz(b): return lzma.compress(b, preset=1)
 
@@ -611,7 +612,7 @@ def test_neutralize_controller_risks():
         bad = src + ".bad"; shutil.copyfile(src, bad)
         tf = os.path.join(work, "x.rbin"); open(tf, "wb").write(b"!Rbn\x00")
         subprocess.run(["debugfs","-w","-f","/dev/stdin",bad],
-                       input=f'write {tf} /usr/Evil/Firmware/UpdateImage.rbin\nquit\n',
+                       input=f'write {_dq(tf)} /usr/Evil/Firmware/UpdateImage.rbin\nquit\n',
                        text=True, capture_output=True)
         try:
             neutralize.assert_no_rbin(bad)
@@ -808,7 +809,7 @@ def test_hybrid_guards():
         loose = os.path.join(work, "loose.img"); shutil.copyfile(good, loose)
         tf = os.path.join(work, "z"); open(tf, "wb").write(b"K")
         subprocess.run(["debugfs","-w","-f","/dev/stdin",loose],
-                       input=f'write {tf} /zImage\nquit\n', capture_output=True, text=True)
+                       input=f'write {_dq(tf)} /zImage\nquit\n', capture_output=True, text=True)
         try:
             hybrid.assert_hybrid_boot_layout(loose)
         except RuntimeError as e:
@@ -898,7 +899,7 @@ def test_stage0_builder():
         shutil.copyfile(out + recon.FLASH_SIDECAR_SUFFIX, tam + recon.FLASH_SIDECAR_SUFFIX)
         tf = os.path.join(work, "x"); open(tf, "wb").write(b"evil")
         subprocess.run(["debugfs","-w","-f","/dev/stdin",tam],
-                       input=f'write {tf} /usr/bin/implant\nquit\n', capture_output=True, text=True)
+                       input=f'write {_dq(tf)} /usr/bin/implant\nquit\n', capture_output=True, text=True)
         subprocess.run(["e2fsck","-fy",tam], capture_output=True, text=True)
         # fix the sidecar sha so only the tree-compare (not a hash) can catch it
         open(tam + recon.FLASH_SIDECAR_SUFFIX, "w").write(__import__("json").dumps(
@@ -912,7 +913,7 @@ def test_stage0_builder():
         tf2 = os.path.join(work, "u"); open(tf2, "w").write(
             f"[Unit]\nRequiresMountsFor={DMP}\n[Service]\nExecStart=/bin/true\n")
         subprocess.run(["debugfs","-w","-f","/dev/stdin",dep],
-                       input=f'write {tf2} /etc/systemd/system/sneaky.service\nquit\n',
+                       input=f'write {_dq(tf2)} /etc/systemd/system/sneaky.service\nquit\n',
                        capture_output=True, text=True)
         subprocess.run(["e2fsck","-fy",dep], capture_output=True, text=True)
         try:
@@ -1065,7 +1066,7 @@ def test_stage0b_builder():
         ko = sorted(p for p in meta if p.endswith("snd-soc-rockchip-i2s.ko"))[0]
         short = os.path.join(work, "short.ko"); open(short, "wb").write(b"\x7fELFstripped")
         subprocess.run(["debugfs","-w","-f","/dev/stdin",tam],
-                       input=f'rm {ko}\nwrite {short} {ko}\nquit\n', capture_output=True, text=True)
+                       input=f'rm {ko}\nwrite {_dq(short)} {ko}\nquit\n', capture_output=True, text=True)
         subprocess.run(["e2fsck","-fy",tam], capture_output=True, text=True)
         try:
             S0.assert_stage0b_kernel_modules(tam, flex_rootfs)
@@ -1083,7 +1084,7 @@ def test_stage0b_builder():
         hg12 = os.path.join(work, "hg12.img"); shutil.copyfile(out, hg12)
         dtf = os.path.join(work, "d"); open(dtf, "wb").write(b"HG12")
         subprocess.run(["debugfs","-w","-f","/dev/stdin",hg12],
-                       input=f'write {dtf} {S0.FLEX_HG12_DTB}\nquit\n', capture_output=True, text=True)
+                       input=f'write {_dq(dtf)} {S0.FLEX_HG12_DTB}\nquit\n', capture_output=True, text=True)
         subprocess.run(["e2fsck","-fy",hg12], capture_output=True, text=True)
         try:
             S0.assert_stage0b_kernel_modules(hg12, flex_rootfs)
@@ -1793,7 +1794,7 @@ def test_flash_sidecar_content_gate():
                   "mkdir /etc", "mkdir /etc/systemd", "mkdir /etc/systemd/system",
                   "mkdir /etc/systemd/system/multi-user.target.wants"]
         for dst, asset, _m in BK.ADDED_FILES:
-            script.append(f'write {os.path.join(BK.ASSETS, asset)} {dst}')
+            script.append(f'write {_dq(os.path.join(BK.ASSETS, asset))} {dst}')
         lrel, ltar = BK.ADDED_SYMLINK
         script += [f'symlink {lrel} {ltar}', "quit", ""]
         subprocess.run(["debugfs","-w","-f","/dev/stdin",bimg], input="\n".join(script),
@@ -1826,7 +1827,7 @@ def test_flash_sidecar_content_gate():
                    "mkdir /etc", "mkdir /etc/systemd", "mkdir /etc/systemd/system",
                    "mkdir /etc/systemd/system/multi-user.target.wants"]
         for dst, asset, _m in BK.ADDED_FILES:
-            script2.append(f'write {os.path.join(BK.ASSETS, asset)} {dst}')
+            script2.append(f'write {_dq(os.path.join(BK.ASSETS, asset))} {dst}')
         script2 += [f'symlink {lrel} ../evil.service', "quit", ""]   # wrong target
         subprocess.run(["debugfs","-w","-f","/dev/stdin",redir], input="\n".join(script2),
                        capture_output=True, text=True)
@@ -1932,7 +1933,7 @@ def test_flash_backup_matches_stock():
         tampered = os.path.join(work, "tampered.img"); shutil.copyfile(genuine, tampered)
         tf = os.path.join(work, "extra"); open(tf, "wb").write(b"evil")
         subprocess.run(["debugfs","-w","-f","/dev/stdin",tampered],
-                       input=f'write {tf} /usr/bin/implant\nquit\n', capture_output=True, text=True)
+                       input=f'write {_dq(tf)} /usr/bin/implant\nquit\n', capture_output=True, text=True)
         subprocess.run(["e2fsck","-fy",tampered], capture_output=True, text=True)
         try:
             BK.assert_backup_matches_stock(tampered, installer)
@@ -2278,7 +2279,7 @@ def test_stage1_builder():
         _pu = os.path.join(work, "pullme.service")
         open(_pu, "w").write("[Unit]\nDescription=pull evil\nWants=evil.service\n[Service]\n"
                              "ExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n")
-        subprocess.run(["debugfs","-w","-R",f"write {_pu} /etc/systemd/system/pullme.service",pull],
+        subprocess.run(["debugfs","-w","-R",f"write {_dq(_pu)} /etc/systemd/system/pullme.service",pull],
                        capture_output=True, text=True)
         subprocess.run(["e2fsck","-fy",pull], capture_output=True, text=True)
         try:
@@ -2294,7 +2295,7 @@ def test_stage1_builder():
             open(_realf, "w").write(f"#!/bin/sh\n/sbin/{stem}-real \"$@\"\n")   # NOT stubbed
             subprocess.run(["debugfs", "-w", "-R", f"rm /usr/sbin/{stem}", cfg],
                            capture_output=True, text=True)   # no-op if absent (e.g. az01config)
-            subprocess.run(["debugfs", "-w", "-R", f"write {_realf} /usr/sbin/{stem}", cfg],
+            subprocess.run(["debugfs", "-w", "-R", f"write {_dq(_realf)} /usr/sbin/{stem}", cfg],
                            capture_output=True, text=True)
             subprocess.run(["e2fsck", "-fy", cfg], capture_output=True, text=True)
             try:
@@ -2305,7 +2306,7 @@ def test_stage1_builder():
         # N5: an added *.rbin fails the controller-flash block
         rb = os.path.join(work, "rbin.img"); shutil.copyfile(dimg, rb)
         _rbf = os.path.join(work, "x.rbin"); open(_rbf, "wb").write(b"\x00rbin")
-        subprocess.run(["debugfs", "-w", "-R", f"write {_rbf} /usr/x.rbin", rb],
+        subprocess.run(["debugfs", "-w", "-R", f"write {_dq(_rbf)} /usr/x.rbin", rb],
                        capture_output=True, text=True)
         subprocess.run(["e2fsck", "-fy", rb], capture_output=True, text=True)
         try:
@@ -2375,13 +2376,13 @@ def test_stage1_flash_gate_compare():
         _refused("altered",
                  lambda c: (subprocess.run(["debugfs","-w","-R","rm /usr/sbin/az01-update",c],
                                            capture_output=True,text=True),
-                            subprocess.run(["debugfs","-w","-R",f"write {_altf} /usr/sbin/az01-update",c],
+                            subprocess.run(["debugfs","-w","-R",f"write {_dq(_altf)} /usr/sbin/az01-update",c],
                                            capture_output=True,text=True)),
                  "differs from the reference")
         # REFUSE 2: an added file -> "file set differs" (UNEXPECTED)
         _newf = os.path.join(work, "new"); open(_newf, "w").write("x\n")
         _refused("added",
-                 lambda c: subprocess.run(["debugfs","-w","-R",f"write {_newf} /usr/sneaked-in",c],
+                 lambda c: subprocess.run(["debugfs","-w","-R",f"write {_dq(_newf)} /usr/sneaked-in",c],
                                           capture_output=True,text=True),
                  "file set differs")
         # REFUSE 3: a removed file -> "file set differs" (Missing)
@@ -2511,7 +2512,7 @@ def _mk_ext4_relnotes(path, body, blocks="4096"):
                     "-L", "root", path, blocks], check=True, capture_output=True, text=True)
     d = tempfile.mkdtemp(); f = os.path.join(d, "rn.md"); open(f, "wb").write(body)
     script = ("mkdir /usr\nmkdir /usr/Evil\nmkdir /usr/Evil/ReleaseNotes\n"
-              f'write {f} /usr/Evil/ReleaseNotes/5.2.0.md\nquit\n')
+              f'write {_dq(f)} /usr/Evil/ReleaseNotes/5.2.0.md\nquit\n')
     subprocess.run(["debugfs", "-w", "-f", "/dev/stdin", path], input=script,
                    text=True, capture_output=True)
     shutil.rmtree(d, ignore_errors=True)
@@ -2521,7 +2522,7 @@ def _overwrite_relnotes(path, body):
     import subprocess
     from hrpatch import stage1
     d = tempfile.mkdtemp(); f = os.path.join(d, "rn.md"); open(f, "wb").write(body)
-    script = (f'rm "{stage1.RELNOTES_PATH}"\nwrite {f} "{stage1.RELNOTES_PATH}"\n'
+    script = (f'rm "{stage1.RELNOTES_PATH}"\nwrite {_dq(f)} "{stage1.RELNOTES_PATH}"\n'
               f'sif "{stage1.RELNOTES_PATH}" mode 0100644\nquit\n')
     subprocess.run(["debugfs", "-w", "-f", "/dev/stdin", path], input=script,
                    text=True, capture_output=True)
@@ -2774,7 +2775,7 @@ def test_app_install_restore_fake_fastboot():
         def flashes():
             return [l for l in open(fblog).read().splitlines() if l.split()[:1] == ["flash"]]
 
-        sys.stdin = _FakeIn("skip\nFLASH\n")             # skip the backup, then FLASH
+        sys.stdin = _FakeIn("yes\nskip\nFLASH\n")        # on 2.7, skip the backup, then FLASH
         rc = app.install(["--build-dir", work])
         assert rc == 0, "install should finish"
         assert len(flashes()) == 1, ("install must flash exactly once", flashes())
@@ -2904,7 +2905,7 @@ def test_app_no_traceback_masked_log():
         out = []
         import builtins
         real_print = builtins.print
-        sys.stdin = _FakeIn("skip\n")
+        sys.stdin = _FakeIn("yes\nskip\n")
         rc = app.install(["--build-dir", work])
         assert rc == 1
         logs = []
@@ -3821,6 +3822,50 @@ def test_app_flash_lines_pty():
           "in place and becomes '... done (M:SS)'; Sending/Writing kept")
 
 
+
+# =========================================================================== v7.8.2
+def test_app_requires_firmware_27():
+    """v7.8.2: the install flow asks the user to confirm the MX5 is on firmware 2.7 BEFORE anything
+    is asked for or built. "no" stops with the update-first line; a bare Enter never counts as yes."""
+    from hrpatch import app
+    saved = {k: getattr(app, k) for k in ("_ensure_tools", "_get_both_installers", "_build_or_reuse")}
+    work = tempfile.mkdtemp(prefix="hr27-")
+    old_stdin, old_stdout = sys.stdin, sys.stdout
+    called = []
+    try:
+        app._ensure_tools = lambda ui: called.append("tools")
+        app._get_both_installers = lambda ui: called.append("installers") or ("f", "m")
+        app._build_or_reuse = lambda *a, **k: called.append("build") or ("i", "s", 1)
+
+        # "no" -> stops before the updaters and the build, with the agreed wording
+        sys.stdin = _FakeIn("\nno\n"); sys.stdout = buf = io.StringIO()
+        rc = app.install(["--build-dir", work])
+        sys.stdout = old_stdout
+        out = buf.getvalue()
+        assert rc == 1 and called == [], (rc, called)
+        assert "Your MX5 updated to 2.7 with HeadRush's own updater" in out, out
+        assert "(check under Global Settings \u2192 Info)" in out, out
+        assert "Update it with HeadRush's MX5 2.7 updater first" in out, out
+        assert "just pressing Enter won't do it" in out, "a bare Enter must re-ask, not confirm"
+        assert out.index("Does your MX5 show 2.7?") < out.index("Update it with"), out
+        assert "1 of 4" not in out, "nothing else may start after a no"
+
+        # "yes" -> goes on to the updaters (then we stop it at the backup question with EOF)
+        sys.stdin = _FakeIn("yes\n"); sys.stdout = buf = io.StringIO()
+        rc = app.install(["--build-dir", work])
+        sys.stdout = old_stdout
+        out = buf.getvalue()
+        assert called == ["tools", "installers"], called
+        assert out.index("Does your MX5 show 2.7?") < out.index("1 of 4 - Your HeadRush updaters"), out
+        print("OK app_requires_firmware_27: install asks for firmware 2.7 first; no stops with the "
+              "update-first line before anything is built; Enter re-asks; yes continues")
+    finally:
+        sys.stdin, sys.stdout = old_stdin, old_stdout
+        for k, v in saved.items():
+            setattr(app, k, v)
+        shutil.rmtree(work, ignore_errors=True)
+
+
 TESTS = [
     test_wizard_path_parsing,
     test_stage1_builder, test_stage1_flash_gate_compare, test_stage1_receipt,
@@ -3861,6 +3906,8 @@ TESTS = [
     test_sounds_backup_unreadable_folder_retry, test_sounds_backup_eject_and_sync,
     test_app_second_file_problem_message, test_app_unexpected_after_flash,
     test_app_flash_lines_pty,
+    # v7.8.2
+    test_app_requires_firmware_27,
 ]
 
 if __name__ == "__main__":

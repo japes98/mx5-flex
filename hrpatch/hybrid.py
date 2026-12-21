@@ -62,7 +62,7 @@ def _write_file(img, path, text, mode=0o100644, uid=0, gid=0):
     try:
         tf.write(text); tf.close()
         lines = ([f'rm "{path}"'] if _exists(img, path) else []) + [
-            f'write {tf.name} "{path}"', f'sif "{path}" mode 0{mode:o}',
+            f'write {slim.dq(tf.name)} "{path}"', f'sif "{path}" mode 0{mode:o}',
             f'sif "{path}" uid {uid}', f'sif "{path}" gid {gid}']
         slim._run_debugfs_script(img, lines)
     finally:
