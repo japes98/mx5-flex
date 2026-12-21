@@ -25,6 +25,7 @@ Mac/Linux-native: pure stdlib + e2fsprogs. Works as a non-root user.
 from __future__ import annotations
 import os, re, tempfile, lzma, hashlib, shutil, subprocess
 from . import installer, containers as C, slim, recon
+from .tmpdirs import owned_work
 
 ASSETS = os.path.join(os.path.dirname(__file__), "assets")
 
@@ -60,13 +61,13 @@ def _sha1_verify_fdt(fi):
     if bad:
         raise ValueError(f"MX5 installer SHA-1 mismatch ({', '.join(bad)}); refusing to build")
 
+@owned_work("hrstock-")
 def stock_rootfs_sha256(mx5_installer: str, work=None):
     """(SHA-256, size) of the STOCK MX5 rootfs as carried in the official installer.
     This is the trust anchor for a stock restore: flash-rootfs matches the image you
     flash against this exact hash AND size, so an unpacked hybrid (whose rootfs
     differs) cannot pass."""
     slim._ensure_tools_path()
-    work = work or tempfile.mkdtemp(prefix="hrstock-")
     mimg = installer.extract_update_img(mx5_installer, os.path.join(work, "mx5"))
     mfi = C.parse_fdt(open(mimg, "rb").read())
     _sha1_verify_fdt(mfi)                       # fail closed on a corrupt installer
@@ -76,12 +77,12 @@ def stock_rootfs_sha256(mx5_installer: str, work=None):
     raw = rootfs.decompress()
     return hashlib.sha256(raw).hexdigest(), len(raw)
 
+@owned_work("hrstock-")
 def extract_stock_rootfs(mx5_installer: str, out_path: str, work=None):
     """Write the STOCK MX5 rootfs image carried in the official installer to
     `out_path` (the exact bytes a stock restore flashes). Returns (sha256, size).
     Fails closed on a corrupt installer (the installer's own SHA-1s are checked)."""
     slim._ensure_tools_path()
-    work = work or tempfile.mkdtemp(prefix="hrstock-")
     mimg = installer.extract_update_img(mx5_installer, os.path.join(work, "mx5"))
     mfi = C.parse_fdt(open(mimg, "rb").read())
     _sha1_verify_fdt(mfi)                       # fail closed on a corrupt installer
@@ -169,8 +170,7 @@ def _debugfs_batch(img, verb, args):
     if not args:
         return {}
     script = "".join(f'{verb} "{a}"\n' for a in args) + "quit\n"
-    out = subprocess.run(["debugfs", "-f", "/dev/stdin", img], input=script,
-                         capture_output=True, text=True).stdout
+    out = slim.debugfs_script(img, script).stdout
     pat = re.compile(r'^debugfs:\s*' + re.escape(verb) + r'\s+"(.*)"\s*$')
     res, cur, buf = {}, None, []
     for line in out.splitlines():
@@ -261,6 +261,60 @@ def _walk_ext4_fast(img):
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
+def _walk_ext4_flat(img):
+    """The walk for Windows: the SAME {path: entry} dict as the other two, without ever recreating
+    the image's tree on this computer. `rdump` cannot be trusted there: Windows cannot hold a file
+    name with a backslash (systemd's "media-az01\\x2dinternal.mount") or with : * ? " < > |, it
+    folds upper and lower case together, and its links are not ext4 links — a file that could not
+    be written out would simply be missing from BOTH sides of a comparison. So here the directory
+    list comes from `ls` alone, level by level; every regular file is dumped by ONE debugfs process
+    to a NUMBERED temp file (the image's names never become names on this computer); and link
+    targets are read with `stat`. A few debugfs processes in all, like the fast walk."""
+    entries, all_paths, files, links = {}, [], [], []
+    level = ["/"]
+    while level:                                         # 1. every entry + mode/uid/gid, per level
+        by_dir = _batch_ls(img, level)
+        nxt = []
+        for d in level:
+            for _ino, mode, uid, gid, name in by_dir.get(d, []):
+                full = ("/" + name) if d == "/" else (d.rstrip("/") + "/" + name)
+                typ = {0o100000: "file", 0o040000: "dir", 0o120000: "link"}.get(mode & 0o170000, "other")
+                entries[full] = {"type": typ, "mode": mode, "uid": uid, "gid": gid, "xattr": ""}
+                all_paths.append(full)
+                if typ == "file":
+                    files.append(full)
+                elif typ == "link":
+                    links.append(full)
+                elif typ == "dir":
+                    nxt.append(full)
+        level = nxt
+    for p, v in _batch_ea(img, all_paths).items():       # 2. xattrs, one process
+        if p in entries:
+            entries[p]["xattr"] = v
+    work = tempfile.mkdtemp(prefix="hrwalk-")
+    try:                                                 # 3. contents, one process, numbered files
+        script = "".join(f'dump "{p}" {slim.dq(os.path.join(work, str(i)))}\n' for i, p in enumerate(files))
+        if script:
+            slim.debugfs_script(img, script + "quit\n")
+        for i, p in enumerate(files):
+            local = os.path.join(work, str(i))
+            if os.path.isfile(local):
+                h = hashlib.sha256()
+                with open(local, "rb") as fh:
+                    for c in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(c)
+                entries[p]["sha256"] = h.hexdigest()
+                os.unlink(local)
+            else:
+                entries[p]["sha256"] = _dump_sha256(img, p)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    stats = _debugfs_batch(img, "stat", links)           # 4. link targets, one process
+    for p in links:
+        m = re.search(r'Fast link dest:\s*"(.*?)"', "\n".join(stats.get(p, [])))
+        entries[p]["target"] = m.group(1) if m else _link_target(img, p)
+    return entries
+
 def _walk_ext4_slow(img):
     """The original per-file walk (kept as a reference / fallback)."""
     entries = {}
@@ -294,10 +348,15 @@ def _walk_ext4(img):
     image's behaviour is. Uses the fast single-pass walk when `rdump` is usable, else the
     original per-file walk; set HRFLEX_WALK=slow to force the original."""
     import shutil as _sh
-    if os.environ.get("HRFLEX_WALK") == "slow" or not _sh.which("debugfs"):
+    how = os.environ.get("HRFLEX_WALK", "")
+    if how == "slow" or not _sh.which("debugfs"):
         return _walk_ext4_slow(img)
+    from . import hostos
+    if how == "flat" or hostos.IS_WINDOWS:                # never put the image's tree on a Windows disk
+        return _walk_ext4_flat(img)
     return _walk_ext4_fast(img)
 
+@owned_work("hrmatch-")
 def assert_backup_matches_stock(backup_img: str, mx5_installer: str, work=None):
     """Prove a recon/backup image is EXACTLY the pinned stock rootfs plus the known
     backup additions — not a hybrid wearing the backup files (the hole the author found: the
@@ -309,7 +368,6 @@ def assert_backup_matches_stock(backup_img: str, mx5_installer: str, work=None):
     RuntimeError on ANY divergence. Requires e2fsprogs.
     NOTE: this reads every file, so on a full rootfs it is deliberately slow."""
     slim._ensure_tools_path()
-    work = work or tempfile.mkdtemp(prefix="hrmatch-")
     sha, _sz = stock_rootfs_sha256(mx5_installer, work=os.path.join(work, "stk"))
     if not recon.is_known_stock_rootfs(sha):
         raise RuntimeError(f"the installer's stock rootfs (sha256 {sha}) is NOT a known-good stock "
@@ -332,12 +390,12 @@ def assert_backup_matches_stock(backup_img: str, mx5_installer: str, work=None):
         raise RuntimeError(f"the image differs from stock + the backup additions at {diffs[:8]} "
                            f"(content or metadata mismatch) — a hybrid or tampered image is refused.")
 
+@owned_work("hrbackup-")
 def build_recon_backup(mx5_installer: str, out_img: str, work=None):
     slim._ensure_tools_path()      # prepend Homebrew e2fsprogs keg (keg-only on macOS)
     for t in ("debugfs", "e2fsck"):
         if not shutil.which(t):
             raise RuntimeError(f"{t} not found — on macOS: brew install e2fsprogs")
-    work = work or tempfile.mkdtemp(prefix="hrbackup-")
 
     # 1. stock MX5 rootfs, written out unchanged
     mimg = installer.extract_update_img(mx5_installer, os.path.join(work, "mx5"))
@@ -373,8 +431,7 @@ def build_recon_backup(mx5_installer: str, out_img: str, work=None):
         script.append(f'sif {dst} uid 0')
         script.append(f'sif {dst} gid 0')
     script.append(f'symlink {lrel} {ltarget}')       # debugfs symlink -> root:0
-    p = subprocess.run(["debugfs", "-w", "-f", "/dev/stdin", recon_img],
-                       input="\n".join(script) + "\nquit\n", capture_output=True, text=True)
+    p = slim.debugfs_script(recon_img, "\n".join(script) + "\nquit\n", write=True)
     blob = p.stdout + "\n" + p.stderr
     bad = [l for l in blob.splitlines()
            if any(s in l for s in ("not found", "ext2_lookup", "Invalid", "couldn't",

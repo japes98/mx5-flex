@@ -16,9 +16,31 @@ the toolkit — you do those steps yourself.
 - Desktop app (not released): it has its own wording where the terminal tool names a command
   ("To install Flex Prime again, choose Upgrade."), and its intros say what it accepts (the
   Mac .zip or .app, or the Windows version). The terminal tool's wording is unchanged.
+- For Windows: debugfs scripts are passed as a script file instead of through `/dev/stdin`
+  (same output on macOS and Linux), and on Windows the gate reads the image's files through
+  debugfs alone, without copying its tree to the computer's disk.
 - For Windows: files written into the image keep Unix line ends, and a 7-Zip that cannot
   start is treated like one that found nothing. On macOS and Linux both give the same bytes
   and the same answers as before.
+- **Temp folders are removed again.** Each build and each check unpacked several hundred MB
+  into the system temp folder and left it there (`hrs1gate-*`, `hrstock-*`, `hrstage1-*`,
+  `hrmatch-*`, `hrbackup-*` and others), so a few runs could fill the disk. Every folder the
+  toolkit makes for itself is now removed when the step ends: on success, on an error and on
+  Stop (`hrpatch/tmpdirs.py`, `owned_work`). A folder you pass with `work=` is still yours.
+  `inspect` and `unpack` no longer leave their extraction behind either. Folders left by
+  earlier versions are not touched: delete those names from your temp folder once by hand.
+- Desktop app (not released): all temp work is inside the app's build folder (`build/tmp`),
+  cleared at the start of every run, and removed at the end (also by the window when Stop
+  ended the build). The unpacked updaters (`build/work`) and the stock image are removed at
+  the end as well, and only the newest cached base image is kept. What stays is the finished
+  firmware, one cached base image and the logs. The free-space message says where and how
+  much: "there isn't enough free space on this Mac's drive / on drive C: ... 3641 MB free,
+  about 6144 MB needed", then how much to free.
+- Desktop app: headrushfx.com/downloads is a link on the start screen and in both intros,
+  which name exactly what to download ("Flex Prime 5.2.0 Firmware Updater" and "MX5 2.7
+  Firmware Updater", Mac or Windows). "Adding your own sounds" at the end is a link to that
+  README section on GitHub. Links open in your browser; the window can open those two pages
+  and nothing else, and the app still downloads nothing.
 - The firmware and everything that writes to the MX5 are unchanged from v7.8: a build in a
   folder with spaces gives the same file tree as the v7.8 image (7951 entries).
 

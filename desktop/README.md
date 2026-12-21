@@ -45,6 +45,20 @@ One of everything:
 | Bundled tools | `desktop/tools/build-tools.sh` | two `case` blocks (Cygwin on Windows) |
 | CI | `.github/workflows/desktop.yml` | matrix rows and three `if:` steps |
 
+| Temp folders | `hrpatch/tmpdirs.py` | none |
+| Links the window may open | `LINKS` in `hrpatch/app.py`, allowed in `capabilities/default.json` | none |
+
+**Where the app writes.** Everything is in its build folder (the app-data folder, `build/`):
+`live.img.rootfs.img` and its sidecar, `cache/` (one base image), `logs/`, and while a flow runs
+`tmp/` (all temp work) and `work/` (the unpacked updaters). `tmp/` and `work/` are emptied at the
+start of every run and removed at the end, by the engine, and by the shell when Stop ended the
+engine. The one thing outside it is the small build receipt (`receipt.py` keeps it in a fixed
+per-user folder on purpose). The sounds backup goes where the user chose.
+
+**Links.** The window can open two pages in the user's browser and nothing else: HeadRush's
+downloads page and the README's "Adding your own sounds" on GitHub. Never a file; the app
+downloads nothing.
+
 What did **not** change: firmware contents, the gate, hash pins, the fastboot allow-list, unlock-code
 handling and the final pre-write hash check. The engine edits are: a `--json` screen, a
 `--backup-dir` option, bundled-tool lookup, drive discovery through `hostos`, and a transport
@@ -105,6 +119,15 @@ Ctrl-C, `setup.sh`), the MX5's own shell scripts, the terminal tool's fastboot p
 two tests that need POSIX file permissions. Any other skip fails the job, and on macOS and
 Linux every skip still does. The frozen engine is built in UTF-8 mode
 (`--python-option "X utf8=1"`), because a frozen engine ignores `PYTHONUTF8`.
+
+Two things the engine does differently because of Windows (both tested on Linux by forcing them):
+- debugfs scripts go in a script file (`slim.debugfs_script`), never through `/dev/stdin`, which a
+  Cygwin `debugfs` started by a native program does not have. This is the same on every platform.
+- On Windows the gate's file-by-file walk (`backup._walk_ext4_flat`) never copies the image's tree
+  onto the computer. Windows cannot hold names such as `media-az01\x2dinternal.mount`, and has no
+  ext4 links, so `rdump` would silently drop files from both sides of a comparison. macOS and
+  Linux keep the fast `rdump` walk; `HRFLEX_WALK=flat` forces the Windows one anywhere.
+The test fixtures follow the same rule on Windows (`HRTEST_FIXTURES=portable` forces it anywhere).
 
 Not tested anywhere yet:
 - Revert through the app on a real MX5. (Read-only recon and one Upgrade through libusb have

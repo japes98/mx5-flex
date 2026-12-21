@@ -45,6 +45,9 @@ def main():
             kind = "Windows .exe" if head == b"MZ" else "zip" if head == b"PK" else "other"
         print(f"input {label}: {os.path.basename(os.path.normpath(f))} ({kind})")
     cmd = [os.path.abspath(a.engine)] if a.engine else [sys.executable, "-m", "hrpatch"]
+    systmp = tempfile.gettempdir()
+    tmp_before = set(os.listdir(systmp))
+    peak = watch_size(bdir)
     p = subprocess.Popen(cmd + ["install", "--json", "--build-dir", bdir], cwd=REPO, env=env, text=True,
                          encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     paths = [os.path.abspath(a.flex), os.path.abspath(a.mx5)]
@@ -74,7 +77,19 @@ def main():
             else:
                 problems.append(f"unexpected prompt: {ev}"); break
             p.stdin.write(json.dumps({"id": ev["id"], "answer": ans}) + "\n"); p.stdin.flush()
+    # The build and the gate are over and the engine is still alive, waiting for the MX5: everything
+    # they made for themselves must be gone by now. Only the firmware, one cached base image, the
+    # logs and the (empty) temp folder of this run may be in the build folder, and nothing of the
+    # engine's may be in the computer's own temp folder.
+    if reached:
+        problems += leftovers(bdir)
     p.kill(); p.wait()
+    peak["stop"] = True
+    stray = sorted(n for n in set(os.listdir(systmp)) - tmp_before
+                   if n.startswith("hr") and os.path.join(systmp, n) != bdir)
+    if stray:
+        problems.append(f"left in the temp folder {systmp}: {', '.join(stray)}")
+    print(f"build folder at its largest: about {peak['bytes'] // (1024 * 1024)} MB")
     if not reached:
         problems.append("the engine never reached 'Waiting for your MX5'")
     img = os.path.join(bdir, "live.img.rootfs.img")
@@ -86,6 +101,46 @@ def main():
     if a.manifest:
         write_manifest(img, a.manifest, a.tools)
     return 0
+
+
+def leftovers(bdir):
+    """What is in the build folder that should not be, as a list of problems."""
+    out = []
+    top = sorted(os.listdir(bdir))
+    extra = [n for n in top if n not in ("live.img.rootfs.img", "live.img.rootfs.img.hrflash.json", "cache", "logs", "tmp")]
+    if extra:
+        out.append(f"left in the build folder: {', '.join(extra)}")
+    tmp = os.path.join(bdir, "tmp")
+    if not os.path.isdir(tmp):
+        out.append("the engine is not keeping its temp work in the build folder (no tmp folder there)")
+    elif os.listdir(tmp):
+        out.append(f"temp work left after the build and the gate: {', '.join(sorted(os.listdir(tmp)))}")
+    cache = sorted(os.listdir(os.path.join(bdir, "cache"))) if os.path.isdir(os.path.join(bdir, "cache")) else []
+    if len(cache) != 2:
+        out.append(f"the cache should hold one base image and its note, it holds: {', '.join(cache) or 'nothing'}")
+    return out
+
+
+def watch_size(folder):
+    """Measure how big `folder` gets while the engine runs (a look every second). Returns a dict
+    whose "bytes" is the largest size seen so far; set "stop" to end it."""
+    import threading
+    state = {"bytes": 0, "stop": False}
+
+    def look():
+        while not state["stop"]:
+            total = 0
+            for r, _d, fs in os.walk(folder):
+                for f in fs:
+                    try:
+                        st = os.stat(os.path.join(r, f))
+                        total += getattr(st, "st_blocks", 0) * 512 or st.st_size   # real space, where the system says
+                    except OSError:
+                        pass
+            state["bytes"] = max(state["bytes"], total)
+            time.sleep(1)
+    threading.Thread(target=look, daemon=True).start()
+    return state
 
 
 def write_manifest(img, out, tools):

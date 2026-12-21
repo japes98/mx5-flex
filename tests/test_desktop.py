@@ -187,9 +187,10 @@ class FakeMX5:
         return [c.split(":")[0].split(" ")[0] for c in self.cmds]
     def write(self, data, timeout):
         if self.expect:
-            self.data += data
+            self.data += data                           # a bytearray: a whole image arrives in ~1 MB pieces
             self.expect -= len(data)
             if self.expect == 0:
+                self.data = bytes(self.data)
                 self.replies.append(b"OKAY")
             return
         cmd = data.decode()
@@ -198,7 +199,7 @@ class FakeMX5:
             v = cmd[7:]
             self.replies.append(b"OKAY" + self.vars[v].encode() if v in self.vars else b"FAILVariable not implemented")
         elif cmd.startswith("download:"):
-            self.expect = int(cmd[9:], 16); self.data = b""
+            self.expect = int(cmd[9:], 16); self.data = bytearray()
             self.replies.append(b"DATA" + cmd[9:].encode())
         elif cmd.startswith("flash:"):
             if self.fail_flash:
@@ -401,9 +402,291 @@ def _run_app_flow(fn, args, answers):
         sys.stdout = sys.__stdout__
     return rc, [json.loads(l) for l in out.getvalue().splitlines() if l.strip()]
 
+def _tree(folder):
+    """Every file and folder under `folder`, as sorted relative paths with / separators."""
+    out = []
+    for r, ds, fs in os.walk(folder):
+        out += [os.path.relpath(os.path.join(r, n), folder).replace(os.sep, "/") for n in ds + fs]
+    return sorted(out)
+
+def test_install_and_restore_leave_nothing_behind():
+    """The WHOLE Upgrade and the whole Revert, unchanged, on made-up updaters: the real build, the
+    real flash gate (which builds a second, reference image), the real stock extraction and the
+    real flash path against a simulated MX5. Afterwards the temp folder holds nothing new and the
+    build folder holds only the finished firmware, one cached base image and the logs. The same
+    after an error or a Stop in the middle of the gate, and in the terminal as in the app."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_roundtrip as T
+    from hrpatch import build as B, stage1 as S1, tmpdirs
+    with _LibusbRoute() as base:
+        fx = os.path.join(base, "updaters"); os.makedirs(fx)
+        flex, flex_sha, mx5, mx5_sha = T._synthetic_installer_pair(fx)
+        systmp = os.path.join(base, "system temp"); os.makedirs(systmp)      # stands in for $TMPDIR
+        receipts = os.path.join(base, "receipts")
+        names = ("_get_both_installers", "_get_installer", "_check_free_space")
+        saved = {k: getattr(A, k) for k in names}
+        saved_pins = (S1.KNOWN_FLEX_ROOTFS_SHA256, set(R.KNOWN_STOCK_ROOTFS_SHA256))
+        saved_tmp, saved_gate = tempfile.tempdir, B._assert_stage1_tree_matches
+        try:
+            # Stood in for: only the two file prompts (the made-up updaters are not the pinned
+            # HeadRush ones, so their hashes are pinned for this test) and the size of this disk.
+            S1.KNOWN_FLEX_ROOTFS_SHA256 = flex_sha
+            R.register_known_stock_rootfs(mx5_sha)
+            A._get_both_installers = lambda ui: (flex, mx5)
+            A._get_installer = lambda ui, want, prompt: (mx5, None)
+            A._check_free_space = lambda *a, **k: None
+            os.environ["HRFLEX_RECEIPT_DIR"] = receipts
+            tempfile.tempdir = systmp
+            for k in ("TMPDIR", "TEMP", "TMP"): os.environ[k] = systmp
+
+            def run(flow, bdir, answers, in_app):
+                dev = FakeMX5(); _FakeUsb.plugged = [dev]
+                if in_app:
+                    rc, ev = _run_app_flow(flow, ["--build-dir", bdir], answers)
+                    text = "\n".join(e.get("text", "") for e in ev)
+                else:
+                    out = io.StringIO()
+                    sys.stdin = T._FakeIn("".join(a + "\n" for a in answers)); sys.stdout = out
+                    try: rc = flow(["--build-dir", bdir])
+                    finally: sys.stdout = sys.__stdout__
+                    text = out.getvalue()
+                return rc, dev, text
+
+            def kept(bdir):
+                """The build folder, with the log names and the cache key taken out."""
+                t = [("logs/*" if p.startswith("logs/") else p) for p in _tree(bdir)]
+                t = ["cache/base-*.img" + p[len(p) - 5:] * p.endswith(".json") if p.startswith("cache/base-") else p for p in t]
+                return sorted(set(t)), len([p for p in _tree(bdir) if p.startswith("cache/")])
+
+            EXPECTED = ["cache", "cache/base-*.img", "cache/base-*.img.json", "live.img.rootfs.img",
+                        "live.img.rootfs.img.hrflash.json", "logs", "logs/*"]
+
+            for in_app in (False, True):
+                who = "in the app" if in_app else "in the terminal"
+                bdir = os.path.join(base, "build " + ("app" if in_app else "term"))
+                rc, dev, text = run(A.install, bdir, ["yes", "skip", "FLASH"], in_app)
+                ok(rc == 0 and dev.verbs().count("flash") == 1, f"Upgrade finishes {who}:\n" + text[-1500:])
+                ok(os.listdir(systmp) == [], f"Upgrade {who}: nothing left in the temp folder: {os.listdir(systmp)}")
+                ok(kept(bdir) == (EXPECTED, 2), f"Upgrade {who}: the build folder holds only {EXPECTED}: {_tree(bdir)}")
+
+                rc, dev, text = run(A.restore, bdir, ["FLASH"], in_app)
+                ok(rc == 0 and dev.verbs().count("flash") == 1, f"Revert finishes {who}:\n" + text[-1500:])
+                ok(os.listdir(systmp) == [], f"Revert {who}: nothing left in the temp folder: {os.listdir(systmp)}")
+                ok(kept(bdir) == (EXPECTED, 2), f"Revert {who}: the build folder is as before (no stock image kept): {_tree(bdir)}")
+
+                # an error, then a Stop, deep inside the flash gate (a whole reference build is on disk)
+                # (an error in the terminal and a Stop in the app: owned_work's own test covers both ways out)
+                for boom, what in ((KeyboardInterrupt(), "a Stop"),) if in_app else ((RuntimeError("made to fail"), "an error"),):
+                    seen = {}
+                    def stop_here(*a, _boom=boom, **k):
+                        seen["tmp"] = tempfile.gettempdir()
+                        seen["held"] = len(_tree(seen["tmp"]))
+                        raise _boom
+                    B._assert_stage1_tree_matches = stop_here
+                    fresh = os.path.join(base, f"build {what} {in_app}")
+                    try:
+                        rc, dev, text = run(A.install, fresh, ["yes", "skip", "FLASH"], in_app)
+                    finally:
+                        B._assert_stage1_tree_matches = saved_gate
+                    ok(rc != 0 and dev.flashed is None, f"{what} in the gate {who}: nothing written")
+                    ok(seen.get("held", 0) > 3, f"{what} {who}: the gate really had work on disk ({seen.get('held')} entries)")
+                    want_tmp = os.path.join(fresh, "tmp") if in_app else systmp
+                    ok(os.path.realpath(seen["tmp"]) == os.path.realpath(want_tmp),
+                       f"{who} the temp work was in {'the build folder' if in_app else 'the temp folder'}")
+                    ok(os.listdir(systmp) == [], f"{what} {who}: nothing left in the temp folder: {os.listdir(systmp)}")
+                    left = [p for p in _tree(fresh) if not p.startswith(("logs", "cache"))]
+                    ok(left in ([], ["live.img.rootfs.img", "live.img.rootfs.img.hrflash.json"]),
+                       f"{what} {who}: no work or temp folder left in the build folder: {left}")
+                ok(tempfile.gettempdir() == systmp and os.environ["TMPDIR"] == systmp, f"{who}: the temp folder setting is put back")
+        finally:
+            tmpdirs.end_private_temp()
+            tempfile.tempdir = saved_tmp
+            B._assert_stage1_tree_matches = saved_gate
+            S1.KNOWN_FLEX_ROOTFS_SHA256 = saved_pins[0]
+            R.KNOWN_STOCK_ROOTFS_SHA256.clear(); R.KNOWN_STOCK_ROOTFS_SHA256.update(saved_pins[1])
+            for k, v in saved.items(): setattr(A, k, v)
+
+def test_owned_work_folder_is_removed_however_the_function_ends():
+    from hrpatch import tmpdirs
+    seen = []
+    @tmpdirs.owned_work("hrtest-owned-")
+    def job(a, out, work=None, *, how="ok"):
+        seen.append(work)
+        open(os.path.join(work, "big"), "wb").write(b"x" * 10)
+        os.makedirs(os.path.join(work, "deep", "er"), exist_ok=True)
+        if how == "error": raise RuntimeError("boom")
+        if how == "stop": raise KeyboardInterrupt()
+        if how == "abort": raise A.AppAbort()
+        return a + out
+    ok(job(1, 2) == 3 and not os.path.exists(seen[-1]), "removed after success")
+    ok(os.path.basename(seen[-1]).startswith("hrtest-owned-"), "made with the function's own prefix")
+    for how, exc in (("error", RuntimeError), ("stop", KeyboardInterrupt), ("abort", A.AppAbort)):
+        try: job(1, 2, how=how); ok(False, how + " should have raised")
+        except exc: ok(not os.path.exists(seen[-1]), f"removed after {how}")
+    mine = tempfile.mkdtemp(prefix="hrtest-callers-")
+    try:
+        for call in (lambda: job(1, 2, mine), lambda: job(1, 2, work=mine)):
+            ok(call() == 3 and seen[-1] == mine and os.path.isfile(os.path.join(mine, "big")), "the caller's folder is used and left alone")
+    finally:
+        shutil.rmtree(mine)
+
+def test_remove_tree_takes_read_only_files_and_folders():
+    import stat
+    from hrpatch import tmpdirs
+    base = tempfile.mkdtemp(prefix="hr read only ")
+    deep = os.path.join(base, "tree", "usr", "bin"); os.makedirs(deep)
+    f = os.path.join(deep, "busybox"); open(f, "wb").write(b"x")
+    os.chmod(f, stat.S_IREAD)                                       # Windows will not delete this as it is
+    if not WINDOWS:
+        os.chmod(deep, 0o555); os.chmod(os.path.dirname(deep), 0o555)   # nor a Mac or Linux user these
+    tmpdirs.remove_tree(os.path.join(base, "tree"))
+    ok(os.listdir(base) == [], "a tree with read-only files and folders is removed")
+    tmpdirs.remove_tree(os.path.join(base, "never made"))            # nothing there: no error
+    tmpdirs.remove_tree(base)
+    ok(not os.path.exists(base), "and the folder itself")
+
+def test_every_work_folder_the_engine_makes_has_an_owner():
+    """Scan the engine: mkdtemp may be called only by owned_work itself, or in a function that also
+    removes what it made; and every function with an optional work folder is wrapped by owned_work
+    or cleans up itself. A new one added later without either fails here."""
+    import ast, glob
+    from hrpatch import tmpdirs
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    SELF_CLEANING = {("recon.py", "load_oem_unlock"), ("installer.py", "identify")}   # try/finally of their own
+    calls = 0
+    for path in sorted(glob.glob(os.path.join(root, "hrpatch", "*.py"))):
+        name = os.path.basename(path)
+        tree = ast.parse(open(path, encoding="utf-8").read())
+        for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+            src = ast.unparse(fn)
+            inner = [n for n in ast.walk(fn) if isinstance(n, ast.FunctionDef) and n is not fn]
+            own = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "attr", "") in ("mkdtemp", "mkstemp")
+                   and not any(n in list(ast.walk(i)) for i in inner)]
+            if own:
+                calls += len(own)
+                removes = any(w in src for w in ("rmtree", "os.unlink", "os.remove")) and "finally" in src
+                in_given_folder = all(any(k.arg == "dir" for k in n.keywords) for n in own)
+                ok(removes or in_given_folder or name == "tmpdirs.py",
+                   f"{name}:{fn.name} makes a temp file or folder and removes it in a finally")
+            args = fn.args.args + fn.args.kwonlyargs
+            defaults = dict(zip([a.arg for a in fn.args.args][::-1], fn.args.defaults[::-1]))
+            defaults.update({a.arg: d for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults) if d is not None})
+            if "work" in defaults and isinstance(defaults["work"], ast.Constant) and defaults["work"].value is None:
+                wrapped = any("owned_work" in ast.unparse(d) for d in fn.decorator_list)
+                ok(wrapped or (name, fn.name) in SELF_CLEANING, f"{name}:{fn.name}(work=None) is wrapped by owned_work")
+    ok(calls >= 10, f"the scan found the engine's temp calls ({calls})")
+
+def test_app_temp_folder_is_inside_the_build_folder():
+    from hrpatch import tmpdirs
+    base = tempfile.mkdtemp(prefix="hr private temp ")
+    before = (tempfile.tempdir, {k: os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP")})
+    try:
+        tmp = os.path.join(base, "build", "tmp"); os.makedirs(os.path.join(tmp, "hrs1gate-left-by-a-killed-run"))
+        open(os.path.join(tmp, "hrs1gate-left-by-a-killed-run", "big"), "wb").write(b"x")
+        ok(tmpdirs.use_private_temp(tmp) == tmp and os.listdir(tmp) == [], "what a killed run left is cleared at the start")
+        ok(tempfile.gettempdir() == tmp and all(os.environ[k] == tmp for k in ("TMPDIR", "TEMP", "TMP")),
+           "it is the temp folder for this program and for the tools it starts")
+        d = tempfile.mkdtemp(prefix="hrx-"); fd, f = tempfile.mkstemp(); os.close(fd)
+        ok(os.path.dirname(d) == tmp and os.path.dirname(f) == tmp, "new temp files and folders land in it")
+        tmpdirs.end_private_temp()
+        ok(not os.path.exists(tmp), "removed at the end")
+        ok((tempfile.tempdir, {k: os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP")}) == before, "the system's setting is put back")
+        tmpdirs.end_private_temp()                                   # twice is harmless
+    finally:
+        tmpdirs.end_private_temp()
+        shutil.rmtree(base, ignore_errors=True)
+
+def test_only_the_newest_cached_base_image_is_kept():
+    cache = tempfile.mkdtemp(prefix="hr cache ")
+    try:
+        for i, key in enumerate(("aaa", "bbb", "ccc")):
+            for suffix in (".img", ".img.json"):
+                p = os.path.join(cache, f"base-{key}{suffix}"); open(p, "wb").write(b"x")
+                os.utime(p, (1000 + i, 1000 + i))
+        open(os.path.join(cache, "other.txt"), "wb").write(b"x")
+        A._prune_cache(cache)
+        ok(sorted(os.listdir(cache)) == ["base-ccc.img", "base-ccc.img.json", "other.txt"], f"newest kept: {os.listdir(cache)}")
+        A._prune_cache(os.path.join(cache, "missing"))               # no cache yet: nothing to do
+    finally:
+        shutil.rmtree(cache, ignore_errors=True)
+
+def test_free_space_message_says_where_and_how_much():
+    import collections
+    Usage = collections.namedtuple("Usage", "total used free")
+    saved = (shutil.disk_usage, H.IS_WINDOWS, H.IS_MAC)
+    MB = 1024 * 1024
+    def message(path, free_mb, windows=False, mac=False, in_app=True):
+        H.IS_WINDOWS, H.IS_MAC = windows, mac
+        shutil.disk_usage = lambda p: Usage(0, 0, free_mb * MB)
+        ui = A.UI(); ui.in_app = in_app
+        try:
+            A._check_free_space(ui, path); return None
+        except A.AppError as e:
+            return e.message + " | " + e.next_steps
+    try:
+        m = message("/Users/someone/Library/Application Support/mx5flex/build", 3641, mac=True)
+        ok(m == "there isn't enough free space on this Mac's drive to build the firmware: 3641 MB free, "
+                "about 6144 MB needed. | Free up about 2503 MB on this Mac's drive and choose Upgrade again.", m)
+        ok('on the drive "Big Disk"' in message("/Volumes/Big Disk/build", 10, mac=True), "another Mac volume is named")
+        ok("on drive C:" in message("C:\\Users\\Some One\\AppData\\Roaming\\mx5flex\\build", 10, windows=True), "Windows: the drive letter")
+        ok("on drive D:" in message("d:\\MX5 flex\\build", 10, windows=True), "Windows: upper case")
+        ok("on this computer's drive" in message("\\\\server\\share\\build", 10, windows=True), "a network path has no letter")
+        ok("on this computer's drive" in message("/home/someone/build", 10), "Linux")
+        ok("run this again" in message("/x", 10, in_app=False), "the terminal keeps its own wording for the retry")
+        ok(message("/x", 6144) is None and message("/x", 6143) is not None, "enough space: no message")
+    finally:
+        shutil.disk_usage, H.IS_WINDOWS, H.IS_MAC = saved
+
 TERMINAL_ONLY_WORDS = ("./mx5-flex", "mx5-flex ", "setup.sh", "Ctrl-C", "Ctrl+C", "press Enter", "pressing Enter",
                        "Homebrew", "brew ", "run this again", "run: ", "Type \"", "type \"", "[y/N]", "[use/rebuild]",
-                       "(Mac .zip)", "Use the Mac versions")
+                       "(Mac .zip)", "Use the Mac versions", "README")
+
+def _links_in(events):
+    """[(the words shown, the address)] for every link in the events, in order."""
+    return [(e["text"][sp[0]:sp[1]], sp[3]) for e in events for sp in e.get("spans", []) if sp[2] == "link"]
+
+def test_links_are_only_headrush_downloads_page_and_the_sounds_guide():
+    """The app shows two links and can open nothing else: HeadRush's downloads PAGE (never a file;
+    the app downloads nothing) and the README section on GitHub. The engine's list, the window's
+    permission list and the start screen must agree."""
+    import re
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    urls = sorted(A.LINKS.values())
+    ok(urls == ["https://github.com/japes98/mx5-flex#adding-your-own-sounds", "https://www.headrushfx.com/downloads"], str(urls))
+    ok(not any(re.search(r"\.(zip|exe|dmg|img|pkg|msi)\b", u, re.I) for u in urls), "a page, never a file")
+    # the engine: a link is a span with its address; the words stay plain text, and the terminal sees no change
+    ui, out = _ui([])
+    line = "Download both from headrushfx.com/downloads. For each one, the Mac .zip"
+    ui.say(ui.linked(line)); ui.say(ui.bold("x " + ui.link("Adding your own sounds")) + " y")
+    ev = _events(out)[-2:]
+    ok(ev[0]["text"] == line and ev[0]["spans"] == [[19, 43, "link", A.LINKS["headrushfx.com/downloads"]]], str(ev[0]))
+    ok(ev[1]["text"] == "x Adding your own sounds y" and [2, 24, "link", A.LINKS["Adding your own sounds"]] in ev[1]["spans"]
+       and [0, 24, "bold"] in ev[1]["spans"], str(ev[1]))
+    ok(not any(ch in json.dumps(ev, ensure_ascii=False) for ch in "\ue003\ue004\ue00f"), "no marker reaches the wire")
+    tui = A.UI()
+    ok(tui.linked(line) == line and tui.link("Adding your own sounds") == "Adding your own sounds", "terminal: the same words, no link")
+    for intro in (A.INSTALL_INTRO, A.RESTORE_INTRO, A.APP_INSTALL_INTRO, A.APP_RESTORE_INTRO):
+        ok("headrushfx.com/downloads" in intro, "every intro says where the updaters come from")
+    # the README section the link points at exists under that name
+    readme = open(os.path.join(root, "README.md"), encoding="utf-8").read()
+    ok("\n## Adding your own sounds\n" in readme, "the README has the section the link names")
+    # the window may open exactly these addresses
+    cap = json.load(open(os.path.join(root, "desktop", "src-tauri", "capabilities", "default.json")))
+    allowed = sorted(e["url"] for p in cap["permissions"] if isinstance(p, dict) and p["identifier"] == "opener:allow-open-url"
+                     for e in p["allow"])
+    ok(allowed == urls, f"the window's permission list is exactly the engine's list: {allowed}")
+    ok("opener:allow-open-url" not in cap["permissions"] and "opener:default" not in cap["permissions"]
+       and "opener:allow-default-urls" not in cap["permissions"], "no permission to open any other address")
+    # the start screen: the same downloads address, and exactly what to download
+    home = open(os.path.join(root, "desktop", "ui", "index.html"), encoding="utf-8").read()
+    ok(re.findall(r'data-url="([^"]+)"', home) == [A.LINKS["headrushfx.com/downloads"]], "start screen links to HeadRush's downloads page")
+    ok("<b>Flex Prime 5.2.0 Firmware Updater</b>" in home and "<b>MX5 2.7 Firmware Updater</b>" in home and "(Mac or Windows)" in home,
+       "start screen names exactly what to download")
+    js = open(os.path.join(root, "desktop", "ui", "app.js"), encoding="utf-8").read()
+    ok("T.opener.openUrl(url)" in js and 'a[data-url]' in js, "links open in the browser through the opener plugin")
+    conf = open(os.path.join(root, "desktop", "src-tauri", "tauri.conf.json"), encoding="utf-8").read()
+    ok("default-src 'self'" in conf and "connect-src" not in conf and "http" not in json.loads(conf)["app"]["security"]["csp"],
+       "the window itself still cannot fetch anything from the internet")
 
 def _terminal_words_in(events):
     return sorted({w for e in events for w in TERMINAL_ONLY_WORDS if w in e.get("text", "")})
@@ -443,6 +726,11 @@ def test_app_install_and_revert_through_libusb_with_a_simulated_mx5():
             ok("To go back to the original firmware, choose Revert." in text, "Upgrade ending: the app's wording")
             ok("the Mac .zip\nor .app, or the Windows version" in text, "Upgrade intro says what the app accepts")
             ok(_terminal_words_in(ev) == [], f"Upgrade shows no terminal-only wording: {_terminal_words_in(ev)}")
+            ok(_links_in(ev) == [("headrushfx.com/downloads", A.LINKS["headrushfx.com/downloads"]),
+                                 ("Adding your own sounds", A.LINKS["Adding your own sounds"])],
+               f"Upgrade: the downloads page and the sounds guide are links: {_links_in(ev)}")
+            ok('"Flex Prime 5.2.0 Firmware Updater" (Mac or Windows)' in text and '"MX5 2.7 Firmware Updater" (Mac or Windows)' in text,
+               "Upgrade intro names exactly what to download")
 
             dev = FakeMX5(); _FakeUsb.plugged = [dev]
             rc, ev = _run_app_flow(A.restore, ["--build-dir", work], ["FLASH"])
@@ -452,6 +740,10 @@ def test_app_install_and_revert_through_libusb_with_a_simulated_mx5():
             ok("To install Flex Prime again, choose Upgrade." in text, "Revert ending: the app's wording")
             ok("the Mac .zip or .app, or the Windows version" in text, "Revert intro says what the app accepts")
             ok(_terminal_words_in(ev) == [], f"Revert shows no terminal-only wording: {_terminal_words_in(ev)}")
+            ok(_links_in(ev) == [("headrushfx.com/downloads", A.LINKS["headrushfx.com/downloads"])],
+               f"Revert: the downloads page is a link: {_links_in(ev)}")
+            ok('"MX5 2.7 Firmware Updater" (Mac or Windows)' in text and "Flex Prime 5.2.0 Firmware Updater" not in text,
+               "Revert intro names exactly what to download")
 
             # the wrong word at the FLASH prompt writes nothing
             dev = FakeMX5(); _FakeUsb.plugged = [dev]
@@ -500,7 +792,7 @@ def test_app_wording_never_names_a_terminal_command():
         "missing file": (lambda ui: ui.ask_path("Choose: ", "installer"), (os.path.join("no", "such", "file.zip"),),
                          "Drag the file into this window, or use Choose file."),
         "no disk space": (lambda ui: A._check_free_space(ui, os.getcwd(), need=1 << 62), (),
-                          "Free up some space on this computer and choose Upgrade again."),
+                          "and choose Upgrade again."),
         "manual backup": (lambda ui: BK._manual_steps(ui), ("stop",), "Continue to install without an automatic backup, or stop?"),
     }
     for label, (fn, answers, want) in cases.items():

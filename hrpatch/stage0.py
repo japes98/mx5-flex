@@ -32,6 +32,7 @@ proves the image is EXACTLY the backup image plus this enumerated Stage 0 change
 from __future__ import annotations
 import os, re, shutil, subprocess, tempfile, lzma, hashlib
 from . import slim, neutralize, recon, backup as BK, hybrid, installer, containers as C
+from .tmpdirs import owned_work
 
 TMPFS_ROOT = "/run/az01-ovl"
 PREP_SERVICE = "az01-stage0-prep.service"
@@ -166,13 +167,13 @@ def drop_enable_links(img: str, report: dict, stem: str) -> list:
     return removed
 
 
+@owned_work("hrflex-fx-")
 def flex_rootfs_from_installer(flex_installer: str, out_img: str, work=None) -> str:
     """Carve the Flex rootfs ext4 image out of the official Flex installer, the same way
     the MX5 backup is carved from the MX5 installer — never running anything. The Flex
     image is an AZ0x container; the rootfs PART section is an xz blob. Writes <out_img>
     and returns it."""
     slim._ensure_tools_path()
-    work = work or tempfile.mkdtemp(prefix="hrflex-fx-")
     uimg = installer.extract_update_img(flex_installer, os.path.join(work, "fx"))
     data = open(uimg, "rb").read()
     if data[:4] != C.AZ0X_MAGIC:
@@ -633,6 +634,7 @@ def _copy_tree_from(src_img, dst_img, root, report=None, label=None):
     return n
 
 
+@owned_work("hrstage0-")
 def build_stage0(backup_img: str, out_img: str, mode: str = "0a", work=None,
                  flex_rootfs: str | None = None) -> dict:
     """Build a Stage 0 rootfs image from a recon BACKUP image. Returns a report incl.
@@ -651,7 +653,6 @@ def build_stage0(backup_img: str, out_img: str, mode: str = "0a", work=None,
         raise ValueError("Stage 0b requires flex_rootfs (the Flex rootfs ext4 image, carved "
                          "from the official Flex installer) to lift the 6.1 kernel + modules.")
     slim._need("debugfs")
-    work = work or tempfile.mkdtemp(prefix="hrstage0-")
     shutil.copyfile(backup_img, out_img)
     report = {"mode": mode, "changes": []}
 
@@ -1016,8 +1017,9 @@ def assert_data_unmounted(img: str, data_mp: str, data_unit_base: str,
                                        f"mount ({s!r}) — systemd would pull it in. Strip it.")
 
 
+@owned_work("hrstage0-ref-")
 def assert_stage0_matches_stock(stage0_img: str, mx5_installer: str, mode: str = "0a",
-                                flex_installer: str | None = None):
+                                flex_installer: str | None = None, work=None):
     """Flash gate (item 6 / 0b item 9): prove the Stage 0 image is EXACTLY the recon backup
     image (stock + backup additions) PLUS this Stage 0 change set and nothing else. Rebuilds
     a reference backup from the official MX5 installer, applies the same Stage 0 transforms,
@@ -1030,7 +1032,6 @@ def assert_stage0_matches_stock(stage0_img: str, mx5_installer: str, mode: str =
         raise ValueError("assert_stage0_matches_stock(mode='0b') requires flex_installer "
                          "(the official Flex installer) so the kernel + every module can be "
                          "checked against it.")
-    work = tempfile.mkdtemp(prefix="hrstage0-ref-")
     # 1. rebuild the reference backup from the official installer (verifies the pinned
     #    stock rootfs too) and apply the same Stage 0 transforms.
     ref_backup = os.path.join(work, "ref-backup.img")

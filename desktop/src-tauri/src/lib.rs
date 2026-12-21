@@ -63,6 +63,15 @@ fn engine_command(app: &AppHandle) -> Result<Command, String> {
     Ok(cmd)
 }
 
+/// The engine's scratch folders inside the build folder (hrpatch/app.py: `_start`, `_finish`).
+const SCRATCH: [&str; 2] = ["tmp", "work"];
+
+fn clear_scratch(build_dir: &std::path::Path) {
+    for name in SCRATCH {
+        let _ = std::fs::remove_dir_all(build_dir.join(name));
+    }
+}
+
 fn work_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("build");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -131,6 +140,12 @@ fn start_flow(
             .and_then(|mut c| c.wait().ok())
             .and_then(|s| s.code());
         *state.stdin.lock().unwrap() = None;
+        // The engine removes its own scratch folders when it ends by itself. When Stop or Quit
+        // ended it mid-build it could not, so do it here: nothing may stay behind but the
+        // finished firmware, one cached base image and the logs.
+        if let Ok(dir) = work_dir(&app) {
+            clear_scratch(&dir);
+        }
         critical.store(false, Ordering::SeqCst);
         running.store(false, Ordering::SeqCst);
         let _ = app.emit("engine", json!({"v": 1, "event": "exit", "code": code}));
@@ -257,6 +272,26 @@ mod tests {
         assert!(may_leave(&engine));
         let status = engine.child.lock().unwrap().as_mut().unwrap().wait().unwrap();
         assert!(!status.success());
+    }
+
+    #[test]
+    fn clearing_scratch_removes_only_the_scratch_folders() {
+        let dir = std::env::temp_dir().join(format!("mx5flex scratch test {}", std::process::id()));
+        for name in ["tmp/hrs1gate-x/rootfs", "work/flex", "logs", "cache"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        for name in ["tmp/hrs1gate-x/rootfs/big", "work/flex/big", "logs/install.log",
+                     "cache/base-1.img", "live.img.rootfs.img"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        clear_scratch(&dir);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["cache", "live.img.rootfs.img", "logs"]);
+        assert!(dir.join("logs/install.log").exists() && dir.join("cache/base-1.img").exists());
+        clear_scratch(&dir); // nothing to remove: no error
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

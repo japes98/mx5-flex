@@ -37,20 +37,30 @@ PROTOCOL_VERSION = 1
 _OPEN = {"bold": "\ue000", "green": "\ue001", "red": "\ue002"}
 _CLOSE = "\ue00f"
 _STYLE_OF = {v: k for k, v in _OPEN.items()}
+_LINK, _LINK_TEXT = "\ue003", "\ue004"      # _LINK url _LINK_TEXT words _CLOSE -> [a, b, "link", url]
 
 
 def _split_spans(marked: str):
-    """'a \\ue000b\\ue00f' -> ('a b', [[2, 3, 'bold']]). Nesting is tolerated (inner wins its range)."""
+    """'a \\ue000b\\ue00f' -> ('a b', [[2, 3, 'bold']]). Nesting is tolerated (inner wins its range).
+    A link carries its address as a fourth item: [2, 3, 'link', 'https://...']."""
     out, spans, stack = [], [], []
     n = 0
+    url = None                    # collecting a link's address (never part of the text)
     for ch in marked:
-        if ch in _STYLE_OF:
+        if url is not None:
+            if ch == _LINK_TEXT:
+                stack.append(("link", n, "".join(url))); url = None
+            else:
+                url.append(ch)
+        elif ch == _LINK:
+            url = []
+        elif ch in _STYLE_OF:
             stack.append((_STYLE_OF[ch], n))
         elif ch == _CLOSE:
             if stack:
-                style, start = stack.pop()
+                style, start, *more = stack.pop()
                 if n > start:
-                    spans.append([start, n, style])
+                    spans.append([start, n, style, *more])
         else:
             out.append(ch)
             n += 1
@@ -125,6 +135,10 @@ class JsonUI(UI):
     def _sgr(self, s, code):
         style = {"1": "bold", "32": "green", "1;31": "red"}.get(code)
         return f"{_OPEN[style]}{s}{_CLOSE}" if style else s
+
+    def link(self, words):
+        from .app import LINKS
+        return f"{_LINK}{LINKS[words]}{_LINK_TEXT}{words}{_CLOSE}"
 
     # ---- output
     def say(self, msg=""):

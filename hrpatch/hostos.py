@@ -26,6 +26,21 @@ def tools_dir():
     return d if d and os.path.isdir(d) else None
 
 
+def drive_phrase(path):
+    """Where a folder's disk space is, in the user's words: "on drive C:", "on this Mac's drive",
+    or for a Mac volume mounted separately, the name of that drive."""
+    if IS_WINDOWS:
+        import ntpath
+        drive = ntpath.splitdrive(ntpath.abspath(path))[0]
+        return f"on drive {drive.upper()}" if len(drive) == 2 and drive.endswith(":") else "on this computer's drive"
+    if IS_MAC:
+        parts = os.path.abspath(path).split("/")
+        if len(parts) > 2 and parts[1] == "Volumes" and parts[2]:
+            return f'on the drive "{parts[2]}"'
+        return "on this Mac's drive"
+    return "on this computer's drive"
+
+
 _path_applied = False
 def apply_tools_path():
     """Put the bundled tools FIRST on PATH so every existing shutil.which()/subprocess lookup finds

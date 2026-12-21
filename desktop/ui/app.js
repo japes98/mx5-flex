@@ -42,6 +42,7 @@ const bridge = T ? {
     filters: [{ name: "HeadRush updater", extensions: ["zip", "app", "exe", "img"] }, { name: "All files", extensions: ["*"] }] }),
   pickFolder: () => T.dialog.open({ directory: true }),
   reveal: (path) => T.opener.revealItemInDir(path),
+  openUrl: (url) => T.opener.openUrl(url),          // in the user's browser; only the pages the app's permissions list
 } : demoBridge();
 
 if (T) {
@@ -63,11 +64,12 @@ const PROGRESS = /^(\s*)(.+?) \.\.\.(?:\s*(.*))?$/;     // "  Building ..." / " 
 function styled(text, spans) {
   const frag = document.createDocumentFragment();
   let at = 0;
-  for (const [a, b, style] of [...(spans || [])].sort((x, y) => x[0] - y[0])) {
+  for (const [a, b, style, url] of [...(spans || [])].sort((x, y) => x[0] - y[0])) {
     if (a < at) continue;
     frag.append(text.slice(at, a));
-    const s = document.createElement("span");
+    const s = document.createElement(style === "link" ? "a" : "span");
     s.className = style; s.textContent = text.slice(a, b);
+    if (style === "link") { s.dataset.url = url; s.href = "#"; }
     frag.append(s); at = b;
   }
   frag.append(text.slice(at));
@@ -265,6 +267,14 @@ el.stop.addEventListener("click", async () => {
 });
 el.backHome.addEventListener("click", () => { el.run.hidden = true; el.home.hidden = false; st = null; });
 el.showLog.addEventListener("click", () => bridge.reveal(st.logPath));
+// Every link, on the start screen and in what the engine says, opens in the user's browser. The
+// window itself never goes anywhere and nothing is ever downloaded by the app.
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("a[data-url]");
+  if (!a) return;
+  e.preventDefault();
+  bridge.openUrl(a.dataset.url);
+});
 document.addEventListener("keydown", (e) => {       // Cmd/Ctrl+D: show the build's own detail lines
   if ((e.metaKey || e.ctrlKey) && e.key === "d") el.console.classList.toggle("show-details");
 });
@@ -299,5 +309,6 @@ function demoBridge() {
     pickFile: () => Promise.resolve(answers.path),
     pickFolder: () => Promise.resolve("/Users/you/Documents"),
     reveal: () => {},
+    openUrl: (url) => window.open(url, "_blank", "noopener"),
   };
 }

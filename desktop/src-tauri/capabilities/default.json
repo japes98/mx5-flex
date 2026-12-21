@@ -6,7 +6,13 @@
   "permissions": [
     "core:default",
     "dialog:allow-open",
-    "opener:allow-open-url",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://www.headrushfx.com/downloads" },
+        { "url": "https://github.com/japes98/mx5-flex#adding-your-own-sounds" }
+      ]
+    },
     "opener:allow-reveal-item-in-dir"
   ]
 }

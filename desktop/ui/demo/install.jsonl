@@ -14,10 +14,10 @@
 {"v": 1, "event": "say", "text": ""}
 {"v": 1, "event": "say", "text": "You'll need:"}
 {"v": 1, "event": "say", "text": "  - your MX5, its power supply and a USB cable"}
-{"v": 1, "event": "say", "text": "  - the Flex Prime 5.2.0 updater"}
-{"v": 1, "event": "say", "text": "  - the MX5 2.7 updater"}
-{"v": 1, "event": "say", "text": "Get both from headrushfx.com/downloads. For each one, use the Mac .zip"}
-{"v": 1, "event": "say", "text": "or .app, or the Windows version. Any of them works on any computer."}
+{"v": 1, "event": "say", "text": "  - \"Flex Prime 5.2.0 Firmware Updater\" (Mac or Windows)"}
+{"v": 1, "event": "say", "text": "  - \"MX5 2.7 Firmware Updater\" (Mac or Windows)"}
+{"v": 1, "event": "say", "text": "Download both from headrushfx.com/downloads. For each one, the Mac .zip", "spans": [[19, 43, "link", "https://www.headrushfx.com/downloads"]]}
+{"v": 1, "event": "say", "text": "or .app, or the Windows version, works on any computer."}
 {"v": 1, "event": "say", "text": ""}
 {"v": 1, "event": "say", "text": "Nothing on your MX5 changes until you type FLASH."}
 {"v": 1, "event": "say", "text": "You can go back to the original firmware any time."}
@@ -194,4 +194,6 @@
 {"v": 1, "event": "say", "text": ""}
 {"v": 1, "event": "say", "text": "Finished! Your MX5 is restarting into Flex Prime.", "spans": [[0, 9, "bold"]]}
 {"v": 1, "event": "say", "text": "  If it asks about loading your last saved state, either answer is fine."}
+{"v": 1, "event": "say", "text": "  To add NAM files, songs and more, see Adding your own sounds on the MX5-flex page on GitHub.", "spans": [[40, 62, "link", "https://github.com/japes98/mx5-flex#adding-your-own-sounds"]]}
+{"v": 1, "event": "say", "text": "  To go back to the original firmware, choose Revert."}
 {"v": 1, "event": "exit", "code": 0}

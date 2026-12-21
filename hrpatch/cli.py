@@ -17,7 +17,7 @@ Usage:
   python3 -m hrpatch flash-rootfs <rootfs.img> [--stock <mx5-installer>]  # guarded rootfs-only flash (Stage 1: reuses a matching receipt)
 """
 from __future__ import annotations
-import sys, os, tempfile, hashlib
+import sys, os, shutil, tempfile, hashlib
 from . import installer, containers as C
 
 def _verify_fdt(fi):
@@ -59,6 +59,12 @@ def _hp(b):  # human bytes
 
 def inspect(path):
     work = tempfile.mkdtemp(prefix="hrpatch-")
+    try:
+        return _inspect(path, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+def _inspect(path, work):
     img = installer.extract_update_img(path, work)
     data = open(img, "rb").read()
     print(f"installer : {os.path.basename(path)}")
@@ -90,11 +96,16 @@ def inspect(path):
             print(f"   payload {n:14} stored={_hp(len(b)):>10} raw={_hp(raw) if raw>=0 else '?':>10}")
     else:
         print("format     : UNKNOWN")
-    print(f"(extracted under {work})")
 
 def unpack(path, outdir):
     os.makedirs(outdir, exist_ok=True)
     work = tempfile.mkdtemp(prefix="hrpatch-")
+    try:
+        return _unpack(path, outdir, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+def _unpack(path, outdir, work):
     img = installer.extract_update_img(path, work)
     data = open(img, "rb").read()
     if data[:4]==b"\xd0\x0d\xfe\xed":
@@ -232,19 +243,23 @@ def main(argv=None):
         if len(rest) < 2:
             print("build-stage0 needs <backup-rootfs.img> <out.img> [--mode 0a|0b] "
                   "[--flex-installer <flex.exe> | --flex-rootfs <flex-rootfs.img>]"); return 2
+        _w = None
         try:
             if mode == "0b" and not flex_rootfs:
                 if not flex_installer:
                     print("*** Stage 0b needs the Flex kernel + modules: pass --flex-installer "
                           "<official Flex installer> (or --flex-rootfs <carved rootfs>). ***")
                     return 2
-                import tempfile, os as _os
+                import os as _os
                 _w = tempfile.mkdtemp(prefix="hrflex-fx-")
                 flex_rootfs = S0.flex_rootfs_from_installer(flex_installer,
                                  _os.path.join(_w, "flex-rootfs.img"), work=_w)
             r = S0.build_stage0(rest[0], rest[1], mode=mode, flex_rootfs=flex_rootfs)
         except NotImplementedError as e:
             print(f"*** {e} ***"); return 2
+        finally:
+            if _w:
+                shutil.rmtree(_w, ignore_errors=True)      # the carved Flex rootfs was only an input
         print(f"built Stage {r['mode']} image: {rest[1]}  (sha256 {r['sha256'][:16]}…, kind {r['kind']})")
         print(f"  changes ({len(r['changes'])}):")
         for c in r["changes"]:

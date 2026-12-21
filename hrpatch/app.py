@@ -12,6 +12,7 @@ Nothing here is flashed, pushed or published automatically; the user types FLASH
 """
 from __future__ import annotations
 import os, sys, time, threading, traceback, shutil, tempfile, re
+from . import tmpdirs
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")       # SGR colour/style escapes (stripped from logs)
 
@@ -67,10 +68,10 @@ installs it on your MX5 over USB. It takes about 10 minutes.
 
 You'll need:
   - your MX5, its power supply and a USB cable
-  - the Flex Prime 5.2.0 updater
-  - the MX5 2.7 updater
-Get both from headrushfx.com/downloads. For each one, use the Mac .zip
-or .app, or the Windows version. Any of them works on any computer.
+  - "Flex Prime 5.2.0 Firmware Updater" (Mac or Windows)
+  - "MX5 2.7 Firmware Updater" (Mac or Windows)
+Download both from headrushfx.com/downloads. For each one, the Mac .zip
+or .app, or the Windows version, works on any computer.
 
 Nothing on your MX5 changes until you type FLASH.
 You can go back to the original firmware any time.
@@ -82,10 +83,18 @@ It takes about 5 minutes.
 
 You'll need:
   - your MX5, its power supply and a USB cable
-  - the MX5 2.7 updater from headrushfx.com/downloads:
+  - "MX5 2.7 Firmware Updater" (Mac or Windows), from headrushfx.com/downloads:
     the Mac .zip or .app, or the Windows version
 
 Nothing on your MX5 changes until you type FLASH."""
+
+# The ONLY web pages the app can open, each shown as a clickable link (ui.link) that opens in the
+# user's browser. HeadRush's downloads PAGE, never a file: the app downloads nothing, ever. The
+# window's permission list (desktop/src-tauri/capabilities/default.json) allows exactly these.
+LINKS = {
+    "headrushfx.com/downloads": "https://www.headrushfx.com/downloads",
+    "Adding your own sounds": "https://github.com/japes98/mx5-flex#adding-your-own-sounds",
+}
 
 APP_FLOW_BUTTON = {"install": "Upgrade", "restore": "Revert"}     # the start-screen buttons
 
@@ -239,6 +248,17 @@ class UI:
         return line
 
     in_app = False          # True only for the desktop app's screen (jsonui.JsonUI)
+
+    def link(self, words):
+        """`words` (a key of LINKS) as a clickable link in the app. In a terminal: just the words."""
+        return words
+
+    def linked(self, line):
+        """`line` with every LINKS phrase in it made clickable (the app) or left as it is (terminal)."""
+        for words in LINKS:
+            if words in line:
+                line = line.replace(words, self.link(words))
+        return line
 
     def t(self, terminal, app):
         """Pick the wording for where the user is: the terminal tool, or the desktop app (which has
@@ -730,9 +750,12 @@ def _check_free_space(ui, path, need=BUILD_FREE_BYTES_REQUIRED):
     except Exception:
         return
     if free < need:
-        raise AppError(f"there isn't enough free disk space to build "
-                       f"({free // (1024*1024)} MB free, about {need // (1024*1024)} MB needed).",
-                       next_steps="Free up some space on this computer and " +
+        from . import hostos
+        where = hostos.drive_phrase(path)
+        mb = lambda n: -(-n // (1024 * 1024))             # whole MB, rounded up
+        raise AppError(f"there isn't enough free space {where} to build the firmware: "
+                       f"{mb(free)} MB free, about {mb(need)} MB needed.",
+                       next_steps=f"Free up about {mb(need - free)} MB {where} and " +
                                   _again(ui, "install", "run this again") + ".")
 
 
@@ -746,7 +769,7 @@ def _intro(ui, heading, intro_text):
     ui.say(ui.bold(heading))
     ui.say("")
     for line in intro_text.splitlines():
-        ui.say(line)
+        ui.say(ui.linked(line))
     ui.say("")
 
 
@@ -824,7 +847,9 @@ def install(args):
         ui.say("")
         ui.say(ui.bold("Finished!") + " Your MX5 is restarting into Flex Prime.")
         ui.say("  If it asks about loading your last saved state, either answer is fine.")
-        ui.say("  To add NAM files, songs and more, see 'Adding your own sounds' in the README.")
+        ui.say(ui.t("  To add NAM files, songs and more, see 'Adding your own sounds' in the README.",
+                    "  To add NAM files, songs and more, see " + ui.link("Adding your own sounds") +
+                    " on the MX5-flex page on GitHub."))
         ui.say(ui.t("  To go back to the original firmware: ./mx5-flex restore",
                     "  To go back to the original firmware, choose Revert."))
         return 0
@@ -835,7 +860,7 @@ def install(args):
     except Exception as e:  # noqa: BLE001
         return _on_unexpected(ui, logger, e, flow="install")
     finally:
-        logger.close()
+        _finish(logger, args)
 
 
 # --------------------------------------------------------------------------- restore
@@ -885,7 +910,7 @@ def restore(args):
     except Exception as e:  # noqa: BLE001
         return _on_unexpected(ui, logger, e, flow="restore")
     finally:
-        logger.close()
+        _finish(logger, args)
 
 
 # --------------------------------------------------------------------------- build helpers
@@ -931,14 +956,32 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
     if os.path.isfile(img):
         try: os.unlink(img)
         except OSError: pass
-    with Stage(ui, "Building"):
-        B.build_one(flex, mx5, out_base, mode, swap_logo=True, make_update_img=False,
-                    cache_dir=cache, print_timings=False, work=work)
+    try:
+        with Stage(ui, "Building"):
+            B.build_one(flex, mx5, out_base, mode, swap_logo=True, make_update_img=False,
+                        cache_dir=cache, print_timings=False, work=work)
+    finally:
+        tmpdirs.remove_tree(work)                     # the unpacked updaters: GBs, and only an input
+    _prune_cache(cache)
     # build_one wrote out_base + ".rootfs.img" (and a sidecar). Prove it, then receipt.
     with Stage(ui, "Checking the firmware is correct"):
         B.assert_stage1_matches_reference(img, flex, mx5, mode, swap_logo=True)
         RC.save_receipt(img, mode, flex, mx5)
     return img, R.sha256_file(img), os.path.getsize(img)
+
+
+def _prune_cache(cache):
+    """Keep only the newest cached base image. A new pair of updaters (or a new version of this
+    tool) makes a new one, and the old ones would otherwise stay for ever at ~450 MB each."""
+    try:
+        imgs = sorted((f for f in os.listdir(cache) if f.startswith("base-") and f.endswith(".img")),
+                      key=lambda f: os.path.getmtime(os.path.join(cache, f)))
+    except OSError:
+        return
+    for old in imgs[:-1]:
+        for f in (old, old + ".json"):
+            try: os.unlink(os.path.join(cache, f))
+            except OSError: pass
 
 
 def _receipt_when(img, mode, flex, mx5):
@@ -961,10 +1004,13 @@ def _stock_reference(ui, mx5):
     return ref_sha, exp_size
 
 
+STOCK_IMAGE_NAME = "stock.rootfs.img"
+
+
 def _stock_image_for(mx5, build_dir):
     """Write the stock MX5 rootfs out of the installer so it can be flashed back."""
     from . import backup as BK
-    out = os.path.join(build_dir, "stock.rootfs.img")
+    out = os.path.join(build_dir, STOCK_IMAGE_NAME)
     BK.extract_stock_rootfs(mx5, out)
     return out
 
@@ -986,7 +1032,13 @@ def _start(flow, args):
     from . import hostos
     hostos.apply_tools_path()                 # bundled tools first, when the desktop app set them
     debug = "--debug" in args
-    logdir = os.path.join(_build_dir(args), "logs")
+    build_dir = _build_dir(args)
+    tmpdirs.remove_tree(os.path.join(build_dir, "work"))                 # left by a run that was killed
+    if "--json" in args:
+        # The app keeps ALL its temp work inside its own build folder: one place, one drive, the
+        # one the free-space check measures, and emptied here even if the last run was killed.
+        tmpdirs.use_private_temp(os.path.join(build_dir, "tmp"))
+    logdir = os.path.join(build_dir, "logs")
     logpath = os.path.join(logdir, f"{flow}-{time.strftime('%Y%m%d-%H%M%S')}.log")
     logger = Logger(logpath)
     if "--json" in args:                      # the desktop app's screen: same flows, JSON lines
@@ -996,6 +1048,20 @@ def _start(flow, args):
         ui = UI(logger=logger, debug=debug)
     ui._logpath = logpath
     return ui, logger
+
+
+def _finish(logger, args):
+    """The last step of every flow, on success, error or Stop: close the log and remove what the
+    run made for itself. What stays in the build folder is only what the next run can use: the
+    finished firmware with its sidecar, one cached base image, and the logs."""
+    try:
+        logger.close()
+    finally:
+        build_dir = _build_dir(args)
+        tmpdirs.remove_tree(os.path.join(build_dir, "work"))
+        try: os.unlink(os.path.join(build_dir, STOCK_IMAGE_NAME))    # re-made from the updater each time
+        except OSError: pass
+        tmpdirs.end_private_temp()
 
 
 def _on_abort(ui, flow):
