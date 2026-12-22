@@ -182,9 +182,7 @@ seconds). If it's identical to the known-good firmware, it asks whether to **use
 
    <img src="images/mx5-update-screen.jpg" alt="The MX5's update screen" width="500">
 
-   The update screen is the red **MX5** logo with an **UPDATE** tab at the bottom, over a
-   faded picture of a pedalboard. That picture is part of the update screen and is always the
-   same, whatever is on your MX5.
+   The update screen is the red **MX5** logo with an **UPDATE** tab at the bottom.
 
 3. **Plug USB** into your computer. The app says **Waiting for your MX5 … found.**
 4. Type **FLASH** and click **FLASH**. This is the only step that changes your MX5.
