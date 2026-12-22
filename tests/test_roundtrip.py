@@ -815,8 +815,12 @@ def _mk_hybrid_tree(work, name="src"):
     open(os.path.join(tree, "boot/zImage"), "wb").write(b"KERNEL" * 100)
     open(os.path.join(tree, "boot/rk3288-az05-hg04.dtb"), "wb").write(b"DTB" * 100)
     open(os.path.join(tree, "boot/boot.scr.uimg"), "wb").write(b"BOOTSCR" * 10)
+    open(os.path.join(tree, "boot/rk3288-az01b.dtbo"), "wb").write(b"AZ01B-OVERLAY" * 23 + b"\x00\x01")
     open(os.path.join(tree, "data/Evil/evil.db"), "wb").write(b"db")
     return tree, DMP
+
+WITH_BOARD_OVERLAY = True          # tests/test_check.py turns this off to make an MX5 rootfs without it
+STOCK_BOARD_OVERLAY = b"\xd0\x0d\xfe\xed" + b"az01b-overlay-stand-in" * 13 + b"\x00" * 11     # 301 bytes
 
 def test_hybrid_guards():
     """The hybrid build guards: boot layout (kernel+DTB in /boot, no extlinux, no loose
@@ -1943,6 +1947,9 @@ def _make_mx5_stock_installer(work, ext4_blocks="8192", with_mounts=False):
     open(os.path.join(tree, "usr/bin/systemctl"), "wb").write(b"\x7fELF systemd\n")
     # the real MX5 rootfs carries the HG04 device tree in /boot (Stage 0b keeps it)
     open(os.path.join(tree, "boot/rk3288-az05-hg04.dtb"), "wb").write(b"HG04DTB" * 100)
+    # ... and the device-tree overlay for the revised (az01b) main board, 301 bytes as on the real one
+    if WITH_BOARD_OVERLAY:
+        open(os.path.join(tree, "boot/rk3288-az01b.dtbo"), "wb").write(STOCK_BOARD_OVERLAY)
     if with_mounts:
         # the REAL MX5 unit set verbatim (no Type=, the \x2d data-unit name,
         # overlayfs.conf, overlayfs-setup with RequiresMountsFor=/tmp <data>)
@@ -2217,9 +2224,9 @@ def _mk_stage1_flex_tree(work, name="flex1"):
         open(os.path.join(tree, "usr/sbin", stem), "w").write(
             "#!/bin/sh\n# neutralised by hrpatch: this component is disabled on the MX5 hybrid\nexit 0\n")
     # fake busybox + applets the guard + probe need, with PATH symlinks
-    applets = ["[", "[[", "awk", "basename", "cat", "chmod", "date", "dd", "df", "dmesg", "du",
+    applets = ["[", "[[", "awk", "basename", "cat", "chmod", "cp", "date", "dd", "df", "dmesg", "du",
                "grep", "head", "ln", "ls", "lsmod", "mkdir", "modprobe", "mount", "mountpoint",
-               "rm", "rmdir", "sleep", "sync", "tail", "tr", "truncate", "umount", "uname"]
+               "rm", "rmdir", "sed", "sleep", "sync", "tail", "tr", "truncate", "umount", "uname"]
     table = b"\x00".join(a.encode() for a in applets) + b"\x00"
     open(os.path.join(tree, "usr/bin/busybox"), "wb").write(
         b"\x7fELF" + os.urandom(2048) + table + os.urandom(128))
@@ -3909,9 +3916,12 @@ def test_app_flash_lines_pty():
 
 # =========================================================================== v7.8.2
 def test_app_requires_firmware_27():
-    """v7.8.2: the install flow asks the user to confirm the MX5 is on firmware 2.7 BEFORE anything
-    is asked for or built. "no" stops with the update-first line; a bare Enter never counts as yes."""
+    """The install flow's required first step, BEFORE anything is asked for or built: run HeadRush's
+    own MX5 2.7 updater, then confirm it finished and the MX5 started normally. "no" stops with the
+    get-it-working-first line; a bare Enter never counts as yes. Nothing tells the user to look up
+    a firmware version (the MX5 does not visibly show one)."""
     from hrpatch import app
+    QUESTION = "Did HeadRush's updater finish, and did your MX5 start normally afterwards?"
     saved = {k: getattr(app, k) for k in ("_ensure_tools", "_get_both_installers", "_build_or_reuse")}
     work = tempfile.mkdtemp(prefix="hr27-")
     old_stdin, old_stdout = sys.stdin, sys.stdout
@@ -3927,11 +3937,17 @@ def test_app_requires_firmware_27():
         sys.stdout = old_stdout
         out = buf.getvalue()
         assert rc == 1 and called == [], (rc, called)
-        assert "Your MX5 updated to 2.7 with HeadRush's own updater" in out, out
-        assert "(check under Global Settings \u2192 Info)" in out, out
-        assert "Update it with HeadRush's MX5 2.7 updater first" in out, out
+        flat = " ".join(out.split())
+        assert ("First, run HeadRush's own MX5 2.7 Firmware Updater on your MX5, even if you think it's "
+                "already on 2.7. This puts your MX5 in the exact state MX5-flex was tested from. It keeps "
+                "your rigs and settings.") in flat, out
+        assert QUESTION in out, out
+        assert "Get your MX5 working with HeadRush's own MX5 2.7 Firmware Updater first" in out, out
         assert "just pressing Enter won't do it" in out, "a bare Enter must re-ask, not confirm"
-        assert out.index("Does your MX5 show 2.7?") < out.index("Update it with"), out
+        assert out.index(QUESTION) < out.index("Get your MX5 working"), out
+        assert out.index("First, run HeadRush's own") < out.index(QUESTION), "the step comes before its question"
+        for gone in ("Global Settings", "Info)", "show 2.7", "check under"):
+            assert gone not in out, f"the old 'look up the version' wording is gone: {gone!r}"
         assert "1 of 4" not in out, "nothing else may start after a no"
 
         # "yes" -> goes on to the updaters (then we stop it at the backup question with EOF)
@@ -3940,9 +3956,21 @@ def test_app_requires_firmware_27():
         sys.stdout = old_stdout
         out = buf.getvalue()
         assert called == ["tools", "installers"], called
-        assert out.index("Does your MX5 show 2.7?") < out.index("1 of 4 - Your HeadRush updaters"), out
-        print("OK app_requires_firmware_27: install asks for firmware 2.7 first; no stops with the "
-              "update-first line before anything is built; Enter re-asks; yes continues")
+        assert out.index(QUESTION) < out.index("1 of 4 - Your HeadRush updaters"), out
+        # the same wording in the README and the install guide, and no "look up the version" anywhere
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for doc in ("README.md", os.path.join("docs", "INSTALL.md")):
+            if not os.path.isfile(os.path.join(root, doc)):
+                continue                                     # a copy of hrpatch/ and tests/ alone (tests/test_spaces.py)
+            text = " ".join(open(os.path.join(root, doc), encoding="utf-8").read().split())
+            assert "run HeadRush's own MX5 2.7 Firmware Updater on your MX5, even if you think it's already on 2.7" in text, doc
+            assert QUESTION in text, doc
+            assert "Global Settings \u2192 Info" not in text and "show 2.7" not in text and "shows 2.7" not in text, doc
+        src = open(os.path.join(root, "hrpatch", "app.py"), encoding="utf-8").read()
+        assert "FIRMWARE_27" not in src and "Global Settings" not in src, "the old wording is gone from the engine"
+        print("OK app_requires_firmware_27: install starts with 'run HeadRush's own updater first' and its "
+              "yes/no question; no stops before anything is built; Enter re-asks; yes continues; README "
+              "and install guide say the same; nothing mentions looking up a version")
     finally:
         sys.stdin, sys.stdout = old_stdin, old_stdout
         for k, v in saved.items():
@@ -4241,6 +4269,9 @@ _HOST_PATH_CALLS = {
                "os.path.dirname(os.path.abspath(p))"],                         # is a tool in the app's tools folder?
     "backup.py": ["os.path.dirname(__file__)"],
     "cli.py": ["os.path.basename(path)"],                                      # the updater file the user named
+    "diagnose.py": ["os.path.dirname(p)",                                      # walking up /sys on this computer
+                    "os.path.dirname(os.path.dirname(os.path.abspath(__file__)))",
+                    "os.path.dirname(os.path.abspath(__file__))"],             # where this program is, to start it again
     "hostos.py": ["os.path.basename(path.rstrip('/\\\\'))"],                   # a dropped folder's name
     "installer.py": ["os.path.basename(p)", "os.path.dirname(dst)", "os.path.basename(path)"],   # unpacked updater files
     "receipt.py": ["os.path.dirname(os.path.abspath(__file__))"],

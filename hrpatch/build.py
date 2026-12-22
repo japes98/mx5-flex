@@ -7,7 +7,7 @@ The shared base is the proven pipeline:
 
   flex installer -> extract rootfs.img -> trim IN PLACE (empty drum kits + drop bloat;
   hardlinks/xattrs/owners preserved) -> resize2fs to the slot -> neutralise brick risks
-  -> inject the MX5 boot.scr.uimg + hg04 dtb -> isolate the data partition (bind) -> strip the
+  -> inject the MX5 boot.scr.uimg + hg04 dtb + az01b board overlay -> isolate the data partition (bind) -> strip the
   one extra ext4 feature (metadata_csum_seed) so the layout matches stock.
 
 We never redistribute firmware: the user supplies their own official installers. Nothing here is
@@ -21,11 +21,23 @@ from . import ipath
 from . import installer, containers as C, slim, neutralize, recon, hybrid, stage1 as _stage1, backup
 from .tmpdirs import owned_work
 
-# boot files the MX5 U-Boot needs, lifted from the MX5 rootfs /boot into the hybrid
-MX5_BOOT_FILES = ["boot.scr.uimg", "rk3288-az05-hg04.dtb"]
+# boot files the MX5 U-Boot needs, lifted from the MX5 rootfs /boot into the hybrid.
+#
+# rk3288-az01b.dtbo is the device-tree OVERLAY for the revised MX5 main board. The MX5 boot script
+# loads zImage + ${fdtfile} and then, ONLY when U-Boot's board_name is "az01b", loads this overlay
+# and applies it (`fdt apply`) before starting the kernel. It describes that board's eMMC
+# (mmc-hs200-1_8v) and Ethernet delays. Without it in /boot the `if load` in the boot script fails
+# silently and an az01b MX5 starts the Flex kernel with the wrong eMMC description (it stays on
+# the MX5 logo); an original az01 board never asks for it. It is copied byte for byte, with the
+# mode and owner it has in the MX5 2.7 rootfs.
+MX5_BOOT_FILES = ["boot.scr.uimg", "rk3288-az05-hg04.dtb", "rk3288-az01b.dtbo"]
+MX5_BOARD_OVERLAY = "rk3288-az01b.dtbo"
+# copied with the mode and owner they have in the MX5 rootfs (the two older entries keep the
+# root:0 0644 they have always been written with, so nothing about them changes)
+_KEEP_STOCK_OWNER_MODE = (MX5_BOARD_OVERLAY,)
 # bump when any base-build step (slim/neutralise/boot/isolate/feature-strip) changes, so the
 # cached base is invalidated (v7.0 review item 11).
-BASE_VERSION = "v7.3-base-1"
+BASE_VERSION = "v7.3-base-2"      # -2: /boot/rk3288-az01b.dtbo is injected too
 
 STAGE1_KIND = {"diag": "stage1-diag-rootfs", "live": "stage1-live-rootfs"}
 _KIND_MODE = {v: k for k, v in STAGE1_KIND.items()}
@@ -56,24 +68,66 @@ def _dbg_exists(img, path):
     return "File not found" not in out and out.strip() != ""
 
 def _inject_mx5_boot(slim_img, mx5_rootfs_img, work, report):
-    """Copy the MX5 boot script + hg04 device tree from the MX5 rootfs /boot into the hybrid
-    /boot (root:0 0644). U-Boot needs these to even try to boot the Flex kernel."""
+    """Copy the MX5 boot script, the hg04 device tree and the az01b board overlay from the MX5
+    rootfs /boot into the hybrid /boot. U-Boot needs these to even try to boot the Flex kernel.
+    The overlay is REQUIRED: a build from an MX5 rootfs without it stops here, clearly."""
     report["boot_injected"], report["boot_missing"] = [], []
+    stock_meta = None
     for name in MX5_BOOT_FILES:
         src = f"/boot/{name}"
-        if not _dbg_exists(mx5_rootfs_img, src):
-            report["boot_missing"].append(name); continue
         tmp = os.path.join(work, f"boot-{name}")
-        subprocess.run(["debugfs", "-R", f'dump "{src}" {slim.dq(tmp)}', mx5_rootfs_img],
-                       capture_output=True, text=True)
-        if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+        found = _dbg_exists(mx5_rootfs_img, src)
+        if found:
+            subprocess.run(["debugfs", "-R", f'dump "{src}" {slim.dq(tmp)}', mx5_rootfs_img],
+                           capture_output=True, text=True)
+            found = os.path.exists(tmp) and os.path.getsize(tmp) > 0
+        if not found:
+            if name == MX5_BOARD_OVERLAY:
+                raise RuntimeError(
+                    f"the MX5 2.7 rootfs has no /boot/{MX5_BOARD_OVERLAY} (the device-tree overlay for the "
+                    f"revised az01b main board). Without it a revised MX5 would not start Flex Prime, so "
+                    f"nothing is built. Use HeadRush's official MX5 2.7 updater.")
             report["boot_missing"].append(name); continue
         dst = f"/boot/{name}"
+        mode, uid, gid = 0o100644, 0, 0
+        if name in _KEEP_STOCK_OWNER_MODE:
+            if stock_meta is None:
+                stock_meta = slim.capture_metadata(mx5_rootfs_img)
+            uid, gid, mode = stock_meta[src]
         lines = ([f'rm "{dst}"'] if _dbg_exists(slim_img, dst) else []) + [
-            f'write {slim.dq(tmp)} "{dst}"', f'sif "{dst}" mode 0100644',
-            f'sif "{dst}" uid 0', f'sif "{dst}" gid 0']
+            f'write {slim.dq(tmp)} "{dst}"', f'sif "{dst}" mode 0{mode:o}',
+            f'sif "{dst}" uid {uid}', f'sif "{dst}" gid {gid}']
         slim._run_debugfs_script(slim_img, lines)
         report["boot_injected"].append(name)
+
+
+def _dump_sha256(img, path, work):
+    """SHA-256 of one file inside an ext4 image (None if it is not there)."""
+    if not _dbg_exists(img, path):
+        return None
+    fd, tmp = tempfile.mkstemp(prefix="hrbootsha-", dir=work)
+    os.close(fd)
+    try:
+        subprocess.run(["debugfs", "-R", f'dump "{path}" {slim.dq(tmp)}', img], capture_output=True, text=True)
+        return hashlib.sha256(open(tmp, "rb").read()).hexdigest()
+    finally:
+        try: os.unlink(tmp)
+        except OSError: pass
+
+
+def assert_board_overlay_is_stock(img, mx5_rootfs_img, work):
+    """FAIL unless /boot/rk3288-az01b.dtbo in `img` is byte-identical to the one in the MX5 2.7
+    rootfs and has the same mode and owner."""
+    p = f"/boot/{MX5_BOARD_OVERLAY}"
+    want, got = _dump_sha256(mx5_rootfs_img, p, work), _dump_sha256(img, p, work)
+    if want is None:
+        raise RuntimeError(f"board overlay: the MX5 2.7 rootfs has no {p}.")
+    if got != want:
+        raise RuntimeError(f"board overlay: {p} in the image (sha256 {got}) is not the MX5 2.7 rootfs's own "
+                           f"(sha256 {want}).")
+    a, b = slim.capture_metadata(img).get(p), slim.capture_metadata(mx5_rootfs_img).get(p)
+    if a != b:
+        raise RuntimeError(f"board overlay: {p} has owner/mode {a} in the image, {b} in the MX5 2.7 rootfs.")
 
 
 # ------------------------------------------------------------------ installer carving
@@ -184,6 +238,7 @@ def _build_base(flex_installer, mx5_installer, work, *, include_optional=False,
                                 data_unit_base=ipath.basename(_iso.get("data_mount_unit", "")))
     if mx5 and mx5["mx5_rootfs_img"]:
         hybrid.assert_hybrid_boot_layout(base_img)
+        assert_board_overlay_is_stock(base_img, mx5["mx5_rootfs_img"], work)
     if strip_features:
         _stage1.assert_ext4_feature_parity(base_img)
 

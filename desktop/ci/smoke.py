@@ -12,6 +12,10 @@ Fails if the engine exits early, prints a non-JSON line, or reports an error. No
 With --manifest it also writes the built image's file tree (path, type, mode, owner, content hash)
 so builds from different platforms can be compared file by file (images are not byte-identical by
 design — see docs/GATES.md).
+
+With --check-manifest it then drives "Check my MX5 first" (`diagnose --json`) the same way: the
+CHECK image is built and gated, must be the pinned known-good check image, and its file tree is
+written out for the same cross-platform compare.
 """
 import argparse, hashlib, json, os, subprocess, sys, tempfile, time
 
@@ -22,6 +26,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--flex", required=True); ap.add_argument("--mx5", required=True)
     ap.add_argument("--engine"); ap.add_argument("--tools"); ap.add_argument("--manifest")
+    ap.add_argument("--check-manifest")
     ap.add_argument("--build-dir")
     a = ap.parse_args()
 
@@ -79,13 +84,36 @@ def main():
     wrong = reuse_pass(cmd, bdir, env, paths, img)
     if wrong:
         print("\nSMOKE FAILED:\n  " + "\n  ".join(wrong)); return 1
+    if a.check_manifest:
+        wrong = check_pass(cmd, bdir, env, paths, a.check_manifest, a.tools)
+        if wrong:
+            print("\nSMOKE FAILED:\n  " + "\n  ".join(wrong)); return 1
     return 0
 
 
-def run_install(cmd, bdir, env, paths, on_reuse, t0):
-    """Start `install --json` and answer its questions until it waits for the MX5. Returns the
-    (still running) engine, whether it got there, the problems, and everything it said."""
-    p = subprocess.Popen(cmd + ["install", "--json", "--build-dir", bdir], cwd=REPO, env=env, text=True,
+def check_pass(cmd, bdir, env, paths, manifest, tools):
+    """"Check my MX5 first" as the app runs it, up to the wait for the MX5: the check image is
+    built from the same two updaters and gated, and must be the pinned known-good check image."""
+    print("\n--- the check image (Check my MX5 first)")
+    t0 = time.time()
+    p, reached, problems, _said = run_install(cmd, bdir, env, paths, "rebuild", t0, flow="diagnose")
+    p.kill(); p.wait()
+    if not reached:
+        problems.append("check: the engine never reached 'Waiting for your MX5'")
+    img = os.path.join(bdir, "diag.img.rootfs.img")
+    if not os.path.isfile(img):
+        problems.append("check: no check image was produced")
+    if problems:
+        return problems
+    print(f"CHECK IMAGE OK: built, gated and reached the MX5 wait in {time.time() - t0:.0f}s -> {img}")
+    return write_manifest(img, manifest, tools, mode="diag")
+
+
+def run_install(cmd, bdir, env, paths, on_reuse, t0, flow="install"):
+    """Start `install --json` (or another flow) and answer its questions until it waits for the
+    MX5. Returns the (still running) engine, whether it got there, the problems, and everything
+    it said."""
+    p = subprocess.Popen(cmd + [flow, "--json", "--build-dir", bdir], cwd=REPO, env=env, text=True,
                          encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     paths = list(paths)
     reached, problems, said = False, [], []
@@ -108,7 +136,7 @@ def run_install(cmd, bdir, env, paths, on_reuse, t0):
             if ev["kind"] == "path" and paths:
                 ans = paths.pop(0)
             elif ev["kind"] == "word" and ev["accept"] == ["yes", "no"]:
-                ans = "yes"                      # "Does your MX5 show 2.7?"
+                ans = "yes"                      # "Did HeadRush's updater finish ...?"
             elif ev["kind"] == "word" and "skip" in ev["accept"]:
                 ans = "skip"
             elif ev["kind"] == "word" and "rebuild" in ev["accept"]:
@@ -189,7 +217,7 @@ def watch_size(folder):
     return state
 
 
-def write_manifest(img, out, tools):
+def write_manifest(img, out, tools, mode="live"):
     """Write what the built image IS (the fields hrpatch/knowngood.py pins, plus the whole tree for
     the cross-platform compare). Returns the problems: the build must be the pinned known-good
     firmware, or the pin is wrong; either way this platform's job must fail."""
@@ -206,8 +234,10 @@ def write_manifest(img, out, tools):
         json.dump(dict(got, tree=tree), f, sort_keys=True, default=str)
     print(f"manifest: {entries} entries, tree sha256 {sha} -> {out}")
     print(f"          hardlinks sha256 {got['hardlinks_sha256']}, image {got['size']} bytes; the tree walk took {took:.0f}s")
-    pin = knowngood.KNOWN_GOOD["live"]
-    return [f"the built firmware's {k} is {got[k]}, but hrpatch/knowngood.py pins {pin[k]}"
+    pins = {"live": knowngood.KNOWN_GOOD["live"], "diag": knowngood.KNOWN_GOOD["diag"]}
+    pin = pins[mode]
+    what = "firmware" if mode == "live" else "check image"
+    return [f"the built {what}'s {k} is {got[k]}, but hrpatch/knowngood.py pins {pin[k]}"
             for k in sorted(pin) if got[k] != pin[k]]
 
 

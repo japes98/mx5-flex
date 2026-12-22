@@ -1,0 +1,946 @@
+"""
+Tests for "Check my MX5 first" (hrpatch/diagnose.py), its report disk (hrpatch/fatimg.py), the
+on-device probe, and the az01b board overlay (rk3288-az01b.dtbo) in the live and check images.
+
+No hardware: the MX5 is test_desktop's simulated fastboot device, the disks are fakes, and the
+three disk providers (macOS, Linux, Windows) are driven with the text their system tools print,
+so every provider is tested on every platform.
+
+Run:  python3 tests/test_check.py
+"""
+import io, json, os, plistlib, re, shutil, subprocess, sys, tempfile
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT); sys.path.insert(0, HERE)
+from hrpatch import app as A, diagnose as D, fatimg, jsonui as J, knowngood as KG, recon as R, sanitize as S
+import test_desktop as TD
+
+PASSED = 0
+def ok(cond, name):
+    global PASSED
+    if not cond:
+        raise AssertionError(name)
+    PASSED += 1
+
+
+def _report(screen="pass", graphics="pass", sound="pass", controls="pass", board="az01b", hs200="yes",
+            pcb="AZ05B rev 2", extra=""):
+    return ("=== az01 Stage 1 first-boot probe v2 (collected Tue Dec 22 12:00:00 UTC 2026) ===\n\n"
+            "=== RESULT: pass/fail for each part (the app reads these lines) ===\n"
+            f"result screen={screen}\nresult graphics={graphics}\nresult sound={sound}\nresult controls={controls}\n"
+            f"result board={board}\n" + (f"result pcb={pcb}\n" if pcb else "") +
+            f"result emmc_hs200_1_8v={hs200}\nresult emmc_timing=9 (mmc HS200)\nresult board_overlay_file=yes\n"
+            "result failed_units=0\nresult waited=0s\n\n" + extra + "\n=== end of Stage 1 probe ===\n").encode()
+
+VIDPID = "0763:5017"
+def _disk(i="/dev/disk9", **over):
+    c = {"id": i, "size": D.REPORT_SIZE, "external": True, "usb": True, "removable": True, "vidpid": VIDPID,
+         "volumes": [{"label": "MX5REPORT", "mount": None, "dev": i + "s1"}]}
+    c.update(over)
+    return c
+
+
+# --------------------------------------------------------------------------- the report disk
+def test_report_disk_template_is_a_valid_fixed_fat_volume():
+    t = fatimg.template()
+    ok(len(t) == fatimg.DISK_BYTES == D.REPORT_SIZE == 1048576, "the disk is exactly 1 MiB (the size the app looks for)")
+    ok(t == fatimg.template(), "the template is the same bytes every time (it is part of the pinned check image)")
+    ok(fatimg.DATA_OFFSET == fatimg.DATA_SEEK_512 * 512 and fatimg.DATA_OFFSET + fatimg.REPORT_BYTES <= len(t),
+       "REPORT.TXT is one run that starts on a sector and fits on the disk")
+    ok(t[fatimg.DATA_OFFSET:].startswith(fatimg.PLACEHOLDER), "it starts out holding the 'collecting' placeholder")
+    ok(fatimg.report_text(fatimg.read_report(t)) == fatimg.PLACEHOLDER.rstrip(b"\n"), "read back from the whole disk")
+    part = t[8 * 512:]
+    ok(fatimg.report_text(fatimg.read_report(part)) == fatimg.PLACEHOLDER.rstrip(b"\n"), "and from the partition alone")
+    # what the probe does on the MX5: overwrite the file's data in place, nothing else
+    text = _report()
+    disk = bytearray(t); disk[fatimg.DATA_OFFSET:fatimg.DATA_OFFSET + len(text)] = text
+    ok(fatimg.report_text(fatimg.read_report(bytes(disk))) == text.rstrip(b"\n"), "a report written in place reads back")
+    ok(disk[:fatimg.DATA_OFFSET] == t[:fatimg.DATA_OFFSET], "the FAT and the directory were not touched")
+    full = b"x" * fatimg.REPORT_BYTES
+    ok(fatimg.read_report(fatimg.template(full)) == full, "a report that fills the file completely")
+    try:
+        fatimg.template(full + b"x"); ok(False, "too large must be refused")
+    except ValueError:
+        ok(True, "a text larger than the file is refused")
+    for bad, what in ((b"", "nothing"), (b"\x00" * 1048576, "an empty disk"), (os.urandom(4096), "noise"),
+                      (t.replace(b"MX5REPORT", b"OTHERDISK"), "another label"),
+                      (t.replace(b"REPORT  TXT", b"OTHER   TXT"), "no REPORT.TXT")):
+        try:
+            fatimg.read_report(bad); ok(False, f"{what} must not read as the report disk")
+        except fatimg.NotTheReportDisk:
+            ok(True, f"{what} is refused")
+    if shutil.which("fsck.fat") and shutil.which("mdir"):       # the system's own FAT tools agree (Linux CI)
+        d = tempfile.mkdtemp(prefix="hrtest-fat-")
+        try:
+            img = os.path.join(d, "disk.img"); open(img, "wb").write(bytes(disk))
+            pimg = os.path.join(d, "part.img"); open(pimg, "wb").write(bytes(disk[8 * 512:]))
+            r = subprocess.run(["fsck.fat", "-n", pimg], capture_output=True, text=True)
+            ok(r.returncode == 0, "fsck.fat finds nothing wrong: " + r.stdout[-300:])
+            r = subprocess.run(["mdir", "-i", pimg, "::"], capture_output=True, text=True)
+            ok("MX5REPORT" in r.stdout and re.search(r"REPORT\s+TXT\s+983040", r.stdout), "mtools lists the label and the file: " + r.stdout)
+            r = subprocess.run(["mtype", "-i", pimg, "::REPORT.TXT"], capture_output=True)
+            ok(r.stdout.rstrip(b"\n") == text.rstrip(b"\n"), "mtools reads the report as an ordinary file")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+    else:
+        print("     (fsck.fat / mtools not here: the cross-check with the system's FAT tools was not run)")
+
+
+def test_check_image_carries_the_template_and_the_probe_agrees_with_it():
+    from hrpatch import stage1 as S1
+    probe = open(os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh"), encoding="utf-8").read()
+    ok(f'REPORT_SEEK="${{AZ01_REPORT_SEEK:-{fatimg.DATA_SEEK_512}}}"' in probe
+       and f'REPORT_BYTES="${{AZ01_REPORT_BYTES:-{fatimg.REPORT_BYTES}}}"' in probe
+       and f'TEMPLATE="${{AZ01_REPORT_TEMPLATE:-{S1.REPORT_TEMPLATE_PATH}}}"' in probe,
+       "the probe's seek, size and template path are the ones the template was made with")
+    ok('head -c "$REPORT_BYTES"' in probe and 'bs=512 seek="$REPORT_SEEK" conv=notrunc' in probe,
+       "the probe never writes more than the file's size and never truncates the disk")
+    ok("mkfs" not in probe.replace("no mkfs", "") and "timeout " not in re.sub(r"(?m)^\s*#.*$", "", probe).replace("timeout|timed out", ""),
+       "no mkfs and no timeout command (stock BusyBox has neither)")
+    ok("serial-number" not in probe, "the device tree's serial-number is never read")
+    for path in ("inmusic,$pcb_key-pcb-rev", "inmusic,$pcb_key-pcb-suffix", "$SYS/firmware/devicetree/base",
+                 "$DT/$EMMC_NODE/mmc-hs200-1_8v", '"$SYS"/kernel/debug/mmc*/ios', "$DT/model", "$DT/compatible"):
+        ok(path in probe, f"the probe reads {path}")
+
+
+def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True):
+    """Run the real probe script with sh against a made-up /proc, /sys and /dev."""
+    proc, sysd, dev, out = (os.path.join(work, n) for n in ("proc", "sys", "dev", "out"))
+    shutil.rmtree(work, ignore_errors=True)
+    def put(path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "wb").write(data if isinstance(data, bytes) else data.encode())
+    put(os.path.join(proc, "asound/cards"), " 0 [HG04           ]: HG04 - HG04\n" if card else "--- no soundcards ---\n")
+    put(os.path.join(proc, "asound/seq/clients"), 'Client  20 : "HG04"\n  Port   0 : "HG04 Control Surface MIDI 1" (RWeX)\n')
+    put(os.path.join(proc, "device-tree/model"), b"inMusic AZ05 HG04\x00")
+    put(os.path.join(proc, "device-tree/compatible"), b"inmusic,hg04\x00inmusic,az05\x00rockchip,rk3288\x00")
+    put(os.path.join(proc, "device-tree/dwmmc@ff0f0000/compatible"), b"rockchip,rk3288-dw-mshc\x00")
+    if overlay:
+        put(os.path.join(proc, "device-tree/dwmmc@ff0f0000/mmc-hs200-1_8v"), b"")
+    put(os.path.join(proc, "cmdline"), "console=ttyS2 androidboot.serialno=HR0123456789 root=/dev/mmcblk1p7 ro\n")
+    put(os.path.join(proc, "bus/input/devices"), "I: Bus=0003 Vendor=0763 Product=301a\nN: Name=\"HG04\"\nU: Uniq=ABCDEF012345\n")
+    put(os.path.join(proc, "mounts"), "/dev/root / ext4 ro 0 0\n")
+    put(os.path.join(proc, "asound/pcm"), "00-00: HG04 PCM\n")
+    put(os.path.join(sysd, "kernel/debug/mmc0/ios"), "clock:\t\t150000000 Hz\ntiming spec:\t9 (mmc HS200)\nsignal voltage:\t1 (1.80 V)\n")
+    put(os.path.join(sysd, "block/mmcblk0/device/cid"), "150100" + "4d4b32363432" + "01" + "DEADBEEF" + "a123\n")
+    put(os.path.join(sysd, "block/mmcblk0/device/name"), "MK2642\n")
+    put(os.path.join(sysd, "block/mmcblk0/device/type"), "MMC\n")
+    put(os.path.join(sysd, "block/mmcblk0/size"), "15269888\n")
+    put(os.path.join(sysd, "class/drm/card0-DSI-1/status"), "connected\n")
+    if rev is not None:
+        put(os.path.join(sysd, "firmware/devicetree/base/inmusic,az05-pcb-rev"), rev)
+    if suffix is not None:
+        put(os.path.join(sysd, "firmware/devicetree/base/inmusic,az05-pcb-suffix"), suffix)
+    put(os.path.join(dev, "fb0"), b""); put(os.path.join(dev, "mali0"), b"")
+    os.makedirs(out)
+    tpl = os.path.join(work, "template.img"); open(tpl, "wb").write(fatimg.template())
+    env = dict(os.environ, AZ01_PROC=proc, AZ01_SYS=sysd, AZ01_DEV=dev, AZ01_PROBE_DIR=out, AZ01_REPORT_TEMPLATE=tpl,
+               AZ01_PROBE_WAIT_TRIES="1", AZ01_PROBE_WAIT_SLEEP="0")
+    env.pop("AZ01_EXTRA_LUN_FILE", None)
+    r = subprocess.run(["sh", os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh")], env=env,
+                       capture_output=True, text=True, timeout=120)
+    return r, open(os.path.join(out, "probe.img"), "rb").read()
+
+
+def test_probe_writes_a_report_the_app_can_read():
+    if not sys.platform.startswith("linux"):
+        print("     SKIP: the probe is a Linux shell script (it runs on the MX5); it is run on the Linux leg only")
+        return
+    work = tempfile.mkdtemp(prefix="hrtest-probe-")
+    try:
+        r, disk = _run_probe(os.path.join(work, "a"))
+        ok(r.returncode == 0 and len(disk) == D.REPORT_SIZE, f"the probe always exits 0 and the disk keeps its size: {r.stderr[-300:]}")
+        ok(disk[:fatimg.DATA_OFFSET] == fatimg.template()[:fatimg.DATA_OFFSET], "only the file's data area was written")
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.state == "pass" and rep.all_ok(), f"every part passes on the made-up MX5: {rep.results}")
+        ok(rep.board == "az01b" and rep.hs200 is True and rep.results["emmc_hs200_1_8v"] == "yes", "the overlay property is there: az01b")
+        ok(rep.pcb == "AZ05B rev 2" and rep.results["pcb_rev"] == "2" and rep.results["pcb_suffix"] == "B", f"board revision: {rep.pcb!r}")
+        ok(rep.emmc_timing == "9 (mmc HS200)", f"eMMC timing from debugfs: {rep.emmc_timing!r}")
+        t = rep.text
+        ok("model: inMusic AZ05 HG04" in t and "inmusic,hg04\ninmusic,az05\nrockchip,rk3288" in t, "model and compatible are recorded")
+        ok("board: AZ05B rev 2" in t, "the board revision line is in the report")
+        ok("HR0123456789" not in t and "androidboot.serialno=<masked>" in t, "the serial on the kernel command line is masked")
+        ok("DEADBEEF" not in t and "cid: 1501004d4b3236343201XXXXXXXXa123" in t, "the eMMC CID's serial field is masked")
+        ok("ABCDEF012345" not in t and "U: Uniq=<masked>" in t, "an input device's unique ID is masked")
+        ok(t.index("result screen=") < t.index("=== BOARD") < t.index("=== kernel command line") < t.index("=== failed systemd units")
+           < t.index("errors and warnings only") < t.index("=== SCREEN + GRAPHICS") < t.index("=== SOUND + CONTROLS")
+           < t.index("=== input devices") < t.index("=== kernel log (FULL"), "results first, errors before listings, the whole kernel log last")
+        # the original board: no overlay property; revision properties absent, one at a time
+        r, disk = _run_probe(os.path.join(work, "b"), overlay=False, rev=b"1\x00", suffix=None, card=False)
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.board == "az01" and rep.hs200 is False and rep.pcb == "AZ05 rev 1" and rep.results["pcb_suffix"] == "absent",
+           f"original board, no suffix: {rep.results}")
+        ok(rep.state == "partial" and not rep.sound and rep.screen, "a missing sound card is a fail for sound only")
+        r, disk = _run_probe(os.path.join(work, "c"), rev=None, suffix=b"B\x00")
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.pcb == "AZ05B rev unknown" and rep.results["pcb_rev"] == "absent", f"no revision property: {rep.results.get('pcb')!r}")
+        r, disk = _run_probe(os.path.join(work, "d"), rev=None, suffix=None)
+        ok(D.Report(D.report_bytes(disk)).pcb == "AZ05 rev unknown", "neither property: still a line, saying unknown")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- reading the report
+def test_report_parsing_pass_partial_garbage_and_timed_out():
+    rep = D.Report(_report())
+    ok(rep.state == "pass" and rep.all_ok() and rep.board_words() == "az01b (revised)", "a pass")
+    ok(rep.board_lines() == ["board: AZ05B rev 2", "board: az01b (revised) - overlay check: mmc-hs200-1_8v present on /dwmmc@ff0f0000"],
+       f"the summary's board lines: {rep.board_lines()}")
+    rep = D.Report(_report(board="az01", hs200="no", pcb="AZ05 rev 1"))
+    ok(rep.board_lines() == ["board: AZ05 rev 1", "board: az01 (original) - overlay check: mmc-hs200-1_8v absent on /dwmmc@ff0f0000"],
+       f"the original board: {rep.board_lines()}")
+    rep = D.Report(_report(pcb=None, board="something", hs200="maybe"))
+    ok(rep.board_lines() == ["board: AZ05 rev unknown", "board: unknown - overlay check: unknown"], f"nothing known: {rep.board_lines()}")
+    ok(D.Report(_report(pcb="AZ05 rev 1; rm -rf /")).pcb is None, "a revision line that is not a revision is not shown")
+    rep = D.Report(_report(sound="fail", controls="fail"))
+    ok(rep.state == "partial" and rep.screen and rep.graphics and not rep.sound and not rep.controls, "a partial result")
+    rep = D.Report(fatimg.PLACEHOLDER)
+    ok(rep.state == "timed_out" and rep.collected, "the placeholder: the probe never finished")
+    ok(D.Report(D.report_bytes(fatimg.template())).state == "timed_out", "the untouched template reads as timed out")
+    for junk in (b"", b"hello", os.urandom(512), b"=== az01 Stage 1 first-boot probe v2 ===\nresult screen=pass\n"):
+        ok(D.Report(junk).state == "garbage", f"garbage: {junk[:20]!r}")
+    cut = _report()[:120]                                        # a report cut off inside the result lines
+    ok(D.Report(cut).state == "garbage", "a report cut off before all four results is not a pass")
+    old = (b"=== az01 Stage 1 first-boot probe (collected x) ===\ncrw-rw---- 1 root video 29, 0 Jan 1 00:00 /dev/fb0\n"
+           b"ls: /dev/mali0: No such file or directory\n=== card/seq bounded wait: card=yes seq=no after 5s ===\n")
+    rep = D.Report(old)
+    ok(rep.state == "partial" and rep.screen and not rep.graphics and rep.sound and not rep.controls and rep.board is None,
+       "an older probe's report is still read from its listings")
+    # what a read can hand over: the file, the whole disk, the partition; anything else is refused
+    text = _report()
+    disk = fatimg.template(text)
+    for data, what in ((text, "REPORT.TXT's bytes"), (fatimg.read_report(disk), "the padded file"), (disk, "the whole disk"),
+                       (disk[8 * 512:], "the partition")):
+        ok(D.Report(D.report_bytes(data)).state == "pass", f"report from {what}")
+    for bad in (b"", None, b"\x00" * D.REPORT_SIZE, fatimg.template(b"some other text\n"), os.urandom(2048)):
+        try:
+            D.report_bytes(bad); ok(False, "must be refused")
+        except D.ReportUnreadable as e:
+            ok("wasn't the diagnostic report" in str(e), "a disk without the report header is refused, not parsed")
+
+
+def test_only_one_new_usb_removable_disk_of_the_exact_size_and_label_qualifies():
+    ok(D._qualifies(_disk()), "the report disk qualifies")
+    ok(D._qualifies(_disk(volumes=[])), "also before the system has read its label (the header is checked on the read)")
+    for over, why in (({"usb": False}, "not on USB"), ({"removable": False}, "not removable"), ({"external": False}, "internal"),
+                      ({"size": D.REPORT_SIZE + 512}, "one sector too large"), ({"size": None}, "size unknown"), ({"size": "1048576"}, "size not a number"),
+                      ({"volumes": [{"label": "NO NAME", "mount": None, "dev": "x"}]}, "another label")):
+        ok(not D._qualifies(_disk(**over)), f"refused: {why}")
+
+    class Seq:
+        def __init__(self, steps): self.steps, self.n = steps, 0
+        def candidates(self):
+            s = self.steps[min(self.n, len(self.steps) - 1)]; self.n += 1
+            return s
+    clock = {"t": 0.0}
+    now = lambda: clock["t"]
+    def sleep(s): clock["t"] += s
+    stick = _disk("/dev/disk4", size=32 * 10**9, vidpid="0781:5581", volumes=[{"label": "My Stick", "mount": "/Volumes/My Stick", "dev": "/dev/disk4s1"}])
+    emmc = _disk("/dev/disk5", size=7818182656, volumes=[])
+    old = _disk("/dev/disk2")                                    # a qualifying disk that was ALREADY there before the flash
+    events = []
+    got = D.poll_for_report(Seq([[old], [old, emmc], [old, emmc, stick], [old, emmc, stick, _disk()]]), {"/dev/disk2"},
+                            deadline=300, now=now, sleep=sleep, events=events)
+    ok(got == "/dev/disk9" and clock["t"] == 3.0, "the one NEW qualifying disk is found; the one from before the flash is ignored")
+    ok([(int(t), w) for t, w, _ in events] == [(1, "appeared"), (2, "appeared"), (3, "appeared")], f"what appeared, and when: {events}")
+    said = " | ".join(d for _, _, d in events)
+    ok("VID:PID 0781:5581" in said and "VID:PID 0763:5017" in said and "My Stick" not in said and "/dev/" not in said and "disk4" not in said,
+       f"disks are described by VID:PID, size and bus only: {said}")
+    # two new disks qualify: that is not "exactly one", so nothing is read
+    clock["t"] = 0.0
+    try:
+        D.poll_for_report(Seq([[_disk("/dev/disk8"), _disk("/dev/disk9")]]), set(), deadline=5, now=now, sleep=sleep)
+        ok(False, "two qualifying disks must not be accepted")
+    except D.NoReport as e:
+        ok(e.waited >= 5, "two candidates: waits, then gives up without reading either")
+    # nothing ever qualifies: NoReport with how long, and what came and went
+    clock["t"] = 0.0; events = []; ticks = []
+    try:
+        D.poll_for_report(Seq([[], [emmc], [emmc], []]), set(), deadline=300, now=now, sleep=sleep, events=events, status=lambda: ticks.append(1))
+        ok(False, "must time out")
+    except D.NoReport as e:
+        ok(isinstance(e, D.ReportUnreadable) and 300 <= e.waited <= 301 and len(ticks) >= 299, f"waited the whole deadline: {e.waited}")
+        ok([(int(t), w) for t, w, _ in e.events] == [(1, "appeared"), (3, "disappeared")] and e.events == events,
+           f"what appeared and disappeared: {e.events}")
+    ok(D.POLL_DEADLINE_S == 300.0, "the deadline is five minutes")
+
+
+class _FakeDisks:
+    """The computer's disks for a flow test: an internal disk always; after the simulated MX5 was
+    flashed, the report disk (if `report` is not None)."""
+    name, elevation_words = "Test", "the system will ask for your password"
+    def __init__(self, dev=None, report=None, mounted=True, extra=()):
+        self.dev, self.report, self.mounted, self.extra = dev, report, mounted, list(extra)
+        self.plain_reads = self.elevated_reads = 0
+    def candidates(self):
+        res = [{"id": "/dev/disk0", "size": 500 * 10**9, "external": False, "usb": False, "removable": False, "vidpid": None, "volumes": []}]
+        if self.dev is None or self.dev.flashed is not None:
+            res += self.extra
+            if self.report is not None:
+                res.append(_disk())
+        return res
+    def vidpid(self, i): return VIDPID
+    def read_report(self, i):
+        self.plain_reads += 1
+        return fatimg.read_report(fatimg.template(self.report)) if self.mounted and i == "/dev/disk9" else None
+    def read_report_elevated(self, i):
+        self.elevated_reads += 1
+        return fatimg.template(self.report)
+
+
+def test_report_is_read_without_administrator_rights_and_elevation_is_asked_once_with_a_reason():
+    d = _FakeDisks(report=_report())
+    asked = []
+    rep = D.read_and_parse(d, "/dev/disk9", elevate=lambda: asked.append(1))
+    ok(rep.state == "pass" and d.plain_reads == 1 and d.elevated_reads == 0 and asked == [], "mounted: an ordinary file read, no prompt")
+    # not mounted yet: wait for the computer to mount it, still no prompt
+    clock = {"t": 0.0}
+    class Late(_FakeDisks):
+        def read_report(self, i):
+            self.mounted = self.plain_reads >= 3
+            return super().read_report(i)
+    d = Late(report=_report())
+    rep = D.read_and_parse(d, "/dev/disk9", elevate=lambda: asked.append(1), wait=20.0, now=lambda: clock["t"],
+                           sleep=lambda s: clock.__setitem__("t", clock["t"] + s))
+    ok(rep.state == "pass" and d.elevated_reads == 0 and asked == [] and clock["t"] == 3.0, "mounted a little later: waited for, no prompt")
+    # never mounted: ONE elevated read, announced first
+    clock["t"] = 0.0
+    d = _FakeDisks(report=_report(sound="fail"), mounted=False)
+    rep = D.read_and_parse(d, "/dev/disk9", elevate=lambda: asked.append(d.elevated_reads), wait=20.0, now=lambda: clock["t"],
+                           sleep=lambda s: clock.__setitem__("t", clock["t"] + s))
+    ok(rep.state == "partial" and d.elevated_reads == 1 and asked == [0], "not mounted: the reason is given BEFORE the one elevated read")
+    ok(clock["t"] >= 20.0 and D.MOUNT_WAIT_S == 20.0, "and only after giving the computer time to mount it")
+    class Wrong(_FakeDisks):
+        def read_report_elevated(self, i):
+            self.elevated_reads += 1; return b"\x00" * D.REPORT_SIZE
+    d = Wrong(report=_report(), mounted=False)
+    try:
+        D.read_and_parse(d, "/dev/disk9"); ok(False, "must be refused")
+    except D.ReportUnreadable:
+        ok(d.elevated_reads == 1, "a disk without the header is refused, and not read a second time")
+
+
+# --------------------------------------------------------------------------- the three providers
+class _Runner:
+    """Stands in for diagnose._run: answers by the command's first words, records every call."""
+    def __init__(self, answers): self.answers, self.calls = answers, []
+    def __call__(self, argv, timeout=30, text=False):
+        self.calls.append(list(argv))
+        for key, val in self.answers:
+            if list(argv[:len(key)]) == list(key):
+                out = val(argv) if callable(val) else val
+                return out.decode("utf-8", "replace") if text and isinstance(out, bytes) else out
+        return "" if text else b""
+
+
+def _mounted_volume(work, text, name="MX5REPORT"):
+    vol = os.path.join(work, name); os.makedirs(vol, exist_ok=True)
+    open(os.path.join(vol, "REPORT.TXT"), "wb").write(fatimg.read_report(fatimg.template(text)))
+    return vol
+
+
+def test_macos_disks():
+    work = tempfile.mkdtemp(prefix="hrtest-mac-")
+    try:
+        vol = _mounted_volume(work, _report())
+        state = {"mount": vol}
+        listing = lambda a: plistlib.dumps({
+            "WholeDisks": ["disk4", "disk9"],
+            "AllDisksAndPartitions": [
+                {"DeviceIdentifier": "disk4", "Size": 32000000000, "Partitions": [{"DeviceIdentifier": "disk4s1", "VolumeName": "My Stick", "MountPoint": "/Volumes/My Stick"}]},
+                {"DeviceIdentifier": "disk9", "Size": 1048576, "Partitions": [dict({"DeviceIdentifier": "disk9s1", "VolumeName": "MX5REPORT"},
+                                                                                    **({"MountPoint": state["mount"]} if state["mount"] else {}))]}]})
+        info = {"disk4": {"Size": 32000000000, "Internal": False, "BusProtocol": "USB", "RemovableMediaOrExternal": True},
+                "disk9": {"Size": 1048576, "Internal": False, "BusProtocol": "USB", "RemovableMediaOrExternal": True},
+                "disk9s1": {"MountPoint": vol}}
+        ioreg = plistlib.dumps([{"idVendor": 0x0781, "idProduct": 0x5581, "USB Serial Number": "4C530001230412345678", "IORegistryEntryChildren": [
+                                    {"IORegistryEntryChildren": [{"BSD Name": "disk4"}]}]},
+                                {"idVendor": 0x0763, "idProduct": 0x5017, "USB Serial Number": "HR0123456789", "IORegistryEntryChildren": [
+                                    {"IORegistryEntryChildren": [{"BSD Name": "disk5"}, {"BSD Name": "disk9"}]}]}])
+        run = _Runner([(("diskutil", "list"), listing), (("diskutil", "info"), lambda a: plistlib.dumps(info.get(a[-1].replace("/dev/", ""), {}))),
+                       (("ioreg",), ioreg), (("diskutil", "mount"), lambda a: state.__setitem__("mount", vol) or b"")])
+        m = D.MacDisks(run=run)
+        c = {x["id"]: x for x in m.candidates()}
+        ok(set(c) == {"/dev/disk4", "/dev/disk9"}, f"both external disks are listed: {set(c)}")
+        ok(D._qualifies(c["/dev/disk9"]) and not D._qualifies(c["/dev/disk4"]), "only the 1 MiB MX5REPORT disk qualifies")
+        ok(c["/dev/disk9"]["vidpid"] == "0763:5017" and c["/dev/disk4"]["vidpid"] == "0781:5581", "VID:PID from the IORegistry")
+        ok("HR0123456789" not in json.dumps(c) and "4C53" not in json.dumps(c) and "serial" not in D.describe_disk(c["/dev/disk9"]).lower(),
+           "no serial number is carried along")
+        ok(D.Report(D.report_bytes(m.read_report("/dev/disk9"))).state == "pass", "the mounted volume is read as a file")
+        ok(not any(a[0] in ("sudo", "osascript") for a in run.calls), "with no administrator prompt")
+        ok(m.read_report("/dev/disk4") is None, "a disk that is not the report disk gives nothing")
+        # not mounted: diskutil mounts it read-only (no admin), then it is read
+        state["mount"] = None; del run.calls[:]
+        ok(D.Report(D.report_bytes(m.read_report("/dev/disk9"))).state == "pass", "not mounted yet: mounted read-only, then read")
+        ok(["diskutil", "mount", "readOnly", "/dev/disk9s1"] in run.calls and not any(a[0] in ("sudo", "osascript") for a in run.calls),
+           "by diskutil, which needs no administrator rights")
+        # the fallback: one raw read, in the terminal with sudo, in the app with the Mac's own prompt
+        img = fatimg.template(_report())
+        run = _Runner([(("sudo", "dd"), img)])
+        ok(D.MacDisks(run=run).read_report_elevated("/dev/disk9") == img and run.calls == [["sudo", "dd", "if=/dev/rdisk9", "bs=1m", "count=1"]],
+           f"terminal fallback: one sudo dd of the first 1 MiB: {run.calls}")
+        def osa(argv):
+            script = argv[-1]
+            open(re.findall(r'quoted form of "([^"]+)"', script)[0], "wb").write(img)
+            return b""
+        run = _Runner([(("osascript",), osa)])
+        ok(D.MacDisks(gui=True, run=run).read_report_elevated("/dev/disk9") == img, "app fallback: read through the administrator prompt")
+        script = run.calls[0][-1]
+        ok(len(run.calls) == 1 and "with administrator privileges" in script and "if=/dev/rdisk9" in script and "count=1" in script
+           and "one read; nothing is written" in script, f"one prompt, which says why: {script}")
+        for bad in ("/dev/disk9; rm -rf /", "/dev/disk9s1", "disk9", "/dev/sda", ""):
+            run = _Runner([])
+            ok(D.MacDisks(gui=True, run=run).read_report_elevated(bad) == b"" and run.calls == [], f"an odd disk name is never run elevated: {bad!r}")
+        ok(D.MacDisks(run=_Runner([])).candidates() == [], "diskutil says nothing: no disks, no error")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_linux_disks():
+    work = tempfile.mkdtemp(prefix="hrtest-linux-")
+    try:
+        vol = _mounted_volume(work, _report(sound="fail"))
+        sysfs = os.path.join(work, "sys")
+        usbdev = os.path.join(sysfs, "devices/pci0000:00/usb1/1-2")
+        blk = os.path.join(usbdev, "1-2:1.0/host6/target6:0:0/6:0:0:1")
+        os.makedirs(os.path.join(blk, "block/sdz")); os.makedirs(os.path.join(sysfs, "block/sdz"))
+        os.symlink(blk, os.path.join(sysfs, "block/sdz/device")) if os.name != "nt" else None
+        open(os.path.join(usbdev, "idVendor"), "w").write("0763\n"); open(os.path.join(usbdev, "idProduct"), "w").write("5017\n")
+        open(os.path.join(usbdev, "serial"), "w").write("HR0123456789\n")
+        state = {"mount": vol}
+        def lsblk(argv):
+            return json.dumps({"blockdevices": [
+                {"name": "nvme0n1", "size": "512110190592", "tran": "nvme", "rm": False, "ro": False, "type": "disk", "label": None, "mountpoint": None,
+                 "children": [{"name": "nvme0n1p2", "size": "511000000000", "type": "part", "label": None, "mountpoint": "/"}]},
+                {"name": "sdy", "size": 7818182656, "tran": "usb", "rm": True, "ro": True, "type": "disk", "label": None, "mountpoint": None},
+                {"name": "sdz", "size": 1048576, "tran": "usb", "rm": True, "ro": True, "type": "disk", "label": None, "mountpoint": None,
+                 "children": [{"name": "sdz1", "size": 1044480, "type": "part", "label": "MX5REPORT", "mountpoint": state["mount"]}]},
+                {"name": "loop0", "size": 1048576, "tran": None, "rm": False, "ro": True, "type": "loop", "label": None, "mountpoint": None}]}).encode()
+        run = _Runner([(("lsblk",), lsblk)])
+        l = D.LinuxDisks(run=run, sysfs=sysfs)
+        c = {x["id"]: x for x in l.candidates()}
+        ok(set(c) == {"/dev/nvme0n1", "/dev/sdy", "/dev/sdz"}, f"disks only: {set(c)}")
+        ok([i for i in c if D._qualifies(c[i])] == ["/dev/sdz"], "only the 1 MiB USB disk labelled MX5REPORT qualifies")
+        if os.name != "nt":
+            ok(c["/dev/sdz"]["vidpid"] == "0763:5017" and c["/dev/sdy"]["vidpid"] is None, f"VID:PID from sysfs: {c['/dev/sdz']['vidpid']}")
+        ok("HR0123456789" not in json.dumps(c), "the serial next to it in sysfs is not read")
+        ok(D.Report(D.report_bytes(l.read_report("/dev/sdz"))).state == "partial", "a desktop mounted it: read as a file")
+        ok(all(a[0] == "lsblk" for a in run.calls), "nothing but lsblk was run")
+        # not mounted, and the disk itself may not be read by this user: udisks mounts it (no password on a desktop)
+        state["mount"] = None
+        run = _Runner([(("lsblk",), lsblk), (("udisksctl", "mount", "-b", "/dev/sdz1"), f"Mounted /dev/sdz1 at {vol}\n".encode())])
+        l = D.LinuxDisks(run=run, sysfs=sysfs)
+        if not os.path.exists("/dev/sdz"):
+            ok(D.Report(D.report_bytes(l.read_report("/dev/sdz"))).state == "partial", "not mounted: udisks mounts it read-only, then it is read")
+            u = [a for a in run.calls if a[0] == "udisksctl"]
+            ok(u == [["udisksctl", "mount", "-b", "/dev/sdz1", "-o", "ro", "--no-user-interaction"]], f"read-only, and never asking: {u}")
+            ok(D.LinuxDisks(run=_Runner([(("lsblk",), lsblk)]), sysfs=sysfs).read_report("/dev/sdz") is None, "no udisks: nothing, without elevation")
+        img = fatimg.template(_report())
+        for gui, tool in ((False, "sudo"), (True, "pkexec")):
+            run = _Runner([((tool, "dd"), img)])
+            ok(D.LinuxDisks(gui=gui, run=run).read_report_elevated("/dev/sdz") == img and run.calls == [[tool, "dd", "if=/dev/sdz", "bs=1M", "count=1"]],
+               f"the fallback {'in the app' if gui else 'in a terminal'}: one {tool} dd of the first 1 MiB")
+        for bad in ("/dev/sdz; reboot", "/dev/disk/by-id/x", "sdz", "/dev/../etc/shadow", ""):
+            run = _Runner([])
+            ok(D.LinuxDisks(run=run).read_report_elevated(bad) == b"" and run.calls == [], f"an odd disk name is never run elevated: {bad!r}")
+        ok(D.LinuxDisks(run=_Runner([(("lsblk",), b"not json")])).candidates() == [], "lsblk output that cannot be read: no disks, no error")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_windows_disks():
+    work = tempfile.mkdtemp(prefix="hrtest-win-")
+    saved = D._windows_run_elevated
+    try:
+        # a volume with no drive letter is read by its volume path; here that path is a folder
+        vol = os.path.join(work, "Volume{1234}")
+        if os.name == "nt":
+            _mounted_volume(work, _report(), name="Volume{1234}")
+        else:                                                   # the provider joins with a back slash, as Windows needs
+            open(vol + "\\REPORT.TXT", "wb").write(fatimg.read_report(fatimg.template(_report())))
+        disks = [
+            {"number": 0, "size": "512110190592", "bus": "NVMe", "readonly": False, "boot": True, "system": True, "vidpid": "",
+             "volumes": [{"label": "Windows", "fs": "NTFS", "letter": "C", "path": "\\\\?\\Volume{aaaa}\\"}]},
+            {"number": 1, "size": "32000000000", "bus": "USB", "readonly": False, "boot": False, "system": False, "vidpid": "0781:5581",
+             "volumes": {"label": "My Stick", "fs": "exFAT", "letter": "E", "path": "\\\\?\\Volume{bbbb}\\"}},      # one volume: PowerShell 5 unwraps the list
+            {"number": 2, "size": "7818182656", "bus": "USB", "readonly": True, "boot": False, "system": False, "vidpid": "0763:5017", "volumes": []},
+            {"number": 3, "size": "1048576", "bus": "USB", "readonly": True, "boot": False, "system": False, "vidpid": "0763:5017",
+             "volumes": [{"label": "MX5REPORT", "fs": "FAT", "letter": "", "path": vol}]},
+            {"number": 4, "size": "1048576", "bus": "SATA", "readonly": True, "boot": False, "system": False, "vidpid": "", "volumes": []},
+            {"number": 5, "size": "1048576", "bus": "USB", "readonly": False, "boot": False, "system": True, "vidpid": "", "volumes": []},
+        ]
+        run = _Runner([(("powershell.exe",), lambda a: json.dumps(disks).encode())])
+        w = D.WindowsDisks(run=run)
+        c = {x["id"]: x for x in w.candidates()}
+        ok(set(c) == {f"\\\\.\\PhysicalDrive{n}" for n in range(6)}, f"every disk is listed: {sorted(c)}")
+        ok([i for i in c if D._qualifies(c[i])] == ["\\\\.\\PhysicalDrive3"],
+           "only the 1 MiB USB disk labelled MX5REPORT qualifies (not the SATA one, not a system disk)")
+        ok(c["\\\\.\\PhysicalDrive3"]["vidpid"] == "0763:5017" and c["\\\\.\\PhysicalDrive1"]["volumes"][0]["mount"] == "E:\\", "VID:PID and drive letters")
+        ps = run.calls[0]
+        ok(ps[:5] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"] and "Get-Disk" in ps[-1]
+           and "RunAs" not in ps[-1] and "Set-" not in ps[-1] and "Format" not in ps[-1] and "Clear-" not in ps[-1] and "Initialize" not in ps[-1],
+           "one PowerShell listing, without administrator rights, that changes nothing")
+        ok("VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})" in D._WINDOWS_DISKS_PS and "vidpid = $vp" in D._WINDOWS_DISKS_PS and "$par" not in
+           D._WINDOWS_DISKS_PS.split("$out +=")[1], "only VID:PID leaves PowerShell, never the device's instance ID")
+        ok(D.Report(D.report_bytes(w.read_report("\\\\.\\PhysicalDrive3"))).state == "pass", "the volume is read as a file, by its volume path")
+        ok(w.read_report("\\\\.\\PhysicalDrive2") is None and w.read_report("\\\\.\\PhysicalDrive1") is None, "other disks give nothing")
+        one = D.WindowsDisks(run=_Runner([(("powershell.exe",), json.dumps(disks[3]).encode())])).candidates()
+        ok(len(one) == 1 and D._qualifies(one[0]), "a single disk (PowerShell 5 unwraps the list) is still read")
+        ok(D.WindowsDisks(run=_Runner([(("powershell.exe",), b"Get-Disk : not recognized")])).candidates() == [], "unreadable output: no disks, no error")
+        # the fallback: this same program, started once through Windows' own prompt, for one read
+        img = fatimg.template(_report())
+        started = []
+        def fake_elevated(argv, timeout_ms=300000):
+            started.append(list(argv)); open(argv[-1], "wb").write(img); return True
+        D._windows_run_elevated = fake_elevated
+        ok(w.read_report_elevated("\\\\.\\PhysicalDrive3") == img and len(started) == 1, "one elevated start")
+        ok(started[0][:-1] == D._self_command() + ["read-report-disk", "\\\\.\\PhysicalDrive3"] and not os.path.exists(started[0][-1]),
+           f"of this program's own read-report-disk, and its temp file is removed: {started[0][:-1]}")
+        for bad in ("\\\\.\\PhysicalDrive3 & format c:", "\\\\.\\C:", "C:\\", "PhysicalDrive3", ""):
+            n = len(started)
+            ok(w.read_report_elevated(bad) == b"" and len(started) == n, f"an odd disk name is never run elevated: {bad!r}")
+        ok("Do you want to allow" in w.elevation_words, "the words say which Windows prompt to expect")
+    finally:
+        D._windows_run_elevated = saved
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_the_one_elevated_command_reads_one_mebibyte_of_a_report_disk_and_nothing_else():
+    work = tempfile.mkdtemp(prefix="hrtest-rrd-")
+    real_open = open
+    try:
+        good = os.path.join(work, "good.bin"); real_open(good, "wb").write(fatimg.template(_report()) + b"MORE" * 1000)
+        other = os.path.join(work, "other.bin"); real_open(other, "wb").write(os.urandom(2 * 1048576))
+        opened = []
+        def fake_open(path, mode="r", *a, **k):
+            if isinstance(path, str) and path.startswith("\\\\.\\PhysicalDrive"):
+                opened.append((path, mode))
+                path = {"7": good, "8": other}.get(path[-1], os.path.join(work, "missing"))
+            return real_open(path, mode, *a, **k)
+        D.open = fake_open
+        out = os.path.join(work, "out.bin")
+        ok(D.read_report_disk(["\\\\.\\PhysicalDrive7", out]) == 0 and real_open(out, "rb").read() == fatimg.template(_report()),
+           "the report disk: exactly its first 1 MiB is copied")
+        ok(opened == [("\\\\.\\PhysicalDrive7", "rb")], f"opened read-only: {opened}")
+        out2 = os.path.join(work, "out2.bin")
+        ok(D.read_report_disk(["\\\\.\\PhysicalDrive8", out2]) == 1 and not os.path.exists(out2), "any other disk: nothing is kept")
+        ok(D.read_report_disk(["\\\\.\\PhysicalDrive9", out2]) == 1 and not os.path.exists(out2), "a disk that cannot be opened: an error code, no file")
+        n = len(opened)
+        for bad in (["C:\\Users\\x\\file", out2], ["\\\\.\\PhysicalDrive7\\..\\x", out2], ["/dev/sda", out2], ["\\\\.\\PhysicalDrive7"], [],
+                    ["\\\\.\\PhysicalDrive7", out2, "extra"]):
+            ok(D.read_report_disk(bad) == 2 and len(opened) == n and not os.path.exists(out2), f"refused without opening anything: {bad}")
+        from hrpatch import cli
+        ok(cli.main(["read-report-disk", "/dev/sda", out2]) == 2, "reachable from the command line, with the same rules")
+    finally:
+        if "open" in D.__dict__:
+            del D.open
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- the whole flow
+class _Home:
+    def __init__(self, *homes): self.homes = homes
+    def __enter__(self):
+        self.saved = S._default; S._default = S.Sanitizer(homes=list(self.homes))
+    def __exit__(self, *exc):
+        S._default = self.saved
+
+
+class _Flow:
+    """with _Flow() as f: the check as the app (or a terminal) runs it, with test_desktop's simulated
+    MX5 over the libusb route. Stood in for: the two HeadRush files, the long builds (the smoke test
+    and the build tests do those for real) and the computer's disks. The tools check, the wait for
+    the MX5, the unlock-code read, FLASH and the flash gates stay real."""
+    NAMES = ("_get_both_installers", "_get_installer", "_build_or_reuse", "_check_free_space", "_stock_reference", "_stock_image_for")
+    def __enter__(self):
+        self.route = TD._LibusbRoute(); self.work = self.route.__enter__()
+        self.saved = {k: getattr(A, k) for k in self.NAMES}
+        self.saved_d = (D._default_disks, D.POLL_DEADLINE_S, D.MOUNT_WAIT_S)
+        w = self.work
+        self.img = os.path.join(w, "diag.img.rootfs.img"); TD._small_ext4(self.img)
+        self.live = os.path.join(w, "live.img.rootfs.img"); TD._small_ext4(self.live, blocks="3072")
+        self.stock = os.path.join(w, "stock.img"); TD._small_ext4(self.stock, blocks="4096")
+        mx5file = os.path.join(w, "mx5.bin"); open(mx5file, "wb").write(b"pad" + TD._TEST_UNLOCK + b"pad")
+        flexfile = os.path.join(w, "flex.bin"); open(flexfile, "wb").write(b"flex")
+        self.built = []
+        def build(ui, flex, mx5, bd, mode):
+            self.built.append(mode)
+            p = self.img if mode == "diag" else self.live
+            return p, R.sha256_file(p), os.path.getsize(p)
+        A._check_free_space = lambda *a, **k: None
+        A._get_both_installers = lambda ui: (flexfile, mx5file)
+        A._get_installer = lambda ui, want, prompt: (mx5file, None)
+        A._build_or_reuse = build
+        A._stock_reference = lambda ui, mx5: (R.sha256_file(self.stock), os.path.getsize(self.stock))
+        A._stock_image_for = lambda mx5, bd: self.stock
+        D.MOUNT_WAIT_S = 0.0
+        self.reports = os.path.join(w, "Desktop"); os.makedirs(self.reports)
+        return self
+    def __exit__(self, *exc):
+        for k, v in self.saved.items(): setattr(A, k, v)
+        D._default_disks, D.POLL_DEADLINE_S, D.MOUNT_WAIT_S = self.saved_d
+        return self.route.__exit__(*exc)
+
+    def run(self, answers, *, report=_report(), mounted=True, in_app=True, deadline=300.0, extra=(), dev=None, disks=None):
+        self.dev = dev or TD.FakeMX5(); TD._FakeUsb.plugged = [self.dev]
+        self.disks = disks or _FakeDisks(self.dev, report, mounted, extra)
+        D._default_disks = lambda gui=False: self.disks
+        D.POLL_DEADLINE_S = deadline
+        del self.built[:]
+        bdir = os.path.join(self.work, "build"); args = ["--build-dir", bdir, "--report-dir", self.reports]
+        for n in os.listdir(self.reports): os.unlink(os.path.join(self.reports, n))
+        if in_app:
+            rc, ev = TD._run_app_flow(A.diagnose, args, answers)
+            text = "\n".join(e.get("text", "") for e in ev if e["event"] in ("say", "prompt"))
+        else:
+            import test_roundtrip as T
+            out = io.StringIO(); ev = []
+            sys.stdin = T._FakeIn("".join(a + "\n" for a in answers)); sys.stdout = out
+            try: rc = A.diagnose(args)
+            finally: sys.stdout = sys.__stdout__; sys.stdin = sys.__stdin__
+            text = out.getvalue()
+        logs = os.path.join(bdir, "logs")
+        self.log = open(os.path.join(logs, sorted(os.listdir(logs))[-1]), encoding="utf-8").read()
+        return rc, ev, text
+
+    def saved_reports(self):
+        return [os.path.join(self.reports, n) for n in sorted(os.listdir(self.reports))]
+
+
+def _prompts(ev):
+    return [e for e in ev if e["event"] == "prompt"]
+
+def _sequence(ev):
+    """The screen sequence, reduced to what the window acts on."""
+    seq = []
+    for e in ev:
+        if e["event"] == "prompt":
+            seq.append(("prompt", e.get("kind"), tuple(e.get("accept") or ()) or e.get("word")))
+        elif e["event"] == "critical":
+            seq.append(("critical", e["on"]))
+        elif e["event"] in ("hello", "file"):
+            seq.append((e["event"],))
+    return seq
+
+
+def test_app_check_that_passes_then_save_and_go_back():
+    """The JSON-lines sequence of the whole new flow in the app."""
+    with _Flow() as f, _Home(r"C:\Users\Some One"):
+        personal = ("\n=== kernel command line (serials masked) ===\nconsole=ttyS2 androidboot.serialno=HR0123456789\n"
+                    "loaded from C:\\Users\\Some One\\AppData\\x and USB\\VID_046D&PID_08E5\\5A3B2C1D\n")
+        rc, ev, text = f.run(["FLASH", D.SAVE_WORD, D.RESTORE_WORD, "FLASH"], report=_report(extra=personal))
+        ok(rc == 0, "the check, a save and the way back all finish:\n" + text[-2500:])
+        ok(_sequence(ev) == [
+            ("hello",),
+            ("prompt", "exact", "FLASH"), ("critical", True), ("critical", False),
+            ("prompt", "word", (D.INSTALL_WORD, D.RESTORE_WORD, D.SAVE_WORD)),
+            ("file",),
+            ("prompt", "word", (D.INSTALL_WORD, D.RESTORE_WORD)),
+            ("prompt", "exact", "FLASH"), ("critical", True)], f"the screen sequence: {_sequence(ev)}")
+        ok(ev[0]["flow"] == "diagnose", "hello names the flow")
+        ok(f.built == ["diag"], f"only the check system was built: {f.built}")
+        ok(f.dev.verbs().count("flash") == 2 and f.dev.flashed == ("rootfs", open(f.stock, "rb").read()),
+           "two writes, each to rootfs only: the check system, then the original firmware")
+        ok(f.disks.plain_reads == 1 and f.disks.elevated_reads == 0 and "administrator" not in text, "the report was read with no administrator prompt")
+        # what the screen said, in order
+        want = ["Check your HeadRush MX5", "1 of 3 - Your HeadRush updaters", "2 of 3 - Building the check system", "3 of 3 - Run the check",
+                "Type FLASH to run the check: ", "The MX5 is running the check and will stay on its loading screen.",
+                "This can take up to five minutes. Keep it plugged in.", "Reading the report ... done", "Results:",
+                "Screen    OK", "Graphics  OK", "Sound     OK", "Controls  OK",
+                "board: AZ05B rev 2", "board: az01b (revised) - overlay check: mmc-hs200-1_8v present on /dwmmc@ff0f0000",
+                "internal storage running as: 9 (mmc HS200)",
+                "Everything the MX5 needs for Flex Prime is there. You're good to install.", "What next? ", "Report saved.",
+                "with your user name and any serial numbers removed", "What next? ", "Put the MX5 back into update mode:",
+                "Type FLASH to restore: ", "Finished! Your MX5 is restarting with the original firmware."]
+        at = 0
+        for w in want:
+            i = text.find(w, at)
+            ok(i >= 0, f"the screen says, in this order: {w!r}\n" + text[at:at + 1200])
+            at = i + len(w)
+        ok(TD._terminal_words_in(ev) == [], f"no terminal-only wording: {TD._terminal_words_in(ev)}")
+        ok(TD._TEST_UNLOCK.decode() not in json.dumps(ev), "the unlock code never appears on the wire")
+        ok("format" not in text.lower() or "click Cancel" in text, "no talk of formatting except the Windows pop-up advice")
+        # the saved file: the sanitized report plus the log, and the app is told where it is
+        files = f.saved_reports()
+        fe = [e for e in ev if e["event"] == "file"]
+        ok(len(files) == 1 and re.fullmatch(r"MX5-flex check report \d{4}-\d\d-\d\d \d{6}\.txt", os.path.basename(files[0])), f"one report file: {files}")
+        ok(fe == [{"v": 1, "event": "file", "path": files[0], "what": "report"}], f"the file event carries its real path, for the window to reveal: {fe}")
+        ok(os.path.basename(files[0]) in text, "and the screen says where it is")
+        saved = open(files[0], encoding="utf-8").read()
+        ok(saved.startswith("MX5-flex check report\n") and "Result: pass" in saved and "  board: AZ05B rev 2" in saved
+           and "  board: az01b (revised) - overlay check: mmc-hs200-1_8v present" in saved, "it opens with the summary")
+        ok("=== the MX5's report ===" in saved and "result screen=pass" in saved and "=== the log of this run ===" in saved
+           and "$ fastboot" in saved and "report wait:" in saved, "then the MX5's report and the log of this run")
+        for where, t in (("the saved file", saved), ("the log", f.log), ("the screen", text)):
+            ok("HR0123456789" not in t and "Some One" not in t and "5A3B2C1D" not in t and TD._TEST_UNLOCK.decode() not in t,
+               f"{where}: no serial, no user name, no other device's ID")
+        ok("androidboot.serialno=<id>" in saved and "%USERPROFILE%\\AppData\\x" in saved and "USB\\VID_046D&PID_08E5\\<id>" in saved,
+           "the report went through the sanitizer (VID and PID kept)")
+        ok("=== diagnostic report ===" in f.log and "androidboot.serialno=<id>" in f.log, "the report in the log did too")
+        ok(re.search(r"report wait: \d+ s of at most 300 s; 1 disk change\(s\)", f.log) and "appeared: USB disk, VID:PID 0763:5017, 1048576 bytes" in f.log,
+           "the log holds how long the wait was and which disk appeared, by VID:PID")
+
+
+def test_app_check_that_passes_then_install():
+    with _Flow() as f:
+        rc, ev, text = f.run(["FLASH", D.INSTALL_WORD, "FLASH"])
+        ok(rc == 0 and f.built == ["diag", "live"], f"Install Flex Prime builds the firmware and installs it: {f.built}\n" + text[-800:])
+        ok(f.dev.verbs().count("flash") == 2 and f.dev.flashed == ("rootfs", open(f.live, "rb").read()), "the second write is the Flex Prime firmware")
+        ok("Type FLASH to install: " in text and "Finished! Your MX5 is restarting into Flex Prime." in text
+           and "To go back to the original firmware, choose Revert." in text, "the install's own ending")
+        ok(text.index("Put the MX5 back into update mode:") > text.index("What next? "), "update mode is asked for after the choice")
+        # not FLASH at the second prompt: nothing more is written, and the user is told where the MX5 is
+        rc, ev, text = f.run(["FLASH", D.RESTORE_WORD, "flash"])
+        ok(rc == 1 and f.dev.verbs().count("flash") == 1, "not FLASH: no second write")
+        ok("That wasn't FLASH, so nothing was restored." in text and "Your MX5 is still on the temporary check system." in text
+           and "Choose Revert to go back to the original firmware," in text, "and the MX5 is not left there without saying how to leave")
+        # not FLASH at the first prompt: nothing at all
+        rc, ev, text = f.run(["nope"])
+        ok(rc == 1 and f.dev.flashed is None and "oem" not in f.dev.verbs() and "nothing was changed" in text
+           and "Choose Check my MX5 first again" in text and "still on the temporary" not in text, "the first FLASH prompt is exact")
+
+
+def test_app_check_that_fails_a_part_never_offers_the_install():
+    with _Flow() as f:
+        rc, ev, text = f.run(["FLASH", D.RESTORE_WORD, "FLASH"], report=_report(sound="fail", controls="fail", board="az01", hs200="no", pcb="AZ05 rev 1"))
+        ok(rc == 0, "ends with the original firmware back:\n" + text[-800:])
+        nxt = [p for p in _prompts(ev) if p.get("kind") == "word"]
+        ok([p["accept"] for p in nxt] == [[D.RESTORE_WORD, D.SAVE_WORD]], f"only Go back and Save are offered: {[p['accept'] for p in nxt]}")
+        ok("Sound     not found" in text and "Controls  not found" in text and "Screen    OK" in text, "pass/fail for each part")
+        ok("board: AZ05 rev 1" in text and "board: az01 (original) - overlay check: mmc-hs200-1_8v absent on /dwmmc@ff0f0000" in text, "the board lines")
+        ok("Flex Prime did not find this MX5's sound and controls, so it would not work properly on it." in text
+           and "Please save the report and share it, then go back to the original firmware." in text, "a plain-language verdict")
+        ok("good to install" not in text and D.INSTALL_WORD not in text, "Install Flex Prime is not mentioned")
+        ok(f.built == ["diag"], "nothing else was built")
+        # the placeholder came back (the probe never finished): not shown as four failures
+        rc, ev, text = f.run(["FLASH", D.RESTORE_WORD, "FLASH"], report=fatimg.PLACEHOLDER)
+        ok("The check didn't finish in time, so I can't tell you the results yet." in text and "not found" not in text and "Results:" not in text,
+           "a timed-out report is said to be that")
+        ok([p["accept"] for p in _prompts(ev) if p.get("kind") == "word"] == [[D.RESTORE_WORD, D.SAVE_WORD]], "and the install is not offered")
+        # a disk that qualified but does not hold the report
+        class Bad(_FakeDisks):
+            def read_report(self, i): return b"\x00" * 4096
+        dev = TD.FakeMX5()
+        rc, ev, text = f.run(["FLASH", D.RESTORE_WORD, "FLASH"], dev=dev, disks=Bad(dev, _report()))
+        ok(rc == 0 and "A report disk appeared, but I couldn't read the report from it." in text and "Results:" not in text
+           and [p["accept"] for p in _prompts(ev) if p.get("kind") == "word"] == [[D.RESTORE_WORD, D.SAVE_WORD]],
+           "a disk without the header is never shown as a result")
+
+
+def test_no_report_is_a_result_and_goes_straight_to_revert():
+    with _Flow() as f:
+        emmc = _disk("/dev/disk5", size=7818182656, volumes=[])
+        rc, ev, text = f.run(["FLASH", D.SAVE_WORD, D.RESTORE_WORD, "FLASH"], report=None, deadline=0.0, extra=[emmc])
+        ok(rc == 0, "the flow still ends with the original firmware back:\n" + text[-1500:])
+        ok("Your MX5 didn't start the Flex Prime system far enough to report: this points at the start-up core (kernel) or the hardware "
+           "description, not the app." in " ".join(text.split()), "the sentence, word for word")
+        ok("No report came back." in text and "That is a result too" in text and "The next step is to put the original firmware back." in text
+           and "Your MX5 is not damaged" in text, "said as a result, with the next step")
+        ok(_sequence(ev) == [("hello",), ("prompt", "exact", "FLASH"), ("critical", True), ("critical", False),
+                             ("prompt", "word", (D.RESTORE_WORD, D.SAVE_WORD)), ("file",), ("prompt", "word", (D.RESTORE_WORD,)),
+                             ("prompt", "exact", "FLASH"), ("critical", True)], f"straight to Go back (and Save): {_sequence(ev)}")
+        ok(f.disks.plain_reads == 0 and f.disks.elevated_reads == 0, "no disk was read")
+        ok(re.search(r"report wait: \d+ s of at most 0 s; 1 disk change\(s\) since the flash \(VID:PID only, no names or serials\):", f.log)
+           and re.search(r"\+\d+ s  appeared: USB disk, VID:PID 0763:5017, 7818182656 bytes, read-only/removable", f.log),
+           "the log holds how long it waited and which disks appeared, by VID:PID only:\n" + f.log[-600:])
+        ok("/dev/disk5" not in f.log, "no disk name in the log")
+        saved = open(f.saved_reports()[0], encoding="utf-8").read()
+        ok("Result: NO REPORT came back from the MX5." in saved and "start-up core (kernel)" in saved and "report wait:" in saved,
+           "the saved file says so and carries the log")
+        ok(f.dev.flashed == ("rootfs", open(f.stock, "rb").read()), "and the original firmware went back")
+        # no disks at all during the wait
+        rc, ev, text = f.run(["FLASH", D.RESTORE_WORD, "FLASH"], report=None, deadline=0.0)
+        ok(rc == 0 and "(no disk appeared or disappeared)" in f.log, "nothing appeared: the log says that")
+
+
+def test_stopping_after_the_check_was_written_says_to_revert():
+    with _Flow() as f:
+        # the app's Stop (the answers end) at "What next?"
+        rc, ev, text = f.run(["FLASH"])
+        ok(rc == 1 and f.dev.verbs().count("flash") == 1, "stopped after the one write")
+        ok("Stopped." in text and "Your MX5 is still on the temporary check system." in text
+           and "Choose Revert to go back to the original firmware," in text and "or Upgrade to install Flex Prime." in text,
+           "a Stop after the write says where the MX5 is and how to leave:\n" + text[-600:])
+        ok("Nothing was changed on your MX5" not in text, "and never says nothing was changed")
+        ok({"v": 1, "event": "critical", "on": False} in ev, "the window was told the write is over, so Stop and Quit work during the wait")
+        # the write itself fails: the usual words for a failed write, plus where the MX5 may be
+        rc, ev, text = f.run(["FLASH"], dev=TD.FakeMX5(fail_flash=True))
+        ok(rc == 1 and "may be incomplete" in text and "Results:" not in text and "Finished!" not in text, "a failed write is never a result")
+        ok(TD._terminal_words_in(ev) == [], f"app wording: {TD._terminal_words_in(ev)}")
+        # something unexpected while reading: the truth about the MX5, not "nothing was changed"
+        class Boom(_FakeDisks):
+            def read_report(self, i): raise OSError("made to fail")
+        dev = TD.FakeMX5()
+        rc, ev, text = f.run(["FLASH"], dev=dev, disks=Boom(dev, _report()))
+        ok(rc == 1 and "something went wrong and I stopped" in text and "Your MX5 is still on the temporary check system." in text,
+           "an unexpected error after the write says where the MX5 is")
+        ok("made to fail" in f.log, "and the details are in the log")
+
+
+def test_elevation_in_the_flow_is_asked_once_and_says_why():
+    with _Flow() as f:
+        rc, ev, text = f.run(["FLASH", D.RESTORE_WORD, "FLASH"], mounted=False)
+        ok(rc == 0 and f.disks.elevated_reads == 1, "one elevated read")
+        flat = " ".join(text.split())
+        ok("This computer didn't open the report disk by itself, so reading the report needs administrator rights, once, for this one read. "
+           "Nothing is written (the system will ask for your password)." in flat, "the reason, before the prompt")
+        ok(text.index("needs administrator rights") < text.index("Reading the report ... done") and "Results:" in text, "then the results as usual")
+
+
+def test_terminal_check_keeps_working():
+    with _Flow() as f:
+        rc, ev, text = f.run(["FLASH", "save", "restore", "FLASH"], in_app=False)
+        ok(rc == 0 and f.dev.verbs().count("flash") == 2, "check, save, restore in a terminal:\n" + text[-800:])
+        ok("Diagnose your HeadRush MX5" in text and "2 of 3 - Building the diagnostic image" in text, "the terminal's own wording")
+        ok("What next? [install/restore/save/quit]" in text and "What next? [install/restore/quit]" in text, "save is offered once")
+        ok("board: AZ05B rev 2" in text and "Report saved." in text and len(f.saved_reports()) == 1, "results and the saved file")
+        rc, ev, text = f.run(["FLASH", "quit"], in_app=False, report=_report(screen="fail"))
+        ok(rc == 0 and "What next? [restore/save/quit]" in text and "Screen    not found" in text, "a failed part: no install offered")
+        ok("Your MX5 is on the temporary diagnostic image." in text and "./mx5-flex restore (to go back to stock)" in text,
+           "quitting says the MX5 is on the check system and how to leave it")
+        rc, ev, text = f.run(["FLASH", "restore", "FLASH"], in_app=False, report=None, deadline=0.0)
+        ok(rc == 0 and "No report came back." in text and "What next? [restore/save/quit]" in text and 'use "save" below' in text,
+           "no report in a terminal: the same result, the same way out")
+
+
+def test_screen_copy_is_plain_and_says_what_to_click():
+    from hrpatch import hostos
+    saved = (hostos.IS_WINDOWS, sys.platform)
+    ui = A.UI(); app_ui = J.JsonUI(flow="diagnose", stdin=io.StringIO(""), stdout=io.StringIO())
+    try:
+        hostos.IS_WINDOWS, sys.platform = True, "win32"
+        ok(D._popup_line(app_ui) == '  If Windows shows a "You need to format the disk" message, click Cancel.', "Windows: click Cancel")
+        hostos.IS_WINDOWS, sys.platform = False, "darwin"
+        ok(D._popup_line(app_ui) == '  If your Mac shows a "disk not readable" message, click Ignore.', "Mac: click Ignore")
+        ok("Click Ignore each time." in D._popup_line(ui), "Mac, in a terminal")
+        hostos.IS_WINDOWS, sys.platform = False, "linux"
+        ok(D._popup_line(app_ui) == "", "Linux: no pop-up to mention")
+    finally:
+        hostos.IS_WINDOWS, sys.platform = saved
+    intro = D.APP_DIAGNOSE_INTRO
+    for w in ("loading screen", "original firmware", "FLASH"):
+        ok(w in intro or w == "FLASH", f"the intro mentions: {w}")
+    for jargon in ("rootfs", "LUN", "gadget", "FAT", "dmesg", "device tree", "sudo", "kernel"):
+        ok(jargon not in intro, f"the intro has no jargon: {jargon}")
+    ok(A.APP_FLOW_BUTTON["diagnose"] == "Check my MX5 first", "the button's name is the one the engine uses in its messages")
+    html = open(os.path.join(ROOT, "desktop", "ui", "index.html"), encoding="utf-8").read()
+    ok(re.search(r'<button[^>]*data-flow="diagnose"[^>]*>', html) and "Check my MX5 first" in html, "the start screen has the button")
+    ok("command-line tool" not in html, "and no longer sends people to the command line for it")
+    js = open(os.path.join(ROOT, "desktop", "ui", "app.js"), encoding="utf-8").read()
+    ok('case "file"' in js and "Show the report file" in js and "bridge.reveal" in js, "the window can show the saved report file")
+    rust = open(os.path.join(ROOT, "desktop", "src-tauri", "src", "lib.rs"), encoding="utf-8").read()
+    ok('"diagnose"' in rust, "the app's shell allows the diagnose flow")
+
+
+# --------------------------------------------------------------------------- pins, CI
+def test_check_image_is_pinned_and_compared_like_the_firmware():
+    pin = KG.KNOWN_GOOD
+    ok(set(pin) == {"live", "diag"}, f"both images are pinned: {set(pin)}")
+    for mode in ("live", "diag"):
+        p = pin[mode]
+        ok(set(p) == {"size", "entries", "tree_sha256", "hardlinks_sha256"} and re.fullmatch(r"[0-9a-f]{64}", p["tree_sha256"])
+           and re.fullmatch(r"[0-9a-f]{64}", p["hardlinks_sha256"]) and p["size"] == 469762048 and p["entries"] > 7000, f"{mode} pin is complete: {p}")
+    ok(pin["diag"]["tree_sha256"] != pin["live"]["tree_sha256"] and pin["diag"]["entries"] > pin["live"]["entries"],
+       "the check image is its own image (it adds the probe and the report template)")
+    wf = open(os.path.join(ROOT, ".github", "workflows", "desktop.yml"), encoding="utf-8").read()
+    ok("--check-manifest" in wf and "checkmanifest-" in wf, "CI runs the check on every platform and keeps its manifest")
+    compare = wf.split("  compare:", 1)[1]
+    ok("checkmanifest-" in compare and "manifest-" in compare and "diag" in compare and "live" in compare,
+       "the compare job checks the check image on all three platforms as it does the firmware")
+    ok("tests/test_check.py" in wf and "tests/test_privacy.py" in wf, "CI runs these tests")
+    smoke = open(os.path.join(ROOT, "desktop", "ci", "smoke.py"), encoding="utf-8").read()
+    ok('knowngood.KNOWN_GOOD["diag"]' in smoke and "def check_pass" in smoke and '"diagnose"' in smoke, "the smoke test drives the check through the real engine")
+
+
+# --------------------------------------------------------------------------- the az01b board overlay
+def _overlay_in(img, work):
+    from hrpatch import build as B, slim
+    p = "/boot/rk3288-az01b.dtbo"
+    out = os.path.join(work, "dtbo.out")
+    if os.path.exists(out): os.unlink(out)
+    subprocess.run(["debugfs", "-R", f'dump "{p}" {slim.dq(out)}', img], capture_output=True, text=True)
+    data = open(out, "rb").read() if os.path.exists(out) and B._dbg_exists(img, p) else None
+    return data, slim.capture_metadata(img).get(p)
+
+
+def test_live_and_check_images_carry_the_stock_board_overlay_byte_for_byte():
+    """Real builds (made-up updaters of the real shape, the unchanged pipeline): both images hold
+    /boot/rk3288-az01b.dtbo exactly as the MX5 2.7 rootfs has it, same mode and owner; the flash
+    gate accepts them; an image whose overlay was changed or removed is refused; and a build from
+    an MX5 rootfs WITHOUT the overlay stops with a clear message."""
+    for t in ("mke2fs", "debugfs", "e2fsck", "tune2fs"):
+        ok(shutil.which(t), f"{t} is needed for this test (in CI: the bundled tools)")
+    import test_roundtrip as T
+    from hrpatch import build as B, hybrid, stage1 as S1
+    work = tempfile.mkdtemp(prefix="hrtest-dtbo-")
+    saved = (S1.KNOWN_FLEX_ROOTFS_SHA256, set(R.KNOWN_STOCK_ROOTFS_SHA256), T.WITH_BOARD_OVERLAY)
+    try:
+        ok("rk3288-az01b.dtbo" in B.MX5_BOOT_FILES and B.MX5_BOARD_OVERLAY == "rk3288-az01b.dtbo" == hybrid.BOARD_OVERLAY,
+           "the overlay is one of the MX5 boot files")
+        fx = os.path.join(work, "updaters"); os.makedirs(fx)
+        flex, flex_sha, mx5, mx5_sha = T._synthetic_installer_pair(fx)
+        S1.KNOWN_FLEX_ROOTFS_SHA256 = flex_sha
+        R.register_known_stock_rootfs(mx5_sha)
+        os.makedirs(os.path.join(work, "stockwork"))
+        stock_img = B._parse_mx5(mx5, os.path.join(work, "stockwork"))["mx5_rootfs_img"]
+        stock, stock_meta = _overlay_in(stock_img, work)
+        ok(stock == T.STOCK_BOARD_OVERLAY and len(stock) == 301 and stock_meta is not None, "the stock rootfs has the overlay (301 bytes, as the real one)")
+        imgs = {}
+        for mode in ("live", "diag"):
+            base = os.path.join(work, mode + ".img")
+            B.build_one(flex, mx5, base, mode)
+            img = imgs[mode] = base + ".rootfs.img"
+            data, meta = _overlay_in(img, work)
+            ok(data == stock, f"{mode}: /boot/rk3288-az01b.dtbo is byte-identical to the stock one")
+            ok(meta == stock_meta, f"{mode}: with the stock mode and owner: {meta} vs {stock_meta}")
+            B.assert_board_overlay_is_stock(img, stock_img, work); ok(True, f"{mode}: the overlay gate passes")
+            hybrid.assert_hybrid_boot_layout(img); ok(True, f"{mode}: the boot layout gate passes")
+            B.assert_stage1_matches_reference(img, flex, mx5, mode, swap_logo=True); ok(True, f"{mode}: the flash gate accepts it")
+        # the check image carries the report template; the firmware must not
+        out = os.path.join(work, "tpl.out")
+        subprocess.run(["debugfs", "-R", f'dump "{S1.REPORT_TEMPLATE_PATH}" "{out}"', imgs["diag"]], capture_output=True, text=True)
+        ok(open(out, "rb").read() == fatimg.template(), "the check image carries the report disk template, byte for byte")
+        S1.assert_report_template(imgs["diag"]); ok(True, "and its gate passes")
+        ok(not B._dbg_exists(imgs["live"], S1.REPORT_TEMPLATE_PATH), "the firmware has no report template")
+        # a changed overlay, then a missing one: refused by the gates
+        bad = os.path.join(work, "bad.img"); shutil.copyfile(imgs["live"], bad)
+        other = os.path.join(work, "other.dtbo"); open(other, "wb").write(stock[:-1] + b"\x01")
+        TD._debugfs_w(bad, ["rm /boot/rk3288-az01b.dtbo", f'write "{other}" /boot/rk3288-az01b.dtbo'])
+        try:
+            B.assert_board_overlay_is_stock(bad, stock_img, work); ok(False, "a changed overlay must be refused")
+        except RuntimeError as e:
+            ok("is not the MX5 2.7 rootfs's own" in str(e), f"a changed overlay is refused: {e}")
+        try:
+            B.assert_stage1_matches_reference(bad, flex, mx5, "live", swap_logo=True); ok(False, "the flash gate must refuse it")
+        except Exception as e:                                # noqa: BLE001
+            ok("rk3288-az01b.dtbo" in str(e) or "differ" in str(e).lower() or "match" in str(e).lower(), f"the flash gate refuses a changed overlay: {str(e)[:200]}")
+        TD._debugfs_w(bad, ["rm /boot/rk3288-az01b.dtbo"])
+        try:
+            hybrid.assert_hybrid_boot_layout(bad); ok(False, "a missing overlay must be refused")
+        except Exception as e:                                # noqa: BLE001
+            ok("rk3288-az01b.dtbo" in str(e), f"an image without the overlay is refused: {str(e)[:200]}")
+        # an MX5 rootfs without the overlay: the build stops, and says why
+        T.WITH_BOARD_OVERLAY = False
+        fx2 = os.path.join(work, "updaters without"); os.makedirs(fx2)
+        flex2, flex2_sha, mx5b, mx5b_sha = T._synthetic_installer_pair(fx2)
+        S1.KNOWN_FLEX_ROOTFS_SHA256 = flex2_sha
+        R.register_known_stock_rootfs(mx5b_sha)
+        for mode in ("live", "diag"):
+            base = os.path.join(work, f"without-{mode}.img")
+            try:
+                B.build_one(flex2, mx5b, base, mode); ok(False, f"{mode}: the build must fail without the overlay")
+            except RuntimeError as e:
+                ok("the MX5 2.7 rootfs has no /boot/rk3288-az01b.dtbo" in str(e), f"{mode}: the build fails clearly: {e}")
+            ok(not os.path.exists(base + ".rootfs.img"), f"{mode}: and leaves no image behind")
+    finally:
+        T.WITH_BOARD_OVERLAY = saved[2]
+        S1.KNOWN_FLEX_ROOTFS_SHA256 = saved[0]
+        R.KNOWN_STOCK_ROOTFS_SHA256.clear(); R.KNOWN_STOCK_ROOTFS_SHA256.update(saved[1])
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn(); print("ok  ", name)
+    print(f"\n{PASSED} checks passed")

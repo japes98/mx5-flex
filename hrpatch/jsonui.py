@@ -17,6 +17,9 @@ Events written to stdout (one per line, always with "v": 1):
   {"event":"prompt","id":5,"kind":"path","text":"...","what":"installer"}
   {"event":"critical","on":true}             flash:<part> is being sent: never kill us now
   {"event":"log","text":"..."}               anything a lower layer print()ed
+  {"event":"file","path":"<path>","what":"report"}   a file was saved for the user (Show in folder)
+
+Every "text" has been through the sanitizer (hrpatch/sanitize.py): no home folder, no serials.
 
 Answers read from stdin (one per line):
 
@@ -98,13 +101,23 @@ def _force_utf8(stream, **kw):
         pass
 
 
+def guard_stderr(ui):
+    """Send stderr through the same guard as stray prints, for the length of a flow. The shell
+    shows the engine's stderr as detail lines, and a Python traceback names folders on this
+    computer; through the guard every line is sanitized like everything else. Returns the stream
+    to put back (app._finish does)."""
+    saved = sys.stderr
+    sys.stderr = _StdoutGuard(ui._emit)
+    return saved
+
+
 class JsonUI(UI):
     in_app = True           # the flows pick the app's own wording (ui.t) instead of terminal commands
 
     def __init__(self, logger=None, debug=False, *, flow="", stdin=None, stdout=None):
         # The wire is UTF-8 with "\n" line ends on every platform, whatever the computer's own
         # code page is. A frozen engine ignores PYTHONUTF8 / PYTHONIOENCODING, and on Windows the
-        # default (cp1252 and "\r\n") cannot even carry the arrow in "Global Settings \u2192 Info".
+        # default (cp1252 and "\r\n") cannot even carry a character outside it (an arrow, a typographic quote).
         if stdout is None:
             _force_utf8(sys.stdout, newline="\n")
         if stdin is None:
@@ -124,8 +137,19 @@ class JsonUI(UI):
                     "log": getattr(logger, "path", "") if logger else ""})
 
     # ---- wire
+    # Every event whose text a person can read and copy goes through the one sanitizer
+    # (Logger.scrub: unlock code, MX5 serial, home folder, other devices' serials). The only path
+    # that stays as it is on the wire is `hello.log` and `file.path`: the window never shows
+    # those, it hands them to the system to reveal the file.
+    _TEXT_EVENTS = ("say", "status", "prompt", "log")
+
     def _emit(self, obj):
         obj = {"v": PROTOCOL_VERSION, **obj}
+        if obj.get("event") in self._TEXT_EVENTS and obj.get("text"):
+            clean = self.scrub(obj["text"])
+            if clean != obj["text"]:
+                obj["text"] = clean
+                obj.pop("spans", None)        # positions no longer fit the text; plain is right
         line = json.dumps(obj, ensure_ascii=False)
         with self._wire_lock:
             self._wire_out.write(line + "\n")
@@ -139,6 +163,9 @@ class JsonUI(UI):
     def link(self, words):
         from .app import LINKS
         return f"{_LINK}{LINKS[words]}{_LINK_TEXT}{words}{_CLOSE}"
+
+    def saved_file(self, path, what):
+        self._emit({"event": "file", "path": str(path), "what": str(what)})
 
     # ---- output
     def say(self, msg=""):
@@ -164,9 +191,13 @@ class JsonUI(UI):
 
     @_flashing_started.setter
     def _flashing_started(self, value):
+        was = self.__dict__.get("_flashing", False)
         self.__dict__["_flashing"] = bool(value)
         if value:
             self._emit({"event": "critical", "on": True})
+        elif was:
+            # the check flow goes on after its write (it waits for the report): unlock Stop / Quit
+            self._emit({"event": "critical", "on": False})
 
     # ---- input: the base class still decides; we only describe the prompt and fetch one line
     def _raw_input(self, prompt):

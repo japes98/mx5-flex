@@ -96,7 +96,8 @@ LINKS = {
     "Adding your own sounds": "https://github.com/japes98/mx5-flex#adding-your-own-sounds",
 }
 
-APP_FLOW_BUTTON = {"install": "Upgrade", "restore": "Revert"}     # the start-screen buttons
+APP_FLOW_BUTTON = {"install": "Upgrade", "restore": "Revert",      # the start-screen buttons
+                   "diagnose": "Check my MX5 first"}
 
 
 def _again(ui, flow, terminal):
@@ -127,8 +128,12 @@ class AppError(Exception):
 # --------------------------------------------------------------------------- logging
 class Logger:
     """Writes full detail (incl. raw fastboot output and any traceback) to a log file,
-    with the unlock code and the device serial masked. The screen stays clean; on an
-    error we print the log's path so a human can dig in.
+    with the unlock code and the device serial masked, and with everything personal removed by
+    the one sanitizer (hrpatch/sanitize.py: the home folder, other USB devices' serials). The
+    screen stays clean; on an error we print the log's path so a human can dig in.
+
+    `scrub` is that whole treatment for one piece of text. The screen uses it too (UI.say and the
+    app's JSON events), so what is shown is exactly as safe to copy as what is saved.
 
     Serials are masked by EXACT match: callers register each serial the moment the device
     is seen (register_secret), so every later log line that contains it is scrubbed. We
@@ -145,14 +150,18 @@ class Logger:
         if len(v) >= 4:
             self._secrets.add(v)
 
-    def _mask(self, text):
-        from . import recon as R
-        s = _ANSI_RE.sub("", str(text))        # logs are plain: never record colour escapes
-        s = R._mask_unlock(s)
+    def scrub(self, text):
+        """`text` as it may be shown or saved: unlock code and MX5 serial masked exactly as
+        before, then the home folder and other devices' serials removed (the sanitizer)."""
+        from . import recon as R, sanitize
+        s = R._mask_unlock(str(text))
         for sec in self._secrets:
             if sec:
                 s = s.replace(sec, "<serial>")
-        return s
+        return sanitize.sanitize(s)
+
+    def _mask(self, text):
+        return self.scrub(_ANSI_RE.sub("", str(text)))   # logs are plain: never record colour escapes
 
     def write(self, text):
         try:
@@ -185,6 +194,14 @@ class UI:
         if self.logger:
             self.logger.register_secret(value)
 
+    def scrub(self, text):
+        """What may be shown: the same treatment the log gets (Logger.scrub). Every line on the
+        screen can be copied and posted, so it goes through the one sanitizer too."""
+        if self.logger:
+            return self.logger.scrub(text)
+        from . import recon as R, sanitize
+        return sanitize.sanitize(R._mask_unlock(str(text)))
+
     # ---- styling (returns the string styled for the terminal, or plain otherwise)
     def _sgr(self, s, code):
         return f"\x1b[{code}m{s}\x1b[0m" if self.color else s
@@ -196,7 +213,7 @@ class UI:
     # ---- output
     def say(self, msg=""):
         self._clear_status()
-        print(msg)
+        print(self.scrub(msg) if msg else msg)
         if self.logger:
             self.logger.write(msg)
 
@@ -252,6 +269,10 @@ class UI:
     def link(self, words):
         """`words` (a key of LINKS) as a clickable link in the app. In a terminal: just the words."""
         return words
+
+    def saved_file(self, path, what):
+        """A file was saved for the user. The app offers to show it in its folder; a terminal has
+        already printed where it is."""
 
     def linked(self, line):
         """`line` with every LINKS phrase in it made clickable (the app) or left as it is (terminal)."""
@@ -774,7 +795,7 @@ def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
     import signal
     verb = "Restoring" if flow == "restore" else "Installing"
     verb_lc = "restore" if flow == "restore" else "install"
-    resume_cmd = "./mx5-flex restore" if flow == "restore" else "./mx5-flex"
+    resume_cmd = {"restore": "./mx5-flex restore", "diagnose": "./mx5-flex diagnose"}.get(flow, "./mx5-flex")
     result = {}
     def work():
         try:
@@ -993,25 +1014,33 @@ def _intro(ui, heading, intro_text):
 
 
 # --------------------------------------------------------------------------- install
-FIRMWARE_27_NEED = "Your MX5 updated to 2.7 with HeadRush's own updater"
-FIRMWARE_27_HINT = "(check under Global Settings \u2192 Info)"
-FIRMWARE_27_STOP = "Update it with HeadRush's MX5 2.7 updater first"
+# The required first step of an install. The MX5 does not visibly show its firmware version, so
+# nothing here asks the user to look one up: they run HeadRush's own updater, which puts the MX5
+# in the exact state MX5-flex was tested from, and say whether that went well.
+FIRST_STEP_LINES = (
+    "First, run HeadRush's own MX5 2.7 Firmware Updater on your MX5, even if you",
+    "think it's already on 2.7. This puts your MX5 in the exact state MX5-flex was",
+    "tested from. It keeps your rigs and settings.",
+)
+FIRST_STEP_QUESTION = "Did HeadRush's updater finish, and did your MX5 start normally afterwards?"
+FIRST_STEP_STOP = "Get your MX5 working with HeadRush's own MX5 2.7 Firmware Updater first"
 
 
-def _confirm_firmware_27(ui):
-    """Ask the user to confirm the MX5 is on firmware 2.7 before anything is built. The tool cannot
-    read the firmware version itself: update mode only reports the bootloader version, and the
-    MX5's USB drive carries no version file. So this is the user's word — the bootloader check in
-    the device wait stays exactly as it is. Returns False (after saying why) if they say no."""
+def _confirm_headrush_updater_ran(ui):
+    """The required first step, before anything is asked for or built: the user runs HeadRush's
+    own MX5 2.7 updater and confirms it finished and the MX5 started normally. The tool cannot
+    check this itself (update mode only reports the bootloader version, and the MX5 shows no
+    firmware version), so this is the user's word; the bootloader check in the device wait stays
+    exactly as it is. Returns False (after saying why) if they say no."""
     ui.say(ui.bold("Before you start"))
-    ui.say(f"  You need: {FIRMWARE_27_NEED}")
-    ui.say(f"  {FIRMWARE_27_HINT}.")
+    for line in FIRST_STEP_LINES:
+        ui.say("  " + line)
     ui.say("")
-    ans = ui.ask_word(ui.t('  Does your MX5 show 2.7? Type "yes" or "no": ',
-                           "  Does your MX5 show 2.7? "), ["yes", "no"])
+    ans = ui.ask_word(ui.t(f'  {FIRST_STEP_QUESTION} Type "yes" or "no": ',
+                           f"  {FIRST_STEP_QUESTION} "), ["yes", "no"])
     if ans == "no":
         ui.say("")
-        ui.say(f"  {FIRMWARE_27_STOP}, then " + _again(ui, "install", "run this again") + ".")
+        ui.say(f"  {FIRST_STEP_STOP}, then " + _again(ui, "install", "run this again") + ".")
         ui.say("  Nothing was changed on your MX5.")
         return False
     ui.say("")
@@ -1023,7 +1052,7 @@ def install(args):
     try:
         _intro(ui, "Install Flex Prime on your HeadRush MX5", ui.t(INSTALL_INTRO, APP_INSTALL_INTRO))
 
-        if not _confirm_firmware_27(ui):
+        if not _confirm_headrush_updater_ran(ui):
             return 1
 
         ui.say(ui.bold("1 of 4 - Your HeadRush updaters"))
@@ -1237,6 +1266,8 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
     """Build the live/diag image (or reuse a finished one proven by a valid receipt AND the
     current logo), run the full flash gate, and return (img, ref_sha, exp_size)."""
     from . import build as B, recon as R, receipt as RC, stage1 as S1
+    # the same rules for both images; only the words differ for the check image
+    built = "firmware" if mode == "live" else "check system"
     out_base = os.path.join(build_dir, f"{mode}.img")
     img = out_base + ".rootfs.img"
 
@@ -1260,11 +1291,11 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
         when = _receipt_when(img, mode, flex, mx5)
         # ask OUTSIDE the try: AppAbort / KeyboardInterrupt here must propagate and leave the
         # existing image untouched.
-        a = ui.ask_word(f"  A ready {FIRMWARE} from {when} is here. " +
+        a = ui.ask_word(f"  A ready {FIRMWARE if mode == 'live' else built} from {when} is here. " +
                         ui.t("Use it? [use/rebuild] ", "Use it, or rebuild? "),
                         ["use", "rebuild"])
         if a == "use":
-            ui.say("  Using the firmware already built.")
+            ui.say(f"  Using the {built} already built.")
             return img, R.sha256_file(img), os.path.getsize(img)
     elif os.path.isfile(img):
         # No receipt for this version of the tool (a new version always starts without one). The
@@ -1276,21 +1307,21 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
             # The hash is taken BEFORE the check and again after it: only if both are the same
             # is the file that was checked provably the file whose hash goes to the flash (which
             # compares the file with that hash once more right before it writes).
-            with Stage(ui, "Checking the firmware you already built"):
+            with Stage(ui, f"Checking the {built} you already built"):
                 sha_before = R.sha256_file(img)
                 same, why = KG.check(img, mode)
                 sha_after = R.sha256_file(img)
                 if same and sha_after != sha_before:
                     same, why = False, "the image file changed while it was being checked"
             if same:
-                a = ui.ask_word("  The firmware you already built is identical to the known-good firmware"
+                a = ui.ask_word(f"  The {built} you already built is identical to the known-good {built}"
                                 " (checked). " + ui.t("Use it? [use/rebuild] ", "Use it, or rebuild? "),
                                 ["use", "rebuild"])
                 if a == "use":
-                    ui.say("  Using the firmware you already built (checked: identical to the known-good firmware).")
+                    ui.say(f"  Using the {built} you already built (checked: identical to the known-good {built}).")
                     return img, sha_before, KG.KNOWN_GOOD[mode]["size"]
             else:
-                ui.say("  The firmware already here can't be reused, so it will be built again.")
+                ui.say(f"  The {built} already here can't be reused, so it will be built again.")
                 if ui.logger:
                     ui.logger.write(f"known-good check: {why}")
 
@@ -1310,7 +1341,7 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
         tmpdirs.remove_tree(work)                     # the unpacked updaters: GBs, and only an input
     _prune_cache(cache)
     # build_one wrote out_base + ".rootfs.img" (and a sidecar). Prove it, then receipt.
-    with Stage(ui, "Checking the firmware is correct"):
+    with Stage(ui, f"Checking the {built} is correct"):
         B.assert_stage1_matches_reference(img, flex, mx5, mode, swap_logo=True)
         RC.save_receipt(img, mode, flex, mx5)
     return img, R.sha256_file(img), os.path.getsize(img)
@@ -1388,18 +1419,27 @@ def _start(flow, args):
     logpath = os.path.join(logdir, f"{flow}-{time.strftime('%Y%m%d-%H%M%S')}.log")
     logger = Logger(logpath)
     if "--json" in args:                      # the desktop app's screen: same flows, JSON lines
-        from .jsonui import JsonUI
+        from .jsonui import JsonUI, guard_stderr
         ui = JsonUI(logger=logger, debug=debug, flow=flow)
+        global _stderr_before
+        if _stderr_before is None:
+            _stderr_before = guard_stderr(ui)
     else:
         ui = UI(logger=logger, debug=debug)
     ui._logpath = logpath
     return ui, logger
 
 
+_stderr_before = None        # the real stderr while a --json flow has it guarded (jsonui.guard_stderr)
+
+
 def _finish(logger, args):
     """The last step of every flow, on success, error or Stop: close the log and remove what the
     run made for itself. What stays in the build folder is only what the next run can use: the
     finished firmware with its sidecar, one cached base image, and the logs."""
+    global _stderr_before
+    if _stderr_before is not None:
+        sys.stderr, _stderr_before = _stderr_before, None
     try:
         logger.close()
     finally:

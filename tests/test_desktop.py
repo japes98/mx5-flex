@@ -42,6 +42,13 @@ def _ui(answers):
     inp = io.StringIO("".join(json.dumps(a) + "\n" for a in answers))
     return J.JsonUI(flow="install", stdin=inp, stdout=out), out
 
+def _as_shown(text):
+    """`text` as the screen and the log show it: through the one sanitizer (hrpatch/sanitize.py).
+    A temp folder is inside the home folder on Windows, so a path the engine shows there starts
+    with %USERPROFILE%."""
+    from hrpatch import sanitize
+    return sanitize.sanitize(text)
+
 def _events(out):
     return [json.loads(l) for l in out.getvalue().splitlines()]
 
@@ -849,7 +856,7 @@ def test_app_install_and_revert_through_libusb_with_a_simulated_mx5():
 
 def test_app_wording_never_names_a_terminal_command():
     """Every other message the app can show where the terminal tool names a command, a key or a
-    script: stopping, an unexpected error (before and after the write began), the 2.7 answer 'no',
+    script: stopping, an unexpected error (before and after the write began), the answer 'no' to the first step,
     missing parts, a blank or wrong answer, a file that is not there, the reuse question, the
     backup prompts. The terminal wording itself must stay exactly as it was."""
     from hrpatch import sounds_backup as BK
@@ -872,7 +879,7 @@ def test_app_wording_never_names_a_terminal_command():
         "unexpected, after the write began": (lambda ui: (setattr(ui, "_flashing_started", True),
                                               A._on_unexpected(ui, _Log(), ValueError("x"), "restore")), (),
                                               "in update mode, and choose Revert again."),
-        "2.7: no": (A._confirm_firmware_27, ("no",), "updater first, then choose Upgrade again."),
+        "HeadRush's updater did not finish: no": (A._confirm_headrush_updater_ran, ("no",), "Updater first, then choose Upgrade again."),
         "blank answer": (lambda ui: ui.ask_word("Use it, or rebuild? ", ["use", "rebuild"]), ("", "use"),
                          "Please choose one of: use / rebuild."),
         "blank path": (lambda ui: ui.ask_path("Choose: ", "installer"), ("",), "Please choose a file."),
@@ -920,7 +927,8 @@ def test_app_wording_never_names_a_terminal_command():
             ok(ctypes_said and ctypes_said in why, f"and carries the system's own error text {ctypes_said!r}: {why!r}")
             ev = shown(A._ensure_tools)
             text = " ".join(e.get("text", "") for e in ev)
-            ok("the USB connection (libusb) couldn't be loaded: " in text and lib in text and ctypes_said in text,
+            # what is shown goes through the sanitizer (a temp folder is inside the home folder on Windows)
+            ok("the USB connection (libusb) couldn't be loaded: " in text and _as_shown(lib) in text and _as_shown(ctypes_said) in text,
                "the user sees the reason and the path: " + text)
             ok("fastboot" not in text.lower() and "missing some of its parts" not in text, "and is not told fastboot is missing: " + text)
             ok("Download the app again" in text and _terminal_words_in(ev) == [], "with the app's next step: " + text)
@@ -964,7 +972,7 @@ def test_app_wording_never_names_a_terminal_command():
            f"a tool that cannot be started is reported with its path and the system's reason: {got}")
         ev = shown(A._ensure_tools)
         text = " ".join(e.get("text", "") for e in ev)
-        ok("debugfs is here but can't be run (" in text and got[0][2] in text and "missing some of its parts" not in text,
+        ok("debugfs is here but can't be run (" in text and _as_shown(got[0][2]) in text and "missing some of its parts" not in text,
            "and the user sees that: " + text)
         ok(_terminal_words_in(ev) == [], "in the app's words")
         # one that starts and dies at once (on Windows: a missing DLL) is reported with its status
@@ -1611,7 +1619,7 @@ def _local(d, name, data):
 def test_finished_build_is_reused_only_if_identical_to_the_known_good_firmware():
     from hrpatch import knowngood as KG, stage1 as S1, build as B, receipt as RC
     real = KG.KNOWN_GOOD["live"]
-    ok(real["tree_sha256"] == "470964985a5120a7fa119da1dbeabf57099b501cb8d16ecd0c86f25f67d26538" and real["entries"] == 7951
+    ok(real["tree_sha256"] == "a3a083f23a3a8d27d0ccb960af95cd626e9040b914b12dd00cc9240811eb7e7c" and real["entries"] == 7952
        and real["size"] == 448 * 1024 * 1024 and len(real["hardlinks_sha256"]) == 64, "the pin is the firmware all three platforms built")
     work = tempfile.mkdtemp(prefix="hr known good ")
     saved_pins, saved_parity = dict(KG.KNOWN_GOOD), S1.assert_ext4_feature_parity
@@ -1673,7 +1681,8 @@ def test_finished_build_is_reused_only_if_identical_to_the_known_good_firmware()
             KG.KNOWN_GOOD["live"] = {k: v for k, v in pin.items() if k != field}
             ok(not KG.check(variant("nopin-" + field), "live")[0], f"a pin without {field}: not known-good")
         KG.KNOWN_GOOD["live"] = pin
-        ok(not KG.check(variant("diag"), "diag")[0] and "pinned" in KG.check(good, "diag")[1], "a mode with no pin: not known-good")
+        ok(not KG.check(variant("nopin"), "other")[0] and "pinned" in KG.check(good, "other")[1], "a mode with no pin: not known-good")
+        ok(not KG.check(variant("diag"), "diag")[0], "the check image's pin is its own: the firmware is not the known-good check image")
         ok(not KG.check(os.path.join(work, "nothing.img"), "live")[0], "no image: not known-good")
 
         # ---- the app: an identical image is offered and used with NO build and NO gate; anything else rebuilds

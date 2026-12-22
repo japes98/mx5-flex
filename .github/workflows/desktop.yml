@@ -116,6 +116,8 @@ jobs:
           python tests/test_roundtrip.py || rc=1
           python tests/test_desktop.py || rc=1
           python tests/test_spaces.py || rc=1
+          python tests/test_privacy.py || rc=1
+          python tests/test_check.py || rc=1
           if [ $rc -ne 0 ]; then
             # carry on, so the steps below show their problems in this same run; the job still
             # fails at "Stop if anything above failed", before any installer is uploaded
@@ -145,16 +147,24 @@ jobs:
           python desktop/ci/smoke.py --flex "$FLEX_FILE" --mx5 "$MX5_FILE" \
             --engine "desktop/src-tauri/resources/engine/mx5flex-engine${{ runner.os == 'Windows' && '.exe' || '' }}" \
             --tools desktop/src-tauri/resources/tools \
-            --manifest "manifest-${{ matrix.name }}.json" || {
+            --manifest "manifest-${{ matrix.name }}.json" \
+            --check-manifest "checkmanifest-${{ matrix.name }}.json" || {
             echo "::error::the smoke build failed (the job goes on to build the app, then fails)"
             echo "FAILED_STEPS=${FAILED_STEPS:-}smoke " >> "$GITHUB_ENV"
           }
-          if [ -f "manifest-${{ matrix.name }}.json" ]; then
-            python -c "import json,sys; m=json.load(open(sys.argv[1])); print('file tree', m['tree_sha256'], m['entries'], 'entries')" "manifest-${{ matrix.name }}.json"
-          fi
+          for f in "manifest-${{ matrix.name }}.json" "checkmanifest-${{ matrix.name }}.json"; do
+            if [ -f "$f" ]; then
+              python -c "import json,sys; m=json.load(open(sys.argv[1])); print(sys.argv[1], 'file tree', m['tree_sha256'], m['entries'], 'entries')" "$f"
+            fi
+          done
       - uses: actions/upload-artifact@v4
         if: ${{ !contains(env.FAILED_STEPS, 'smoke') }}
-        with: { name: "manifest-${{ matrix.name }}", path: "manifest-*.json" }
+        with:
+          name: "manifest-${{ matrix.name }}"
+          if-no-files-found: error
+          path: |
+            manifest-*.json
+            checkmanifest-*.json
 
       # ---- macOS: sign what's inside the app before Tauri signs and notarizes the app itself
       - name: Import signing certificate and sign nested binaries (macOS)
@@ -259,41 +269,45 @@ jobs:
       - uses: actions/checkout@v4          # for the pinned known-good firmware (hrpatch/knowngood.py)
       - uses: actions/download-artifact@v4
         with: { pattern: "manifest-*", merge-multiple: true }
-      - name: File trees must be identical on every platform, and be the pinned known-good firmware
+      - name: File trees (firmware and check image) must be identical on every platform, and be the pinned known-good ones
         run: |
           python3 - <<'PY'
           import glob, json, os, sys
           want = sorted(os.environ["PLATFORMS"].split())
-          seen = {f[len("manifest-"):-len(".json")]: json.load(open(f)) for f in sorted(glob.glob("manifest-*.json"))}
-          for name, m in seen.items():
-              print(m["tree_sha256"], m["entries"], "entries", name)
-          problems = []
-          if sorted(seen) != want:
-              problems.append(f"expected a file tree from exactly {want}, got {sorted(seen)}")
-          if len({m["tree_sha256"] for m in seen.values()}) != 1:
-              problems.append("the platforms did not build the same file tree")
-              names = sorted(seen)
-              base = seen[names[0]]["tree"]
-              for other in names[1:]:
-                  tree = seen[other]["tree"]
-                  diff = sorted(p for p in set(base) | set(tree) if base.get(p) != tree.get(p))
-                  print(f"{len(diff)} paths differ between {names[0]} and {other}:")
-                  for p in diff[:40]:
-                      print("   ", json.dumps(p), "only in " + names[0] if p not in tree else
-                            "only in " + other if p not in base else "differs")
-          # The app reuses a finished image WITHOUT building or gating when it matches the pins
-          # in hrpatch/knowngood.py. So the pins must be exactly what every platform built here.
           sys.path.insert(0, ".")
           from hrpatch import knowngood
-          pin = knowngood.KNOWN_GOOD["live"]
-          print("pinned:", json.dumps(pin, sort_keys=True))
-          for name, m in seen.items():
-              for k in sorted(pin):
-                  if m.get(k) != pin[k]:
-                      problems.append(f"{name} built {k} = {m.get(k)}, but hrpatch/knowngood.py pins {pin[k]}")
+          # The app reuses a finished image WITHOUT building or gating when it matches the pins
+          # in hrpatch/knowngood.py. So the pins must be exactly what every platform built here:
+          # for the firmware ("live") AND for the check image of "Check my MX5 first" ("diag").
+          pins = {"live": knowngood.KNOWN_GOOD["live"], "diag": knowngood.KNOWN_GOOD["diag"]}
+          problems = []
+          for mode, prefix, what in (("live", "manifest-", "firmware"), ("diag", "checkmanifest-", "check image")):
+              pin = pins[mode]
+              seen = {f[len(prefix):-len(".json")]: json.load(open(f)) for f in sorted(glob.glob(prefix + "*.json"))}
+              print(f"--- {what} ({mode})")
+              for name, m in seen.items():
+                  print(m["tree_sha256"], m["entries"], "entries", name)
+              if sorted(seen) != want:
+                  problems.append(f"{what}: expected a file tree from exactly {want}, got {sorted(seen)}")
+              if len({m["tree_sha256"] for m in seen.values()}) != 1:
+                  problems.append(f"{what}: the platforms did not build the same file tree")
+                  names = sorted(seen)
+                  base = seen[names[0]]["tree"] if names else {}
+                  for other in names[1:]:
+                      tree = seen[other]["tree"]
+                      diff = sorted(p for p in set(base) | set(tree) if base.get(p) != tree.get(p))
+                      print(f"{len(diff)} paths differ between {names[0]} and {other}:")
+                      for p in diff[:40]:
+                          print("   ", json.dumps(p), "only in " + names[0] if p not in tree else
+                                "only in " + other if p not in base else "differs")
+              print("pinned:", json.dumps(pin, sort_keys=True))
+              for name, m in seen.items():
+                  for k in sorted(pin):
+                      if m.get(k) != pin[k]:
+                          problems.append(f"{what}: {name} built {k} = {m.get(k)}, but hrpatch/knowngood.py pins {pin[k]}")
           if problems:
               sys.exit("COMPARE FAILED: " + "; ".join(problems))
-          print("COMPARE OK: all of", ", ".join(want), "built the same file tree, and it is the pinned known-good firmware")
+          print("COMPARE OK: all of", ", ".join(want), "built the same firmware and the same check image, and both are the pinned known-good ones")
           PY
 
   # The installers become downloads only here, after compare passed for all platforms.

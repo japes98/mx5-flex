@@ -3,14 +3,44 @@
 Unofficial. Tested on one HeadRush MX5. Nothing is flashed, pushed or published by
 the toolkit — you do those steps yourself.
 
+## Unreleased — board overlay fix, "Check my MX5 first", and no personal details in logs
+- **The az01b board overlay is now in the image.** The MX5 2.7 `/boot` has four files; the
+  build copied three and left out `rk3288-az01b.dtbo`. The MX5 boot script applies that overlay
+  when `board_name` is `az01b` (the revised main board), and it is what sets `mmc-hs200-1_8v`
+  on the internal storage. Without it a revised MX5 can hang at the logo. It is now copied
+  byte for byte, with the stock mode and owner, into both images. The build stops with a clear
+  message if the MX5 2.7 rootfs has no such file, the boot-layout gate requires it, and a new
+  gate compares it with the stock file. The known-good pin for the firmware changes (one more
+  entry: 7952), and the check image is pinned as well.
+- **"Check my MX5 first"** is on the app's start screen (Mac and Windows) and is still
+  `./mx5-flex diagnose` in a terminal. Same safety rules as the install: only `rootfs` is
+  written, FLASH is typed, the image is built from your own updaters, gated, and pinned. The
+  report now comes back on a tiny FAT disk (`MX5REPORT`, one file `REPORT.TXT`) that a Mac or a
+  Windows PC opens by itself, so reading it needs no administrator rights; only if the computer
+  does not open it is there one system prompt, for one read, with the reason given first.
+  The report has a pass/fail line for each part, the board (`AZ05<suffix> rev <rev>` as
+  HeadRush's own script reports it, and az01 or az01b from the overlay check), how the internal
+  storage is running, failed services and kernel errors first. No report within five minutes
+  is a result too and leads straight to the original firmware. The flow always ends with
+  "Install Flex Prime" (only if every part passed) or "Go back to the original firmware", and
+  "Save report to share" writes one file.
+- **Logs and everything shown on screen no longer name you.** One sanitizer
+  (`hrpatch/sanitize.py`) replaces the home folder with `~` or `%USERPROFILE%` and masks the
+  instance part of Windows device IDs and other devices' serial numbers on macOS and Linux.
+  VID and PID stay. The MX5's serial and the unlock code are masked as before.
+- **The install starts with a required first step** in place of the firmware 2.7 question: run
+  HeadRush's own MX5 2.7 Firmware Updater first, then answer whether it finished and the MX5
+  started normally. Nothing asks you to look up a version number on the MX5.
+- New tests: `tests/test_privacy.py`, `tests/test_check.py`.
+
 ## v7.8.2 — folders with spaces, and a firmware 2.7 check
 - **Folders with a space in their name no longer break the build.** Every local file named in
   a `debugfs` command is now quoted (`slim.dq`, 15 places). Before, if the toolkit was unzipped
   into a folder with a space, or the build or temp folder had one, boot files went missing from
   the image and the build stopped safely at `assert_hybrid_boot_layout`. Nothing was sent to the
   MX5 in that case. New `tests/test_spaces.py` builds and checks in folders with spaces.
-- **The install now asks you to confirm your MX5 is on firmware 2.7 first** (check under
-  Global Settings → Info). The tool can't read the firmware version itself. If you answer
+- **The install now asks you to confirm your MX5 is on firmware 2.7 first.** The tool
+  can't read the firmware version itself. If you answer
   "no" it stops with "Update it with HeadRush's MX5 2.7 updater first". The bootloader check
   is unchanged. README "What you need" says the same (`test_app_requires_firmware_27`).
 - Desktop app (not released): it has its own wording where the terminal tool names a command

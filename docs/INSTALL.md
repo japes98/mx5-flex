@@ -26,8 +26,9 @@ HeadRush MX5, and you can go back to the original firmware at any time.
 
 ## 1. What you need
 
-- **Your MX5, updated to firmware 2.7** with HeadRush's own updater. To check, look under
-  **Global Settings → Info** on the MX5.
+- **Your MX5, freshly updated with HeadRush's own MX5 2.7 Firmware Updater.** Run it first,
+  even if you think your MX5 is already on 2.7. This puts your MX5 in the exact state MX5-flex
+  was tested from. It keeps your rigs and settings.
 - The MX5's **power supply** and a **USB cable**.
 - A **Mac** (Apple Silicon or Intel) or a **Windows PC** (64-bit), with about **7 GB of free
   disk space**. The app needs it for a short time while it builds the firmware.
@@ -120,13 +121,17 @@ Open MX5-flex and click **Upgrade**.
 
 <img src="images/app-01-start.png" alt="Start screen" width="700">
 
-### Before you start: firmware 2.7
+### Before you start: run HeadRush's own updater
 
-The app asks whether your MX5 shows 2.7. Check under **Global Settings → Info** on the MX5. If it
-does, click **Yes**. If it doesn't, click **No**, update the MX5 to 2.7 with HeadRush's own
-updater first, then come back.
+First, run HeadRush's own MX5 2.7 Firmware Updater on your MX5, even if you think it's already
+on 2.7. This puts your MX5 in the exact state MX5-flex was tested from. It keeps your rigs and
+settings.
 
-<img src="images/app-02-firmware-27.png" alt="Does your MX5 show 2.7?" width="700">
+The app then asks: **"Did HeadRush's updater finish, and did your MX5 start normally
+afterwards?"** If it did, click **Yes**. If not, click **No**, get your MX5 working with
+HeadRush's updater first, then come back.
+
+<img src="images/app-02-firmware-27.png" alt="Before you start: run HeadRush's own updater" width="700">
 
 ### Step 1 of 4: your HeadRush updaters
 
@@ -232,7 +237,8 @@ To install Flex Prime again later, click **Upgrade**.
 | "There isn't enough free space … to build the firmware" | Free up the amount it names (empty the Trash or Recycle Bin too), then click **Upgrade** again. |
 | "I couldn't find that installer" | Drag the file in again, or use **Choose file…**. |
 | "Waiting for your MX5 …" doesn't find it | Check the MX5 shows the **update screen** (footswitches 1 and 2 at power-on), try another USB cable or port, and plug straight into the computer rather than a hub. |
-| "Does your MX5 show 2.7?" and it doesn't | Update the MX5 to 2.7 with HeadRush's own updater first. |
+| "Did HeadRush's updater finish, and did your MX5 start normally afterwards?" and it didn't | Get your MX5 working with HeadRush's own MX5 2.7 Firmware Updater first. |
+| After an install the MX5 stays on the MX5 logo | Put it in update mode (footswitches 1 and 2 at power-on) and run **Check my MX5 first**. It tells you why, and takes you back to the original firmware. Save the report and attach it to an issue. |
 | A message about the USB connection (libusb) or a part of the app | Download the app again and reinstall it. If it happens again, open an issue with the message. |
 | The install stopped partway (power cut, cable pulled) | The MX5's startup chip is never written, so update mode still works. Put it in update mode and run **Upgrade** or **Revert** again. |
 

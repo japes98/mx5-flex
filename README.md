@@ -119,7 +119,11 @@ pedal's bootloader and power. If anything differs, it stops with a specific reas
 
 ## What you need
 
-- Your MX5 updated to 2.7 with HeadRush's own updater (check under Global Settings → Info).
+- **First, run HeadRush's own MX5 2.7 Firmware Updater on your MX5, even if you think it's
+  already on 2.7.** This puts your MX5 in the exact state MX5-flex was tested from. It keeps
+  your rigs and settings. The install asks: "Did HeadRush's updater finish, and did your MX5
+  start normally afterwards?" If the answer is no, get your MX5 working with HeadRush's
+  updater first.
 - A **Mac or Linux computer** (on Windows, use WSL2 — Ubuntu). A USB cable to the
   MX5. A guitar, to check the sound after.
 - **Both official HeadRush updaters, the Mac `.zip` version of each:** the
@@ -256,10 +260,19 @@ installing for good:
 ```
 
 It flashes a **temporary** check image, reads one small report, and tells you in
-plain words whether each part is seen. Your MX5 stays on its loading screen the
-whole time (that's expected), and on a Mac you may see a few "disk not readable"
-pop-ups — click **Ignore**. Afterwards it offers to install Flex Prime or restore
-the original.
+plain words whether each part is seen, and which main board your MX5 has (az01, or
+the revised az01b). Your MX5 stays on its loading screen the whole time (that's
+expected), and on a Mac you may see a few "disk not readable" pop-ups — click
+**Ignore**. Afterwards it offers to install Flex Prime (if every part passed) or
+restore the original, and `save` writes the report and the log to one file you can
+share (your user name and any serial numbers are removed).
+
+The report arrives on a small read-only USB disk named `MX5REPORT`, which your
+computer opens by itself, so no password is needed. If no report comes back within
+five minutes, that is a result too: the MX5 didn't start the Flex Prime system far
+enough to report, which points at the start-up core (kernel) or the hardware
+description, not the app. The tool says so and takes you straight to restoring the
+original. In the desktop app this is **Check my MX5 first** on the start screen.
 
 ## Will it work on my MX5?
 

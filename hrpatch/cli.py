@@ -142,6 +142,10 @@ def main(argv=None):
     if argv and argv[0] == "check-tools":
         from . import app as A
         return A.check_tools(list(argv[1:]))
+    if argv and argv[0] == "read-report-disk":
+        # the one elevated read of the MX5 check's report disk (Windows fallback); see diagnose.py
+        from . import diagnose as D
+        return D.read_report_disk(list(argv[1:]))
     if argv and argv[0] in ("install", "restore", "diagnose", "usb-test"):
         # the plain-language, one-command front-end (what `./mx5-flex` runs)
         from . import app as A

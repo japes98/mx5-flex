@@ -21,8 +21,10 @@ Shared (both images):
 
 DIAGNOSTIC image (kind stage1-diag-rootfs): the app (evil.service) is HELD (enable link dropped)
 so it can't grab the USB gadget; the read-only eMMC backup gadget owns the UDC and exposes the
-extended Stage 1 probe (/dev/mali0, /dev/fb0, Mali gpuinfo, /proc/asound/seq/clients, the
-evil.service journal, display/DRM dmesg) as a second read-only LUN. The data partition is LEFT
+extended Stage 1 probe (pass/fail per part, the main board az01/az01b and the eMMC timing,
+/dev/mali0, /dev/fb0, Mali gpuinfo, /proc/asound/seq/clients, input devices, the evil.service
+journal, the kernel log) as an extra read-only LUN: a 1 MiB disk holding a FAT volume
+(MX5REPORT) with REPORT.TXT, which a Mac or PC mounts by itself (hrpatch/fatimg.py). The data partition is LEFT
 MOUNTED and reported DATA-LIVE (nothing is unmounted — v7.0 review item 3). The probe bounded-
 waits for the HG04 card + the seq port before reading (independent-review item b).
 
@@ -85,6 +87,10 @@ STAGE1_PROBE_SERVICE = "az01-stage1-probe.service"
 PROBE_LUN_FILE = stage0.PROBE_LUN_FILE
 BACKUP_SERVICE = stage0.BACKUP_SERVICE
 STAGE1_PROBE_DROPIN = f"/etc/systemd/system/{BACKUP_SERVICE}.d/10-az01-stage1-probe.conf"
+# The report disk's template: a 1 MiB image holding a FAT12 volume (label MX5REPORT) with a
+# pre-allocated REPORT.TXT, made by hrpatch/fatimg.py (fixed bytes, the same on every platform).
+# The probe copies it and overwrites the file's data area in place.
+REPORT_TEMPLATE_PATH = "/usr/lib/az01/report-template.img"
 
 # --- live persistent journal --------------------------------------------------------
 JOURNALD_DROPIN = "/etc/systemd/journald.conf.d/10-az01-stage1.conf"
@@ -362,12 +368,58 @@ def install_diagnostic(img: str, report: dict):
     _install_backup_gadget(img, report)
     probe = open(os.path.join(ASSETS, STAGE1_PROBE_ASSET)).read()
     hybrid._write_file(img, STAGE1_PROBE_PATH, probe, mode=0o100755)
+    _write_report_template(img)
     hybrid._write_file(img, f"/etc/systemd/system/{STAGE1_PROBE_SERVICE}", _STAGE1_PROBE_SERVICE_BODY)
     hybrid._mkdir_p(img, ipath.dirname(STAGE1_PROBE_DROPIN))
     hybrid._write_file(img, STAGE1_PROBE_DROPIN, _STAGE1_PROBE_DROPIN_BODY)
     report.setdefault("changes", []).append(
         f"Stage 1 probe: {STAGE1_PROBE_SERVICE} + LUN drop-in on {BACKUP_SERVICE} (reads mali0/fb0/"
         f"gpuinfo/seq-clients/evil-journal; bounded-waits for card+seq; DATA-LIVE forced)")
+
+
+def _write_report_template(img: str):
+    """Put the report disk's template (fatimg.template(): fixed bytes) into the image, root:0 0644."""
+    from . import fatimg
+    hybrid._mkdir_p(img, ipath.dirname(REPORT_TEMPLATE_PATH))
+    fd, tmp = tempfile.mkstemp(prefix="hrtemplate-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(fatimg.template())
+        p = REPORT_TEMPLATE_PATH
+        slim._run_debugfs_script(img, ([f'rm "{p}"'] if hybrid._exists(img, p) else []) + [
+            f'write {slim.dq(tmp)} "{p}"', f'sif "{p}" mode 0100644', f'sif "{p}" uid 0', f'sif "{p}" gid 0'])
+    finally:
+        os.unlink(tmp)
+
+
+def assert_report_template(img: str):
+    """FAIL unless the report disk's template in the image is exactly fatimg.template(), is a
+    readable MX5REPORT volume, and the probe writes the report exactly into REPORT.TXT's data area
+    and never past its end (the numbers in the script are the template's own)."""
+    from . import fatimg
+    fd, tmp = tempfile.mkstemp(prefix="hrtemplate-")
+    os.close(fd)
+    try:
+        subprocess.run(["debugfs", "-R", f'dump "{REPORT_TEMPLATE_PATH}" {slim.dq(tmp)}', img],
+                       capture_output=True, text=True)
+        got = open(tmp, "rb").read()
+    finally:
+        os.unlink(tmp)
+    want = fatimg.template()
+    if got != want:
+        raise RuntimeError(f"Stage 1 diagnostic: {REPORT_TEMPLATE_PATH} is not the report-disk template "
+                           f"({len(got)} bytes, sha256 {hashlib.sha256(got).hexdigest()}).")
+    if len(got) != fatimg.DISK_BYTES or fatimg.report_text(fatimg.read_report(got)) != fatimg.PLACEHOLDER.rstrip(b"\n"):
+        raise RuntimeError("Stage 1 diagnostic: the report-disk template is not a 1 MiB MX5REPORT volume "
+                           "holding the placeholder.")
+    probe = hybrid._cat(img, STAGE1_PROBE_PATH)
+    for need in (f'REPORT_SEEK="${{AZ01_REPORT_SEEK:-{fatimg.DATA_SEEK_512}}}"',
+                 f'REPORT_BYTES="${{AZ01_REPORT_BYTES:-{fatimg.REPORT_BYTES}}}"',
+                 f'TEMPLATE="${{AZ01_REPORT_TEMPLATE:-{REPORT_TEMPLATE_PATH}}}"',
+                 'head -c "$REPORT_BYTES"', 'bs=512 seek="$REPORT_SEEK" conv=notrunc'):
+        if need not in probe:
+            raise RuntimeError(f"Stage 1 diagnostic: the probe does not write the report into REPORT.TXT's "
+                               f"data area as the template lays it out (missing {need!r}).")
 
 
 def _evil_enable_links(meta):
@@ -415,9 +467,11 @@ def assert_diagnostic(img: str):
             raise RuntimeError(f"Stage 1 diagnostic: backup gadget file {dst} missing.")
     if backup.ADDED_SYMLINK[0] not in paths:
         raise RuntimeError(f"Stage 1 diagnostic: backup gadget enable link {backup.ADDED_SYMLINK[0]} missing.")
-    for p in (STAGE1_PROBE_PATH, f"/etc/systemd/system/{STAGE1_PROBE_SERVICE}", STAGE1_PROBE_DROPIN):
+    for p in (STAGE1_PROBE_PATH, f"/etc/systemd/system/{STAGE1_PROBE_SERVICE}", STAGE1_PROBE_DROPIN,
+              REPORT_TEMPLATE_PATH):
         if p not in paths:
             raise RuntimeError(f"Stage 1 diagnostic: missing {p}.")
+    assert_report_template(img)
     drop = hybrid._cat(img, STAGE1_PROBE_DROPIN)
     if f"Wants={STAGE1_PROBE_SERVICE}" not in drop or "AZ01_EXTRA_LUN_FILE=" not in drop \
        or "AZ01_FORCE_DATA_LIVE=1" not in drop:
@@ -457,7 +511,8 @@ def assert_live(img: str):
     for dst, _a, _m in backup.ADDED_FILES:
         if dst in paths:
             raise RuntimeError(f"Stage 1 live: the backup gadget ({dst}) must NOT be present — the app owns the USB.")
-    if STAGE1_PROBE_PATH in paths or f"/etc/systemd/system/{STAGE1_PROBE_SERVICE}" in paths:
+    if STAGE1_PROBE_PATH in paths or f"/etc/systemd/system/{STAGE1_PROBE_SERVICE}" in paths \
+       or REPORT_TEMPLATE_PATH in paths:
         raise RuntimeError("Stage 1 live: the diagnostic probe must NOT be present.")
 
 

@@ -28,6 +28,7 @@ from . import ipath
 from . import slim
 
 EXPECTED_DTB = "rk3288-az05-hg04.dtb"      # ${fdtfile} on this unit (HG04)
+BOARD_OVERLAY = "rk3288-az01b.dtbo"       # applied by the boot script on the revised (az01b) board only
 
 # The data partition is identified by its PARTUUID, NOT by a Type= line: the real
 # stock/Flex data mount units have NO Type= (v5.7 review item 1). On the MX5 the unit is
@@ -89,7 +90,9 @@ def _mount_units(meta):
 # ---------------------------------------------------------------- boot layout gate
 def assert_hybrid_boot_layout(img: str):
     """FAIL unless the hybrid rootfs boots the way the real MX5 U-Boot expects:
-      * /boot/zImage, /boot/rk3288-az05-hg04.dtb AND /boot/boot.scr.uimg are present;
+      * /boot/zImage, /boot/rk3288-az05-hg04.dtb, /boot/boot.scr.uimg AND the az01b board
+        overlay /boot/rk3288-az01b.dtbo are present (the boot script applies the overlay on a
+        revised MX5; if it is missing that MX5 starts the kernel with the wrong eMMC description);
       * NO extlinux dir/conf in / or /boot (U-Boot prefers it over boot.scr);
       * NO loose boot file (zImage, *.dtb, boot.scr[.uimg]) in / (U-Boot tries "/").
 
@@ -101,13 +104,14 @@ def assert_hybrid_boot_layout(img: str):
     meta = slim.capture_metadata(img)
     paths = set(meta)
 
-    need = ["/boot/zImage", "/boot/" + EXPECTED_DTB, "/boot/boot.scr.uimg"]
+    need = ["/boot/zImage", "/boot/" + EXPECTED_DTB, "/boot/boot.scr.uimg", "/boot/" + BOARD_OVERLAY]
     missing = [p for p in need if p not in paths]
     if missing:
         raise RuntimeError(f"hybrid boot layout: missing {missing} — the kernel, the HG04 "
                            f"device tree and the boot script must be at those exact paths "
                            f"(U-Boot loads /boot/zImage + /boot/{EXPECTED_DTB} and, with no "
-                           f"extlinux.conf, runs /boot/boot.scr.uimg).")
+                           f"extlinux.conf, runs /boot/boot.scr.uimg, which applies /boot/{BOARD_OVERLAY} "
+                           f"on a revised az01b board).")
 
     bad_extlinux = [p for p in paths
                     if p in ("/extlinux", "/boot/extlinux")
@@ -120,7 +124,7 @@ def assert_hybrid_boot_layout(img: str):
 
     loose = [p for p in paths if ipath.dirname(p) == "/"
              and (ipath.basename(p) in ("zImage", "boot.scr", "boot.scr.uimg")
-                  or ipath.basename(p).endswith(".dtb"))]
+                  or ipath.basename(p).endswith((".dtb", ".dtbo")))]
     if loose:
         raise RuntimeError(f"hybrid boot layout: boot file(s) present in / ({loose}) — U-Boot tries "
                            f"the '/' prefix before '/boot/', so these would shadow /boot. Keep boot "

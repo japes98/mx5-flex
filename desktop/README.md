@@ -79,7 +79,18 @@ switch placed *after* the allow-list in `recon._fb_run` (default: Google's fastb
   Windows) and never needs one from the computer. It only unpacks the updater; nothing in it
   is run.
 - **Windows signing:** unsigned for the first builds.
-- **Diagnose:** stays in the CLI for now (it needs admin rights to read a raw disk).
+- **Check my MX5 first** (the CLI's `diagnose`) is on the start screen, on macOS and Windows. The
+  check image hands its report over as a 1 MiB read-only USB disk holding a FAT volume
+  (`MX5REPORT`, one file `REPORT.TXT`, made by `hrpatch/fatimg.py`), which both systems mount by
+  themselves: no administrator rights and no "format this disk?" message. Only if the volume is
+  not mounted does the app fall back to one raw read of that disk, through the system's own
+  elevation prompt, after saying why. The report disk is still identified strictly: new since
+  the flash, on USB, external, exactly 1 MiB, labelled `MX5REPORT`, and `REPORT.TXT` begins with
+  the probe's header.
+- **Logs are safe to post.** Everything written to the log or shown in the window goes through
+  one sanitizer (`hrpatch/sanitize.py`): the home folder becomes `%USERPROFILE%` or `~`, and the
+  instance part of every device ID (other USB devices' serial numbers) becomes `<id>`. VID and
+  PID are kept.
 
 ## Try it on a Mac from source (first test, with a real MX5)
 

@@ -6,8 +6,8 @@ honoured while the whole hrpatch package is unchanged, so every new version of t
 re-gated the firmware (50 minutes on an old PC) even though it would build the very same thing.
 
 This module lets a finished image be recognised by WHAT IS IN IT instead. The pins below are the
-description of the firmware that the flash gate passed and that the macOS (Apple Silicon and
-Intel) and Windows CI builds all produced; CI fails if any platform builds something else or if
+description of the firmware ("live") and of the check image ("diag") that the flash gate passed;
+CI fails if the macOS (Apple Silicon and Intel) or Windows build produces something else, or if
 these values are not what the platforms built (.github/workflows/desktop.yml, `compare`).
 
 What "identical" means here, and all of it must hold:
@@ -29,8 +29,17 @@ import hashlib, json, os, shutil, subprocess
 KNOWN_GOOD = {
     "live": {
         "size": 469762048,                         # 448 MiB
-        "entries": 7951,
-        "tree_sha256": "470964985a5120a7fa119da1dbeabf57099b501cb8d16ecd0c86f25f67d26538",
+        "entries": 7952,                           # 7951 + /boot/rk3288-az01b.dtbo
+        "tree_sha256": "a3a083f23a3a8d27d0ccb960af95cd626e9040b914b12dd00cc9240811eb7e7c",
+        "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
+    },
+    # The CHECK image of "Check my MX5 first" (stage1-diag-rootfs): the same base with the Flex
+    # app held, the read-only backup gadget, the probe and the report disk's template. Pinned and
+    # compared in CI exactly like the firmware.
+    "diag": {
+        "size": 469762048,                         # 448 MiB
+        "entries": 7957,
+        "tree_sha256": "6d7afda36c302ffd8e12b89b9b570fe911f7ad5d02c818f36bcd2c24c7061b00",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
 }

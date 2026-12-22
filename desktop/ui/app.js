@@ -123,6 +123,7 @@ function handle(ev) {
     case "status": onStatus(ev.text || ""); break;
     case "prompt": onPrompt(ev); break;
     case "log": addLine(ev.text || "", null, "detail"); break;
+    case "file": onFile(ev); break;
     case "critical":
       st.critical = !!ev.on; el.critical.hidden = !st.critical; el.stop.hidden = st.critical; stick(); break;
     case "close-blocked":
@@ -157,6 +158,16 @@ function onSay(text, spans) {
     }
   }
   addLine(text, spans);
+}
+
+// The engine saved a file for the user (the check's "Save report to share"). The engine has
+// already said where it is, in words that are safe to copy; this only adds a button that shows
+// the file in its folder. The path itself is never drawn in the window.
+function onFile(ev) {
+  if (!ev.path) return;
+  const line = addLine("", null, "saved");
+  line.append(button(ev.what === "report" ? "Show the report file" : "Show the file", "ghost", () => bridge.reveal(ev.path)));
+  stick();
 }
 
 function onStatus(text) {
@@ -253,7 +264,7 @@ el.chooseBackup.addEventListener("click", async () => {
   if (dir) { backupDir = dir; localStorage.setItem("backupDir", dir); showBackupDir(); }
 });
 
-for (const card of document.querySelectorAll("[data-flow]")) {      // the two cards and the USB test
+for (const card of document.querySelectorAll("[data-flow]")) {      // the cards (Upgrade, Revert, Check) and the USB test
   card.addEventListener("click", async () => {
     reset(card.dataset.flow);
     el.home.hidden = true; el.run.hidden = false;

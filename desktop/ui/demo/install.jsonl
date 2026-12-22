@@ -25,10 +25,11 @@
 {"v": 1, "event": "say", "text": "Unofficial, and at your own risk. Tested on one MX5."}
 {"v": 1, "event": "say", "text": ""}
 {"v": 1, "event": "say", "text": "Before you start", "spans": [[0, 16, "bold"]]}
-{"v": 1, "event": "say", "text": "  You need: Your MX5 updated to 2.7 with HeadRush's own updater"}
-{"v": 1, "event": "say", "text": "  (check under Global Settings → Info)."}
+{"v": 1, "event": "say", "text": "  First, run HeadRush's own MX5 2.7 Firmware Updater on your MX5, even if you"}
+{"v": 1, "event": "say", "text": "  think it's already on 2.7. This puts your MX5 in the exact state MX5-flex was"}
+{"v": 1, "event": "say", "text": "  tested from. It keeps your rigs and settings."}
 {"v": 1, "event": "say", "text": ""}
-{"v": 1, "event": "prompt", "id": 1, "text": "  Does your MX5 show 2.7? ", "kind": "word", "accept": ["yes", "no"]}
+{"v": 1, "event": "prompt", "id": 1, "text": "  Did HeadRush's updater finish, and did your MX5 start normally afterwards? ", "kind": "word", "accept": ["yes", "no"]}
 {"v": 1, "event": "say", "text": ""}
 {"v": 1, "event": "say", "text": "1 of 4 - Your HeadRush updaters", "spans": [[0, 31, "bold"]]}
 {"v": 1, "event": "say", "text": "  Tools ready.", "spans": [[2, 14, "green"]]}
