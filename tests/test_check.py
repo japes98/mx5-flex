@@ -121,12 +121,12 @@ def test_check_image_carries_the_template_and_the_probe_agrees_with_it():
     wanted = re.findall(r"-e '\^([a-z0-9_]+)='", pipe)
     ok(wanted == ["bootcmd", "bootargs", "boot_targets", "boot_scripts", "boot_prefixes", "fdtfile", "az01_bootcmd"],
        f"values are taken of exactly the seven boot variables: {wanted}")
-    ok(re.findall(r"grep '\^([a-z_]+)='", pipe) == ["board", "board_name"] and "s/^\\([A-Za-z0-9_.#+-]\\{1,64\\}\\)=.*/\\1/p" in pipe,
+    ok(re.findall(r"grep '\^([a-z_]+)='", pipe) == ["board", "board_name"] and "s/^\\([A-Za-z0-9_.:#+-]\\{1,64\\}\\)=.*/\\1/p" in pipe,
        "plus board and board_name, and the names (cut at the = sign) of the rest")
     from hrpatch import hybrid
     ok(f"DATA_STAGE={hybrid.STAGE_MP}" in probe and f"DATA_NS={hybrid.HYBRID_NS}" in probe and 'BIND_SCRIPT="${AZ01_BIND_SCRIPT:-' + hybrid.BIND_SCRIPT + '}"' in probe
        and hybrid.BIND_SERVICE in probe, "the data paths come from the bind script, with hybrid.py's own values as the fallback")
-    look = code[code.index('publish "$PROBE_HEAD" "$PROBE_TAIL"'):]
+    look = code[code.index('publish "$PROBE_HEAD" "$PROBE_PREV" "$PROBE_TAIL"'):]
     ok('"$DATA_STAGE" "$DATA_STAGE/Evil" "$DATA_MP/Evil" "$DATA_STAGE/$DATA_NS"; do' in look, "four folders are listed, and no other")
     cmds = set(re.findall(r"(?m)^\s+(?:\| )?([a-z]+) ", look[:look.index('> "$PROBE_DATA"')]))
     ok(cmds <= {"echo", "df", "ls", "for", "sed", "head", "done"} and "ls -lA" in look and "-R" not in look and "cat " not in look.split('> "$PROBE_DATA"')[0]
@@ -182,7 +182,55 @@ DATA_TREE = {
 }
 
 
-def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, env=b"default", env_by="sysfs", data=True, bound=True):
+FAKE_JOURNALCTL = r"""#!/bin/sh
+# Stands in for journalctl in the probe tests: answers from the files in the -D folder, the way
+# the real one would for these options. Any other option is an error; every call is noted.
+echo "$*" >> "$FAKE_JOURNALCTL_CALLS"
+dir=; boot=; units=; list=no; onlymsg=no; host=yes; match=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -D) dir=$2; shift ;;
+        -b) boot=$2; shift ;;
+        -u) units="$units $2"; shift ;;
+        -p) [ "$2" = 4 ] || exit 1; shift ;;
+        -o) [ "$2" = cat ] || exit 1; onlymsg=yes; shift ;;
+        --list-boots) list=yes ;;
+        --no-hostname) host=no ;;
+        --no-pager) ;;
+        _PID=1) match=pid1 ;;
+        _TRANSPORT=kernel) match=kernel ;;
+        *) echo "journalctl: unknown option $1" >&2; exit 1 ;;
+    esac
+    shift
+done
+[ -d "$dir" ] || { echo "No journal files were found." >&2; exit 1; }
+if [ "$list" = yes ]; then cat "$dir/BOOTS"; exit 0; fi
+[ -n "$boot" ] || { echo "journalctl: the probe must name the boot" >&2; exit 1; }
+files=
+for u in $units; do files="$files $dir/$boot.$u"; done
+[ -n "$match" ] && files="$dir/$boot.$match"
+for f in $files; do [ -f "$f" ] && cat "$f"; done | if [ "$onlymsg" = yes ]; then sed -e 's/^[^|]*|[^|]*|//'
+    elif [ "$host" = yes ]; then sed -e 's/|/ PRIVATEHOSTNAME /' -e 's/|/: /'
+    else sed -e 's/|/ /' -e 's/|/: /'; fi
+exit 0
+"""
+
+def _prev_journal(folder, boots):
+    """A made-up journal folder for FAKE_JOURNALCTL. `boots` is oldest first: (boot id, {source:
+    [(ident, message), ...]}), the sources being unit names, "pid1" and "kernel"."""
+    os.makedirs(folder)
+    lines = ["IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY"]
+    for i, (bid, src) in enumerate(boots):
+        lines.append(f"{i - len(boots) + 1:>3} {bid} Mon 2026-12-2{i} 10:00:00 UTC Mon 2026-12-2{i} 10:09:00 UTC")
+        for name, entries in src.items():
+            with open(os.path.join(folder, f"{bid}.{name}"), "w") as f:
+                for n, (ident, msg) in enumerate(entries):
+                    f.write(f"Dec 2{i} 10:00:{n % 60:02d}|{ident}|{msg}\n")
+    open(os.path.join(folder, "BOOTS"), "w").write("\n".join(lines) + "\n")
+
+
+def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, env=b"default", env_by="sysfs", data=True, bound=True,
+               prev=None, probe_env=None):
     """Run the real probe script with sh against a made-up /proc, /sys and /dev."""
     proc, sysd, dev, out = (os.path.join(work, n) for n in ("proc", "sys", "dev", "out"))
     shutil.rmtree(work, ignore_errors=True)
@@ -239,8 +287,16 @@ def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, 
     os.makedirs(out)
     tpl = os.path.join(work, "template.img"); open(tpl, "wb").write(fatimg.template())
     had_env = env is not None
+    extra_env = dict(probe_env or {})
+    if prev is not None:                                    # the journal of the earlier Flex starts, where the freshener puts it
+        if prev != "none":
+            _prev_journal(os.path.join(stage, "hybrid", "system", "prev-journal"), prev)
+        put(os.path.join(work, "bin", "journalctl"), FAKE_JOURNALCTL)
+        os.chmod(os.path.join(work, "bin", "journalctl"), 0o755)
+        extra_env.update(PATH=os.path.join(work, "bin") + os.pathsep + os.environ.get("PATH", ""),
+                         FAKE_JOURNALCTL_CALLS=os.path.join(work, "journalctl.calls"))
     env = dict(os.environ, AZ01_BIND_SCRIPT=bind, AZ01_PROC=proc, AZ01_SYS=sysd, AZ01_DEV=dev, AZ01_PROBE_DIR=out, AZ01_REPORT_TEMPLATE=tpl,
-               AZ01_PROBE_WAIT_TRIES="1", AZ01_PROBE_WAIT_SLEEP="0")
+               AZ01_PROBE_WAIT_TRIES="1", AZ01_PROBE_WAIT_SLEEP="0", **extra_env)
     env.pop("AZ01_EXTRA_LUN_FILE", None)
     r = subprocess.run(["sh", os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh")], env=env,
                        capture_output=True, text=True, timeout=120)
@@ -419,6 +475,188 @@ def test_probe_reports_leftovers_on_the_data_partition_and_in_the_uboot_env():
         shutil.rmtree(work, ignore_errors=True)
 
 
+B1, B2, B3, B4 = ("1" * 32, "2" * 31 + "a", "3" * 31 + "b", "4" * 31 + "c")
+GUARD_REFUSED = ("az01-hybrid-usb-guard.sh", "az01-hybrid-usb-guard: only 612 MiB effective free on /data (612 free + 0 released by the old image) and "
+                 "create_usb_img will (re)create usb.img (floor 756 MiB) — refusing to start the app so create_usb_img does not spin in the losetup retry loop.")
+GUARD_OK = ("az01-hybrid-usb-guard.sh", "az01-hybrid-usb-guard: 2900 MiB effective free on /data (>= 756); the app may (re)create usb.img.")
+
+def _boot(evil=(), guard=(GUARD_OK,), pid1=(), kernel=(), tag=""):
+    return {"evil.service": list(evil), "az01-hybrid-usb-guard.service": list(guard),
+            "az01-hybrid-data.service": [("az01-hybrid-data.sh", f"az01-hybrid-data: bound the hybrid folder {tag}")],
+            "az01-hybrid-overlay-fresh.service": [("az01-hybrid-overlay-fresh.sh", f"az01-hybrid-overlay-fresh: build-id unchanged {tag}")],
+            "pid1": list(pid1), "kernel": list(kernel)}
+
+class _Scrub:
+    """A logger for shareable_text: the one sanitizer, as Logger.scrub applies it."""
+    scrub = staticmethod(S.sanitize)
+
+
+def _tree_sum(folder):
+    import hashlib
+    h = hashlib.sha256()
+    for d, _, fs in sorted(os.walk(folder)):
+        for f in sorted(fs):
+            p = os.path.join(d, f); st = os.stat(p)
+            h.update(f"{os.path.relpath(p, folder)} {st.st_mtime_ns} {st.st_size}\n".encode()); h.update(open(p, "rb").read())
+    return h.hexdigest()
+
+
+def test_probe_reports_the_previous_flex_starts_from_the_kept_journal():
+    """The journal az01-hybrid-overlay-fresh kept in system/prev-journal is read with
+    journalctl -D, read-only, for the last three starts; one summary line says whether the app
+    started. No host name, serials masked, and the section is cut (oldest start first) to fit."""
+    if not sys.platform.startswith("linux"):
+        print("     SKIP: the probe is a Linux shell script (it runs on the MX5); it is run on the Linux leg only")
+        return
+    work = tempfile.mkdtemp(prefix="hrtest-prev-")
+    try:
+        # ---- four starts; in the newest the usb guard held the app back
+        starting = ("systemd[1]", "Starting evil.service - HeadRush app...")
+        started = ("systemd[1]", "Started evil.service - HeadRush app.")
+        dep = ("systemd[1]", "Dependency failed for evil.service - HeadRush app.")
+        boots = [
+            (B1, _boot(evil=[starting, started, ("Evil[400]", "OLDESTBOOT-LINE")], tag="one")),
+            (B2, _boot(evil=[starting, started, ("Evil[410]", "SECONDBOOT-LINE")], tag="two", kernel=[("kernel", "SECONDBOOT-KERNEL-WARNING")])),
+            (B3, _boot(evil=[dep], guard=[GUARD_REFUSED], tag="three", pid1=[("systemd[1]", "Failed to start az01-hybrid-usb-guard.service - guard."),
+                                                                           ("systemd[1]", "Reached target something unrelated.")])),
+            (B4, _boot(evil=[dep, ("systemd[1]", "evil.service: Job evil.service/start failed with result 'dependency'.")], guard=[GUARD_REFUSED], tag="four",
+                       pid1=[("systemd[1]", "az01-hybrid-usb-guard.service: Failed with result 'exit-code'."), ("systemd[1]", "UNRELATED-PID1 line")],
+                       kernel=[("kernel", "dwmmc_rockchip ff0f0000.dwmmc: NEWESTBOOT-KERNEL-WARNING"), ("kernel", "usb 1-1: SerialNumber: USBSER12345"),
+                               ("kernel", "Kernel command line: console=ttyS2 androidboot.serialno=HR0123456789 rootwait")])),
+        ]
+        w = os.path.join(work, "a")
+        r, disk = _run_probe(w, prev=boots)
+        pj = os.path.join(w, "mnt", "az01-data", "hybrid", "system", "prev-journal")
+        rep = D.Report(D.report_bytes(disk)); t = rep.text
+        ok(r.returncode == 0 and rep.state == "pass", f"the probe finishes: {r.stderr[-300:]}")
+        ok(rep.results["prev_boots"] == "4" and rep.results["prev_app"] == "never", f"four starts, app never started: {rep.results.get('prev_boots')} {rep.results.get('prev_app')}")
+        ok(rep.prev_words() == "previous Flex starts: 4 found, app never started: usb guard refused (612 MiB free)", f"the summary line: {rep.prev_words()}")
+        sec = t[t.index("=== previous Flex starts"):t.index("=== DATA PARTITION: space")]
+        ok(t.index("=== evil.service journal") < t.index("=== previous Flex starts") < t.index("=== DATA PARTITION: space") < t.index("=== kernel log (FULL"),
+           "the section sits after the results and before the data listing and the full kernel log")
+        ok(all(b in sec.split("=== previous Flex start, boot")[0] for b in (B1, B2, B3, B4)), "the list of starts has all four")
+        heads = re.findall(r"=== previous Flex start, boot ([0-9a-f]{32}) ===", sec)
+        ok(heads == [B4, B3, B2], f"the last three, the newest first: {heads}")
+        ok("OLDESTBOOT-LINE" not in t, "a fourth, older start is not read")
+        newest = sec.split(f"=== previous Flex start, boot {B4} ===")[1].split("=== previous Flex start, boot")[0]
+        ok("reached the start of evil.service (the app): no" in newest and "refusing to start the app" in newest and "Dependency failed for evil.service" in newest,
+           "evil.service and the usb guard's lines, and that the app was never started")
+        ok("bound the hybrid folder four" in newest and "build-id unchanged four" in newest, "the data bind's and the freshener's lines")
+        fails = newest.split("--- failed units")[1].split("--- kernel warnings")[0]
+        ok("Failed with result 'exit-code'" in fails and "UNRELATED-PID1" not in fails, "failed units: only the lines that say so")
+        ok("NEWESTBOOT-KERNEL-WARNING" in newest.split("--- kernel warnings")[1] and "SECONDBOOT-KERNEL-WARNING" not in newest, "this start's kernel warnings, not another's")
+        second = sec.split(f"=== previous Flex start, boot {B2} ===")[1]
+        ok("reached the start of evil.service (the app): yes" in second and "SECONDBOOT-LINE" in second and "SECONDBOOT-KERNEL-WARNING" in second, "an older start that did reach the app")
+        # privacy: no host name, serials masked
+        ok("PRIVATEHOSTNAME" not in t, "no host name (journalctl --no-hostname)")
+        ok("USBSER12345" not in t and "HR0123456789" not in t and "SerialNumber: <masked>" in sec and "androidboot.serialno=<masked>" in sec, "serial-like values are masked on the MX5")
+        shown = D.shareable_text(_Scrub(), rep, "")
+        ok("USBSER12345" not in shown and "HR0123456789" not in shown and "previous Flex starts: 4 found, app never started: usb guard refused (612 MiB free)" in shown,
+           "the saved report has the line and went through the sanitizer")
+        # read-only
+        calls = open(os.path.join(w, "journalctl.calls")).read().splitlines()
+        seen = os.path.join(w, "data", "system", "prev-journal")           # the same folder, through the bind onto /data
+        mine = [c for c in calls if "prev-journal" in c]
+        ok(len(mine) > 8 and all(c.startswith(f"-D {seen} ") and "--no-pager" in c for c in mine) and not [c for c in calls if c.startswith("-D") and c not in mine],
+           "every journalctl call for it reads that folder with -D")
+        ok(not any(o in c for c in calls for o in ("--rotate", "--vacuum", "--flush", "--sync", "--update-catalog", "--setup-keys", "--relinquish")),
+           "no journalctl call that writes")
+        code = open(os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh")).read()
+        part = code[code.index("# ---- THEN the journal of the earlier Flex starts"):code.index("# ---- THEN the data partition")]
+        ok('"$PREV_JOURNAL' not in part.replace('-D "$PREV_JOURNAL"', "").replace('[ -d "$PREV_JOURNAL" ]', "").replace('[ ! -d "$PREV_JOURNAL" ]', "")
+           .replace('PREV_JOURNAL="${AZ01_PREV_JOURNAL:-$DATA_MP/system/prev-journal}"', "").replace('at $PREV_JOURNAL:', ""),
+           "the script only tests for the folder and hands it to journalctl -D")
+        from hrpatch import stage1
+        fresh = open(os.path.join(ROOT, "hrpatch", "assets", stage1.OVL_FRESH_ASSET)).read()
+        ok('PREV_JOURNAL="$DATA_MP/system/prev-journal"' in fresh and "${AZ01_PREV_JOURNAL:-$DATA_MP/system/prev-journal}" in code,
+           "the probe reads where the freshener puts it")
+        ok(not [f for f in os.listdir(os.path.join(w, "out")) if f not in ("probe.img", "probe.txt")], f"no working files stay behind: {os.listdir(os.path.join(w, 'out'))}")
+
+        # ---- the app started, then exited
+        exited = [starting, started, ("Evil[412]", "Evil: could not open the display"), ("systemd[1]", "evil.service: Main process exited, code=exited, status=1/FAILURE"),
+                  ("systemd[1]", "evil.service: Failed with result 'exit-code'.")]
+        w = os.path.join(work, "b")
+        r, disk = _run_probe(w, prev=[(B1, _boot(evil=[dep], guard=[GUARD_REFUSED])), (B2, _boot(evil=exited))])
+        pj = os.path.join(w, "mnt", "az01-data", "hybrid", "system", "prev-journal")
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.prev_words() == "previous Flex starts: 2 found, app started then exited: evil.service: Main process exited, code=exited, status=1/FAILURE | "
+           "evil.service: Failed with result 'exit-code'.", f"started then exited, with its last lines: {rep.prev_words()}")
+        ok("could not open the display" in rep.text and "reached the start of evil.service (the app): yes" in rep.text, "and the app's own lines are in the section")
+
+        # ---- the app started and was still running (the MX5 was switched off on its logo)
+        w = os.path.join(work, "c")
+        r, disk = _run_probe(w, prev=[(B3, _boot(evil=[starting, started, ("Evil[412]", "Evil: waiting for the control surface")]))])
+        pj = os.path.join(w, "mnt", "az01-data", "hybrid", "system", "prev-journal")
+        before = _tree_sum(pj)
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.prev_words() == "previous Flex starts: 1 found, app started and was still running at the last line: Started evil.service - HeadRush app. | "
+           "Evil: waiting for the control surface", f"still running: {rep.prev_words()}")
+        r2, disk2 = None, None
+        ok(_tree_sum(pj) == before, "the kept journal is not changed by a read")
+
+        # ---- a start whose journal says nothing about the app
+        w = os.path.join(work, "d")
+        r, disk = _run_probe(w, prev=[(B1, _boot(guard=[]))])
+        ok(D.Report(D.report_bytes(disk)).prev_words() == "previous Flex starts: 1 found, app never started: the start never got as far as the app",
+           f"nothing about the app: {D.Report(D.report_bytes(disk)).prev_words()}")
+
+        # ---- no kept journal, and a journal with no start in it
+        for name, prev in (("e", "none"), ("f", [])):
+            r, disk = _run_probe(os.path.join(work, name), prev=prev)
+            rep = D.Report(D.report_bytes(disk))
+            ok(r.returncode == 0 and rep.state == "pass" and rep.results["prev_boots"] == "0" and rep.prev_words() == "previous Flex starts: none found",
+               f"none found ({'no folder' if prev == 'none' else 'empty journal'}): {rep.prev_words()}")
+            ok("=== previous Flex starts" in rep.text and "=== previous Flex start, boot" not in rep.text, "the section says so and lists nothing")
+        # no journalctl on the system at all (not the MX5's case, but the probe must still finish)
+        r, disk = _run_probe(os.path.join(work, "g"))
+        ok(r.returncode == 0 and D.Report(D.report_bytes(disk)).prev_words() == "previous Flex starts: none found", "without journalctl: none found, and the probe finishes")
+
+        # ---- the cap: the newest start is whole, the oldest is the one that is cut
+        long = lambda tag: [("kernel", f"{tag} " + "w" * 80) for _ in range(150)]          # about 15 kB a start
+        boots = [(B1, _boot(kernel=long("OLDEST"), evil=[dep])), (B2, _boot(kernel=long("MIDDLE"), evil=[dep])), (B3, _boot(kernel=long("NEWEST"), evil=[dep]))]
+        r, disk = _run_probe(os.path.join(work, "h"), prev=boots, probe_env={"AZ01_PREV_BYTES": "40000", "AZ01_PREV_BOOT_BYTES": "20000"})
+        rep = D.Report(D.report_bytes(disk)); t = rep.text
+        sec = t[t.index("=== previous Flex starts"):t.index("=== DATA PARTITION: space")]
+        ok(len(sec) <= 40000 + 2 and sec.count("NEWEST w") == 150 and sec.count("MIDDLE w") == 150 and 0 < sec.count("OLDEST w") < 150,
+           f"cut to the cap, oldest first: {len(sec)} bytes, {sec.count('NEWEST w')}/{sec.count('MIDDLE w')}/{sec.count('OLDEST w')} lines")
+        ok(rep.state == "pass" and rep.results["prev_boots"] == "3" and "=== end of Stage 1 probe ===" in t and "=== DATA PARTITION: space" in t,
+           "and the rest of the report is whole")
+        code_caps = re.findall(r'PREV_(?:BOOT_)?BYTES="\$\{AZ01_PREV_(?:BOOT_)?BYTES:-(\d+)\}"', code)
+        ok(code_caps == ["240000", "120000"] and 240000 < fatimg.REPORT_BYTES // 3, f"on the MX5 the section is at most 240 kB of the report's {fatimg.REPORT_BYTES}: {code_caps}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_previous_flex_starts_line_in_words():
+    def words(**kv):
+        return D.Report(_report(extra="".join(f"result {k}={v}\n" for k, v in kv.items()))).prev_words()
+    ok(D.Report(_report()).prev_words() is None, "a report from before this section existed shows no such line")
+    ok(words(prev_boots="0", prev_app="none") == "previous Flex starts: none found", "none found")
+    ok(words(prev_boots="x", prev_app="never") == "previous Flex starts: none found" and words(prev_boots="2", prev_app="none") == "previous Flex starts: none found",
+       "a count that is not a number, or no verdict: none found")
+    ok(words(prev_boots="3", prev_app="never", prev_reason="usb guard refused (612 MiB free)") ==
+       "previous Flex starts: 3 found, app never started: usb guard refused (612 MiB free)", "JP's example")
+    ok(words(prev_boots="3", prev_app="never", prev_reason="") == "previous Flex starts: 3 found, app never started", "no reason given")
+    ok(words(prev_boots="1", prev_app="exited", prev_last="a | b") == "previous Flex starts: 1 found, app started then exited: a | b", "exited, with the last lines")
+    ok(words(prev_boots="1", prev_app="running", prev_last="") == "previous Flex starts: 1 found, app started and was still running at the last line", "still running")
+    class Ui:
+        def __init__(self): self.lines = []
+        def say(self, text=""): self.lines.append(text)
+        green = red = staticmethod(lambda t: t)
+        def t(self, a, b): return b
+    ui = Ui()
+    rep = D.Report(_report(extra="result prev_boots=3\nresult prev_app=never\nresult prev_reason=usb guard refused (612 MiB free)\nresult prev_last=\n"))
+    D._show_report(ui, rep)
+    shown = [l.strip() for l in ui.lines]
+    ok("previous Flex starts: 3 found, app never started: usb guard refused (612 MiB free)" in shown
+       and shown.index("previous Flex starts: 3 found, app never started: usb guard refused (612 MiB free)") == shown.index(rep.data_words()) + 1,
+       "the results on screen have the line, right after the data drive line")
+    saved = D.shareable_text(_Scrub(), rep, "the log")
+    ok("  previous Flex starts: 3 found, app never started: usb guard refused (612 MiB free)" in saved.split("=== the MX5's report ===")[0], "and so does the saved report's summary")
+    long = words(prev_boots="1", prev_app="exited", prev_last="z" * 2000 + "\x1b[31m")
+    ok(len(long) < 420 and "\x1b" not in long, "a long or odd last line is cut and cleaned")
+
+
 def test_data_drive_line_and_the_free_space_warning():
     from hrpatch import stage1 as S1
     ok(D.FIRST_BOOT_FREE_MIB == S1.FREE_FLOOR_MIB == S1.USB_CAP_MIB + 500 == 756,
@@ -470,15 +708,32 @@ def test_test_suites_leave_no_scratch_folders_in_the_temp_folder():
 
 
 def test_env_key_names_are_compared_with_the_tested_unit():
-    ok(len(D.TESTED_ENV_KEYS) == 38 and {"az01_bootcmd", "board_name", "vendor", "scan_dev_for_boot_part"} <= D.TESTED_ENV_KEYS, "the tested unit's 38 names")
+    want = """arch az01_bootcmd az01_recovercmd baudrate board board_name boot_a_script boot_extlinux boot_prefixes boot_script_dhcp
+        boot_scripts boot_targets bootargs bootcmd bootcmd_mmc0 bootcmd_mmc1 bootdelay cpu distro_bootcmd fastboot.partition-type:data
+        fastboot.partition-type:rootfs fdt_addr_r fdt_high initrd_high kernel_addr_r loadaddr mmc_boot partitions pxefile_addr_r
+        ramdisk_addr_r scan_dev_for_boot scan_dev_for_boot_part scan_dev_for_extlinux scan_dev_for_scripts scriptaddr serial# soc
+        splashpos stderr stdin stdout vendor""".split()
+    ok(len(want) == 42 and D.TESTED_ENV_KEYS == frozenset(want), "the tested unit's 42 names, exactly")
+    optional = {"fastboot.partition-type:data", "fastboot.partition-type:rootfs"}
+    ok(D.OPTIONAL_ENV_KEYS == optional and optional < D.TESTED_ENV_KEYS, "two of them are optional")
     rep = D.Report(_report())
     ok(rep.env_keys_words() == "env keys: same as the tested unit" and rep.board_lines()[-1] == "env keys: same as the tested unit", "the same names")
+    # the tested unit as it is now: 40 names, without the two fastboot.partition-type ones
+    now = sorted(D.TESTED_ENV_KEYS - optional)
+    ok(len(now) == 40 and D.Report(_report(env_keys=" ".join(now))).env_keys_words() == "env keys: same as the tested unit",
+       "without the two optional names it is still the same")
+    for one in sorted(optional):
+        ok(D.Report(_report(env_keys=" ".join(now + [one]))).env_keys_words() == "env keys: same as the tested unit", f"with only {one} too")
+    ok(D.Report(_report(env_keys=" ".join(sorted(D.TESTED_ENV_KEYS)))).env_keys == sorted(D.TESTED_ENV_KEYS),
+       "names with '.', ':' and '#' are kept as names")
     some = sorted(D.TESTED_ENV_KEYS - {"vendor", "soc"})
-    rep = D.Report(_report(env_keys=" ".join(some + ["zz_mod", "serial#"])))
-    ok(rep.env_keys_words() == "env keys: extra: serial# zz_mod; missing: soc vendor", f"extra and missing: {rep.env_keys_words()}")
+    rep = D.Report(_report(env_keys=" ".join(some + ["zz_mod", "fastboot.partition-type:extra"])))
+    ok(rep.env_keys_words() == "env keys: extra: fastboot.partition-type:extra zz_mod; missing: soc vendor", f"extra and missing: {rep.env_keys_words()}")
     ok(D.Report(_report(env_keys=" ".join(some))).env_keys_words() == "env keys: missing: soc vendor", "missing only")
+    ok(D.Report(_report(env_keys=" ".join(sorted(D.TESTED_ENV_KEYS - {"serial#", "arch"})))).env_keys_words() == "env keys: missing: arch serial#",
+       "the four names the first list lacked are compared like the rest")
     ok(D.Report(_report(env_keys=" ".join(sorted(D.TESTED_ENV_KEYS) + ["extra_one"]))).env_keys_words() == "env keys: extra: extra_one", "extra only")
-    for bad in ("unreadable", "", "a b $(reboot)", "name=value other", "x" * 65):
+    for bad in ("unreadable", "", "a b $(reboot)", "name=value other", "x" * 65, "a;b", "a/b"):
         ok(D.Report(_report(env_keys=bad)).env_keys_words() == "env keys: unreadable", f"not a list of names: {bad!r}")
     ok(D.Report(_report(env_keys=None)).board_lines() == ["board_name: az01 (original)", "board: AZ05B rev 2"],
        "a report from before this line existed shows no env line at all")
@@ -583,6 +838,7 @@ class _FakeDisks:
     def __init__(self, dev=None, report=None, mounted=True, extra=()):
         self.dev, self.report, self.mounted, self.extra = dev, report, mounted, list(extra)
         self.plain_reads = self.elevated_reads = 0
+        self.notes = ["the report disk as this computer saw it: one volume"]
     def candidates(self):
         res = [{"id": "/dev/disk0", "size": 500 * 10**9, "external": False, "usb": False, "removable": False, "vidpid": None, "volumes": []}]
         if self.dev is None or self.dev.flashed is not None:
@@ -817,6 +1073,68 @@ def test_windows_disks():
             n = len(started)
             ok(w.read_report_elevated(bad) == b"" and len(started) == n, f"an odd disk name is never run elevated: {bad!r}")
         ok("Do you want to allow" in w.elevation_words, "the words say which Windows prompt to expect")
+        ok(w.notes and all(n.startswith("Windows, report disk: ") for n in w.notes) and "read of the disk's own volume, by its volume path: ok" in " ".join(w.notes),
+           f"what Windows said is kept for the log: {w.notes[:1]}")
+
+        # ---- JP's Windows: the report disk has no partition table, so the partition chain is
+        # empty, but Windows mounted the volume and Get-Volume has it (here with a drive letter
+        # that is really a folder, and once with a volume path only)
+        def listing(report_volumes, chain=()):
+            d = [dict(x) for x in disks]
+            d[3] = dict(d[3], volumes=list(chain), partitions=0)
+            return json.dumps({"disks": d, "report_volumes": report_volumes}).encode()
+        good = {"label": "MX5REPORT", "fs": "FAT", "letter": "", "path": vol, "size": "1009152"}
+        for shape, rv in (("a list", [good]), ("one volume, unwrapped by PowerShell 5", good)):
+            w2 = D.WindowsDisks(run=_Runner([(("powershell.exe",), listing(rv))]))
+            c2 = {x["id"]: x for x in w2.candidates()}
+            ok(D._qualifies(c2["\\\\.\\PhysicalDrive3"]) and c2["\\\\.\\PhysicalDrive3"]["volumes"] == [] and c2["\\\\.\\PhysicalDrive3"]["partitions"] == 0,
+               f"{shape}: the disk still qualifies, with no partition and no volume in the chain")
+            data = w2.read_report("\\\\.\\PhysicalDrive3")
+            ok(data is not None and D.Report(D.report_bytes(data)).state == "pass", f"{shape}: the report is read from the volume Get-Volume gave, without elevation")
+            note = w2.notes[-1]
+            ok(note == "Windows, report disk: partitions: 0, volumes through them: 0, labels: []; volumes labelled MX5REPORT found directly: 1, of the report's size: 1, "
+               f"drive letter: no; read of the volume labelled MX5REPORT, by its volume path: ok, {len(data)} bytes", f"and the log line says how: {note}")
+            ok("Volume{" not in note and work not in note and "1234" not in note, "the log line has no path and no volume ID")
+        ok("Get-Volume | Where-Object { $_.FileSystemLabel -eq 'MX5REPORT' }" in D._WINDOWS_DISKS_PS and "report_volumes = @($rv)" in D._WINDOWS_DISKS_PS
+           and "partitions = [int]$np" in D._WINDOWS_DISKS_PS, "the same one PowerShell listing asks Get-Volume for the label directly")
+        ok(D.REPORT_VOLUME_MIN <= 1009152 <= D.REPORT_VOLUME_MAX and D.REPORT_VOLUME_MAX == 2 * D.REPORT_SIZE, "\"about 1 MiB\" is half to twice the report disk's size")
+        # by its drive letter
+        if os.name != "nt":
+            letter_dir = "Q:"                                       # on this system "Q:\\REPORT.TXT" is just a file name in the current folder
+            cwd = os.getcwd(); os.chdir(work)
+            try:
+                open("Q:\\REPORT.TXT", "wb").write(fatimg.read_report(fatimg.template(_report())))
+                w3 = D.WindowsDisks(run=_Runner([(("powershell.exe",), listing([dict(good, letter="Q", path="\\\\?\\Volume{cccc}\\")]))]))
+                ok(D.Report(D.report_bytes(w3.read_report("\\\\.\\PhysicalDrive3"))).state == "pass" and "drive letter: yes; read of the volume labelled MX5REPORT, by its drive letter: ok" in w3.notes[-1],
+                   f"with a drive letter it is read by the letter: {w3.notes[-1]}")
+                ok("cccc" not in w3.notes[-1] and "Q:" not in w3.notes[-1], "and neither the letter nor the volume ID is logged")
+            finally:
+                os.chdir(cwd)
+        # a volume that only has the label: wrong size, or not the report inside, or unreadable
+        big = dict(good, size="32000000000")
+        w4 = D.WindowsDisks(run=_Runner([(("powershell.exe",), listing([big]))]))
+        ok(w4.read_report("\\\\.\\PhysicalDrive3") is None and "found directly: 1, of the report's size: 0" in w4.notes[-1] and "no mounted report volume to read" in w4.notes[-1],
+           f"a big volume that merely has the label is not read: {w4.notes[-1]}")
+        other = os.path.join(work, "Volume{9999}")
+        open(other + "\\REPORT.TXT", "wb").write(b"my own notes, not the report\n") if os.name != "nt" else _mounted_volume(work, b"my own notes, not the report\n", name="Volume{9999}")
+        w5 = D.WindowsDisks(run=_Runner([(("powershell.exe",), listing([dict(good, path=other)]))]))
+        ok(w5.read_report("\\\\.\\PhysicalDrive3") is None and "bytes that are not the report" in w5.notes[-1], f"a REPORT.TXT that is not the report is not taken: {w5.notes[-1]}")
+        gone = dict(good, path=os.path.join(work, "Volume{no-such}"))
+        w6 = D.WindowsDisks(run=_Runner([(("powershell.exe",), listing([gone]))]))
+        ok(w6.read_report("\\\\.\\PhysicalDrive3") is None and re.search(r"by its volume path: error (FileNotFoundError|NotADirectoryError|OSError) \d+$", w6.notes[-1]),
+           f"a read error explains itself, by kind and number only: {w6.notes[-1]}")
+        ok("no-such" not in w6.notes[-1] and work not in w6.notes[-1], "without the path")
+        for _ in range(5):
+            w6.read_report("\\\\.\\PhysicalDrive3")
+        ok(len(w6.notes) == 1, "asked again while waiting, the same answer is noted once")
+        # nothing at all from Get-Volume either: says so, and the flow falls back to the elevated read
+        w7 = D.WindowsDisks(run=_Runner([(("powershell.exe",), listing([]))]))
+        ok(w7.read_report("\\\\.\\PhysicalDrive3") is None and w7.notes[-1] == "Windows, report disk: partitions: 0, volumes through them: 0, labels: []; "
+           "volumes labelled MX5REPORT found directly: 0, of the report's size: 0, drive letter: no; no mounted report volume to read", f"nothing mounted: {w7.notes[-1]}")
+        # another disk's volume labels are never written out
+        w8 = D.WindowsDisks(run=_Runner([(("powershell.exe",), listing([good]))]))
+        w8.read_report("\\\\.\\PhysicalDrive1")
+        ok("My Stick" not in " ".join(w8.notes) and "labels: ['other']" in w8.notes[-1], f"a label that is not the report's is logged as \"other\": {w8.notes[-1]}")
     finally:
         D._windows_run_elevated = saved
         shutil.rmtree(work, ignore_errors=True)
@@ -1000,7 +1318,15 @@ def test_app_check_that_passes_then_save_and_go_back():
                f"{where}: no serial, no user name, no other device's ID")
         ok("androidboot.serialno=<id>" in saved and "%USERPROFILE%\\AppData\\x" in saved and "USB\\VID_046D&PID_08E5\\<id>" in saved,
            "the report went through the sanitizer (VID and PID kept)")
-        ok("=== diagnostic report ===" in f.log and "androidboot.serialno=<id>" in f.log, "the report in the log did too")
+        ok("=== diagnostic report ===" in f.log and "=== end of diagnostic report ===" in f.log and "androidboot.serialno=<id>" in f.log, "the report in the log did too")
+        ok(f.log.count("result screen=pass") == 1 and saved.count("result screen=pass") == 1 and saved.count("=== end of Stage 1 probe ===") == 1,
+           "the saved file holds the MX5's report ONCE (the log's copy is left out there)")
+        ok("=== diagnostic report ===" not in saved and "(the MX5's report: see the section above)" in saved.split("=== the log of this run ===")[1]
+           and saved.index("=== the MX5's report ===") < saved.index("result screen=pass") < saved.index("=== the log of this run ==="),
+           "the log section points at the report's own section")
+        ok("$ fastboot" in saved.split("=== the log of this run ===")[1] and "report wait:" in saved.split("(the MX5's report: see the section above)")[0],
+           "and the log lines before and after the report are all still there")
+        ok("the report disk as this computer saw it: one volume" in f.log and "the report disk as this computer saw it" in saved, "what the system said about the report disk is logged")
         ok(re.search(r"report wait: \d+ s of at most 300 s; 1 disk change\(s\)", f.log) and "appeared: USB disk, VID:PID 0763:5017, 1048576 bytes" in f.log,
            "the log holds how long the wait was and which disk appeared, by VID:PID")
 
@@ -1156,14 +1482,32 @@ def test_screen_copy_is_plain_and_says_what_to_click():
         ok(jargon not in intro, f"the intro has no jargon: {jargon}")
     ok(A.APP_FLOW_BUTTON["diagnose"] == "Install Hardware Test", "the button's name is the one the engine uses in its messages")
     html = open(os.path.join(ROOT, "desktop", "ui", "index.html"), encoding="utf-8").read()
-    ok(re.search(r'<button[^>]*data-flow="diagnose"[^>]*>', html) and "<strong>Install Hardware Test</strong>" in html, "the start screen has the button")
+    # the start screen: two cards (Upgrade, Revert); the hardware test is a text link below the downloads line
     cards = html[html.index('<div class="cards">'):html.index('<p class="needs">')]
-    group = cards[:cards.index("</div>")]
-    ok([m for m in re.findall(r'data-flow="([a-z-]+)"', group)] == ["install", "restore", "diagnose"] and 'data-flow="diagnose"' not in cards[len(group):],
-       "it is grouped with Upgrade and Revert")
-    fine = html[html.index('class="fineprint"'):]
-    ok('data-flow="usb-test"' in fine and "diagnose" not in fine and "writes nothing" in fine, "and not next to the harmless USB test")
-    ok("Temporarily replaces your MX5's firmware" in group and "check" not in group.lower(), "its card says what it does, and does not call it a check")
+    ok(re.findall(r'<button class="card[^"]*" data-flow="([a-z-]+)"', html) == ["install", "restore"] and re.findall(r'data-flow="([a-z-]+)"', cards) == ["install", "restore"],
+       "Upgrade and Revert are the two cards, and there is no third")
+    ok("Install Hardware Test" not in html and "Temporarily replaces" not in html, "the third card and its words are gone")
+    css = open(os.path.join(ROOT, "desktop", "ui", "style.css"), encoding="utf-8").read()
+    ok(".cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; width: min(700px, 100%); }" in css, "the cards are a two-column grid again")
+    flat = " ".join(html.split())
+    link = ('<p class="fineprint">Hangs on the logo, or want to check your MX5 first? <button class="link" data-flow="diagnose">Install the hardware test</button>: '
+            'about 10 minutes, then go back to the original firmware or install Flex Prime.</p>')
+    ok(link in flat, "the hardware test is a text link with JP's sentence, styled like the USB test line")
+    ok(flat.index('<p class="needs">') < flat.index(link) < flat.index('<div class="backup-row">') < flat.index('data-flow="usb-test"'),
+       "it sits right below the downloads line")
+    ok(len(re.findall(r'data-flow="diagnose"', html)) == 1 and len(re.findall(r'<p class="fineprint">', html)) == 2 and "writes nothing" in flat[flat.index('data-flow="usb-test"'):],
+       "one link to it, next to the USB test line's own")
+    ok('<p class="risk">Unofficial, and at your own risk. Nothing on your MX5 changes until you confirm.</p>' in html and "FLASH" not in html and "TEST for" not in html,
+       "the footer names no word to type")
+    # the full notice and the word TEST stay on the hardware test's own screen
+    ok(D.TEST_WORD == "TEST" and " ".join("\n".join(D.HARDWARE_TEST_NOTICE).split()) == NOTICE and intro.startswith("\n".join(D.HARDWARE_TEST_NOTICE))
+       and "until you type TEST." in intro, "the notice and the TEST confirmation are unchanged on its own screen")
+    for doc, words in (("README.md", "the link **Install the hardware test** on the start screen, below Upgrade and Revert"),
+                       (os.path.join("desktop", "README.md"), "is a text link on the start screen, below the two cards (Upgrade and Revert)"),
+                       ("CHANGELOG.md", "is a text link on the app's start screen, below the two cards Upgrade and Revert")):
+        t = " ".join(open(os.path.join(ROOT, doc), encoding="utf-8").read().split())
+        ok(words in t and "next to Upgrade and Revert" not in t and "start screen with Upgrade and Revert" not in t and "TEST for the hardware test" not in t,
+           f"{doc} describes the link, not a card")
     for src in ("hrpatch/diagnose.py", "hrpatch/app.py", "desktop/ui/index.html", "desktop/ui/app.js", "README.md", "desktop/README.md", "docs/INSTALL.md"):
         ok("Check my MX5 first" not in open(os.path.join(ROOT, *src.split("/")), encoding="utf-8").read(), f"the old name is gone from {src}")
     ok("command-line tool" not in html, "and no longer sends people to the command line for it")

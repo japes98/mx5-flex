@@ -79,8 +79,10 @@ switch placed *after* the allow-list in `recon._fb_run` (default: Google's fastb
   Windows) and never needs one from the computer. It only unpacks the updater; nothing in it
   is run.
 - **Windows signing:** unsigned for the first builds.
-- **Install Hardware Test** (the CLI's `diagnose`) is on the start screen with Upgrade and
-  Revert, on macOS and Windows. It is not a harmless check, and the app says so before the write:
+- **Install Hardware Test** (the CLI's `diagnose`) is a text link on the start screen, below
+  the two cards (Upgrade and Revert) and the downloads line, on macOS and Windows: "Hangs on the
+  logo, or want to check your MX5 first? Install the hardware test". Its own screen carries the
+  full notice. It is not a harmless check, and the app says so before the write:
   "Install Hardware Test: this temporarily replaces your MX5's firmware with a test system. For
   about 10 minutes your MX5 can't be used as a pedal and stays on its loading screen; that's
   expected. When the test finishes, you choose: go back to the original firmware (about a minute),

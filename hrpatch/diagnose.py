@@ -43,6 +43,7 @@ REPORT_FILE = fatimg.FILE_NAME        # REPORT.TXT
 # The report disk only appears AFTER the on-device probe finishes (it can poll for late USB enum up
 # to ~180 s) and the device re-enumerates, so the host must wait well beyond that. Five minutes.
 POLL_DEADLINE_S = 300.0
+REPORT_VOLUME_MIN, REPORT_VOLUME_MAX = 524288, 2097152   # a volume "about 1 MiB": the report disk's
 MOUNT_WAIT_S = 20.0                   # how long to give the computer to mount the volume by itself
 
 NO_REPORT_LINES = (
@@ -64,11 +65,16 @@ FIRST_BOOT_FREE_MIB = 756
 # on stock 2.7). HeadRush's updater rewrites only the system, so a variable an earlier firmware
 # mod added or removed is still there after "back to stock"; the report says how the names differ.
 TESTED_ENV_KEYS = frozenset("""
-az01_bootcmd az01_recovercmd baudrate board board_name boot_a_script boot_extlinux boot_prefixes
+arch az01_bootcmd az01_recovercmd baudrate board board_name boot_a_script boot_extlinux boot_prefixes
 boot_script_dhcp boot_scripts boot_targets bootargs bootcmd bootcmd_mmc0 bootcmd_mmc1 bootdelay cpu
-distro_bootcmd fdt_addr_r fdt_high initrd_high kernel_addr_r loadaddr mmc_boot partitions
-pxefile_addr_r ramdisk_addr_r scan_dev_for_boot scan_dev_for_boot_part scan_dev_for_extlinux
-scan_dev_for_scripts scriptaddr soc splashpos stderr stdin stdout vendor""".split())
+distro_bootcmd fastboot.partition-type:data fastboot.partition-type:rootfs fdt_addr_r fdt_high
+initrd_high kernel_addr_r loadaddr mmc_boot partitions pxefile_addr_r ramdisk_addr_r scan_dev_for_boot
+scan_dev_for_boot_part scan_dev_for_extlinux scan_dev_for_scripts scriptaddr serial# soc splashpos
+stderr stdin stdout vendor""".split())
+# Two of them come and go (the tested unit's environment does not always show them), so they are
+# neither "extra" when present nor "missing" when absent.
+OPTIONAL_ENV_KEYS = frozenset(("fastboot.partition-type:data", "fastboot.partition-type:rootfs"))
+ENV_KEY_RE = r"^[A-Za-z0-9_.:#+-]{1,64}$"              # names may hold '.', ':' and '#'
 PARTS = (("screen", "Screen"), ("graphics", "Graphics"), ("sound", "Sound"), ("controls", "Controls"))
 
 
@@ -312,12 +318,17 @@ class LinuxDisks:
 # One PowerShell script, no administrator rights: every disk with its bus, size and volumes, and the
 # VID:PID of the USB device it hangs off (taken from the parent device's ID INSIDE the script: the
 # instance part of that ID, which is the device's serial, never leaves PowerShell).
+# The report disk has no partition table (the FAT volume starts at its first sector), and for such
+# a disk Get-Partition gives nothing, so the disk -> partition -> volume chain ends empty although
+# Windows has mounted the volume. So the volumes LABELLED MX5REPORT are also asked for directly.
 _WINDOWS_DISKS_PS = r"""
 $ErrorActionPreference = 'SilentlyContinue'
 $out = @()
 foreach ($d in Get-Disk) {
   $vols = @()
+  $np = 0
   foreach ($p in (Get-Partition -DiskNumber $d.Number)) {
+    $np += 1
     $v = $p | Get-Volume
     if ($v) { $vols += [pscustomobject]@{ label = [string]$v.FileSystemLabel; fs = [string]$v.FileSystem; letter = [string]$v.DriveLetter; path = [string]$v.Path } }
   }
@@ -327,9 +338,13 @@ foreach ($d in Get-Disk) {
     $par = (Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_Parent').Data
     if ($par -match 'VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})') { $vp = ($Matches[1] + ':' + $Matches[2]).ToLower() }
   } catch {}
-  $out += [pscustomobject]@{ number = [int]$d.Number; size = [string]$d.Size; bus = [string]$d.BusType; readonly = [bool]$d.IsReadOnly; boot = [bool]$d.IsBoot; system = [bool]$d.IsSystem; vidpid = $vp; volumes = $vols }
+  $out += [pscustomobject]@{ number = [int]$d.Number; size = [string]$d.Size; bus = [string]$d.BusType; readonly = [bool]$d.IsReadOnly; boot = [bool]$d.IsBoot; system = [bool]$d.IsSystem; vidpid = $vp; partitions = [int]$np; volumes = $vols }
 }
-ConvertTo-Json -InputObject @($out) -Depth 5 -Compress
+$rv = @()
+foreach ($v in (Get-Volume | Where-Object { $_.FileSystemLabel -eq 'MX5REPORT' })) {
+  $rv += [pscustomobject]@{ label = [string]$v.FileSystemLabel; fs = [string]$v.FileSystem; letter = [string]$v.DriveLetter; path = [string]$v.Path; size = [string]$v.Size }
+}
+ConvertTo-Json -InputObject ([pscustomobject]@{ disks = @($out); report_volumes = @($rv) }) -Depth 6 -Compress
 """
 
 
@@ -347,8 +362,10 @@ class WindowsDisks:
 
     def __init__(self, gui=False, run=_run):
         self.gui, self._run = gui, run
+        self.notes = []                                  # what Windows said about the report disk, for the log
 
-    def candidates(self):
+    def _listing(self):
+        """(disks, volumes labelled MX5REPORT) as PowerShell reported them."""
         import json
         out = self._run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                          "-Command", _WINDOWS_DISKS_PS], timeout=60, text=True)
@@ -356,20 +373,37 @@ class WindowsDisks:
             data = json.loads(out.strip()) if out and out.strip() else []
         except ValueError:
             data = []
+        direct = []
+        if isinstance(data, dict) and "disks" in data:
+            direct = data.get("report_volumes") or []
+            data = data.get("disks") or []
         if isinstance(data, dict):                     # PowerShell 5 unwraps a one-item list
             data = [data]
+        if isinstance(direct, dict):
+            direct = [direct]
+        return ([d for d in data or [] if isinstance(d, dict)],
+                [v for v in direct if isinstance(v, dict)])
+
+    @staticmethod
+    def _mount(v):
+        letter = (v.get("letter") or "").strip("\x00 ")
+        return f"{letter}:\\" if letter else (v.get("path") or None)
+
+    def candidates(self):
+        return self._candidates(self._listing()[0])
+
+    def _candidates(self, data):
         res = []
-        for d in data or []:
-            if not isinstance(d, dict) or d.get("number") is None:
+        for d in data:
+            if d.get("number") is None:
                 continue
             vols = d.get("volumes") or []
             if isinstance(vols, dict):
                 vols = [vols]
             volumes = []
             for v in vols:
-                letter = (v.get("letter") or "").strip("\x00 ")
-                mount = f"{letter}:\\" if letter else (v.get("path") or None)
-                volumes.append({"label": v.get("label") or "", "mount": mount, "dev": v.get("path") or ""})
+                volumes.append({"label": v.get("label") or "", "mount": self._mount(v), "dev": v.get("path") or "",
+                                "letter": bool((v.get("letter") or "").strip("\x00 "))})
             usb = str(d.get("bus", "")).upper() == "USB"
             external = usb and not d.get("boot") and not d.get("system")
             size = d.get("size")
@@ -380,6 +414,7 @@ class WindowsDisks:
                 "usb": usb,
                 "removable": bool(external or d.get("readonly")),
                 "vidpid": (d.get("vidpid") or None),
+                "partitions": d.get("partitions") if isinstance(d.get("partitions"), int) else None,
                 "volumes": volumes,
             })
         return res
@@ -388,16 +423,59 @@ class WindowsDisks:
         return next((c.get("vidpid") for c in self.candidates() if c["id"] == disk_id), None)
 
     def read_report(self, disk_id):
-        for c in self.candidates():
-            if c["id"] != disk_id:
-                continue
-            for v in c.get("volumes", []):
+        """REPORT.TXT from the mounted volume: first the volumes Windows lists under this disk's
+        partitions, then the volumes labelled MX5REPORT that Get-Volume gives directly (size about
+        1 MiB), by drive letter or by volume path. A directly found volume is not tied to the disk
+        by Windows, so what it holds must start like the report. What Windows said goes in `notes`
+        for the log: counts, labels and yes/no only, never a path, a volume ID or a serial."""
+        disks, direct = self._listing()
+        tries, words = [], []
+        mine = [c for c in self._candidates(disks) if c["id"] == disk_id]
+        for c in mine:
+            vols = c.get("volumes", [])
+            words.append(f"partitions: {c['partitions'] if c.get('partitions') is not None else 'unknown'}, "
+                         f"volumes through them: {len(vols)}, labels: {[_label_words(v.get('label')) for v in vols]}")
+            for v in vols:
                 if v.get("label") == REPORT_LABEL and v.get("mount"):
-                    m = v["mount"]
-                    data = _read_file(m + ("" if m.endswith("\\") else "\\") + REPORT_FILE)
-                    if data:
-                        return data
-        return None
+                    tries.append((v["mount"], "the disk's own volume", v.get("letter"), False))
+        if not mine:
+            words.append("the disk is not in the list any more")
+        fits = []
+        for v in direct:
+            size = str(v.get("size") or "")
+            if (v.get("label") or "") != REPORT_LABEL or (size.isdigit() and not REPORT_VOLUME_MIN <= int(size) <= REPORT_VOLUME_MAX):
+                continue
+            fits.append(v)
+            if self._mount(v):
+                tries.append((self._mount(v), f"the volume labelled {REPORT_LABEL}", bool((v.get("letter") or "").strip("\x00 ")), True))
+        words.append(f"volumes labelled {REPORT_LABEL} found directly: {len(direct)}, of the report's size: {len(fits)}, "
+                     f"drive letter: {'yes' if any((v.get('letter') or '').strip(chr(0) + ' ') for v in fits) else 'no'}")
+        data, seen = None, set()
+        for mount, what, letter, check in tries:
+            if mount in seen:
+                continue
+            seen.add(mount)
+            how = f"{what}, by its {'drive letter' if letter else 'volume path'}"
+            try:
+                with open(mount + ("" if mount.endswith("\\") else "\\") + REPORT_FILE, "rb") as f:
+                    got = f.read(REPORT_SIZE)
+            except OSError as e:                             # the message would hold the path: number only
+                words.append(f"read of {how}: error {type(e).__name__} {getattr(e, 'winerror', None) or e.errno}")
+                continue
+            if not got:
+                words.append(f"read of {how}: empty")
+            elif check and not got.startswith(REPORT_MAGIC):
+                words.append(f"read of {how}: {len(got)} bytes that are not the report")
+            else:
+                words.append(f"read of {how}: ok, {len(got)} bytes")
+                data = got
+                break
+        if not tries:
+            words.append("no mounted report volume to read")
+        note = "Windows, report disk: " + "; ".join(words)
+        if not self.notes or self.notes[-1] != note:         # asked once a second while waiting
+            self.notes.append(note)
+        return data
 
     def read_report_elevated(self, disk_id):
         if not re.match(r"^\\\\\.\\PhysicalDrive\d+$", disk_id):
@@ -411,6 +489,12 @@ class WindowsDisks:
         finally:
             try: os.unlink(tmp)
             except OSError: pass
+
+
+def _label_words(label):
+    """A volume's label for the log: the report's own label as it is, any other only as "other"
+    (a label can be a person's name)."""
+    return REPORT_LABEL if label == REPORT_LABEL else ("none" if not label else "other")
 
 
 def _self_command():
@@ -553,7 +637,7 @@ class Report:
         self.board = self.board_name if self.board_name in BOARD_WORDS else None
         # the NAMES of the U-Boot environment's variables (never their values)
         names = (r.get("env_keys") or "").split()
-        ok_names = [n for n in names if re.match(r"^[A-Za-z0-9_.#+-]{1,64}$", n)]
+        ok_names = [n for n in names if re.match(ENV_KEY_RE, n)]
         self.env_keys = sorted(set(ok_names)) if names and names != ["unreadable"] and len(ok_names) == len(names) else None
         # the data drive: size and free space in KiB, and Flex's USB transfer image in the hybrid folder
         def kb(key):
@@ -597,7 +681,7 @@ class Report:
         if self.env_keys is None:
             return "env keys: unreadable"
         have = set(self.env_keys)
-        extra, missing = sorted(have - TESTED_ENV_KEYS), sorted(TESTED_ENV_KEYS - have)
+        extra, missing = sorted(have - TESTED_ENV_KEYS), sorted(TESTED_ENV_KEYS - OPTIONAL_ENV_KEYS - have)
         if not extra and not missing:
             return "env keys: same as the tested unit"
         return "env keys: " + "; ".join(p for p in ("extra: " + " ".join(extra) if extra else "",
@@ -610,6 +694,26 @@ class Report:
         if self.data_total_kb is None or self.data_free_kb is None:
             return "data drive: unreadable"
         return f"data drive: {_size_words(self.data_total_kb)}, {_size_words(self.data_free_kb)} free"
+
+    def prev_words(self):
+        """What the journal of the earlier Flex starts says, in one line; None when the report
+        has no such section (an older test system)."""
+        r = self.results
+        if "prev_boots" not in r:
+            return None
+        n, app = r.get("prev_boots") or "", r.get("prev_app") or "none"
+        if not n.isdigit() or int(n) == 0 or app == "none":
+            return "previous Flex starts: none found"
+        def clean(v):
+            return re.sub(r"[^\x20-\x7e]+", " ", v or "").strip()[:340]
+        reason, last = clean(r.get("prev_reason")), clean(r.get("prev_last"))
+        if app == "never":
+            words = "app never started" + (f": {reason}" if reason else "")
+        elif app == "exited":
+            words = "app started then exited" + (f": {last}" if last else "")
+        else:
+            words = "app started and was still running at the last line" + (f": {last}" if last else "")
+        return f"previous Flex starts: {int(n)} found, {words}"
 
     def data_low(self):
         """True when free space is below what Flex Prime's first start needs. Same sum as the
@@ -874,10 +978,24 @@ def _collect_report(ui, logger, disks, before):
         ui.say("  This computer didn't open the report disk by itself, so reading the report")
         ui.say(f"  needs administrator rights, once, for this one read. Nothing is written ({disks.elevation_words}).")
     ui.say("  Reading the report ...")
-    report = read_and_parse(disks, disk_id, elevate=why, wait=MOUNT_WAIT_S)
-    logger.write("=== diagnostic report ===\n" + report.text)
+    try:
+        report = read_and_parse(disks, disk_id, elevate=why, wait=MOUNT_WAIT_S)
+    finally:
+        for note in getattr(disks, "notes", None) or []:        # what the system said about the report disk
+            logger.write(note)
+    logger.write(REPORT_LOG_BEGIN + "\n" + report.text.rstrip("\n") + "\n" + REPORT_LOG_END)
     ui.say("  " + ui.green("Reading the report ... done"))
     return report
+
+
+# The run's log holds the MX5's report between these two lines. The file "Save report to share"
+# writes has the report as a section of its own, so there the copy inside the log is left out.
+REPORT_LOG_BEGIN, REPORT_LOG_END = "=== diagnostic report ===", "=== end of diagnostic report ==="
+
+
+def _log_without_report(log_text):
+    a, b = re.escape(REPORT_LOG_BEGIN), re.escape(REPORT_LOG_END)
+    return re.sub(rf"(?ms)^{a}[ \t]*\n.*?^{b}[ \t]*$", "(the MX5's report: see the section above)", log_text)
 
 
 def _log_wait(logger, waited, events):
@@ -934,6 +1052,8 @@ def _show_report(ui, report):
             ui.say(f"    internal storage running as: {report.emmc_timing}")
         if report.data_words():
             ui.say(f"    {report.data_words()}")
+        if report.prev_words():
+            ui.say(f"    {report.prev_words()}")
         if report.failed_units not in (None, "0", "unknown"):
             ui.say(f"    {report.failed_units} system service(s) didn't start (details are in the report)")
     ui.say("")
@@ -1051,12 +1171,13 @@ def shareable_text(logger, report, log_text):
             for key, label in PARTS:
                 out.append(f"  {label:<9} {'OK' if getattr(report, key) else 'not found'}")
             out += [f"  {line}" for line in report.board_lines() + ([report.data_words()] if report.data_words() else [])
-                    + report.raw_lines()]
+                    + ([report.prev_words()] if report.prev_words() else []) + report.raw_lines()]
             out += report.data_warning()
             if report.emmc_timing:
                 out.append(f"  internal storage running as: {report.emmc_timing}")
         out.append("")
         out += ["=== the MX5's report ===", report.text.rstrip(), ""]
+        log_text = _log_without_report(log_text)
     out += ["=== the log of this run ===", log_text.rstrip(), ""]
     return logger.scrub("\n".join(out))
 

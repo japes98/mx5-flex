@@ -12,8 +12,8 @@ the toolkit — you do those steps yourself.
   message if the MX5 2.7 rootfs has no such file, the boot-layout gate requires it, and a new
   gate compares it with the stock file. The known-good pin for the firmware changes (one more
   entry: 7952), and the check image is pinned as well.
-- **"Install Hardware Test"** is on the app's start screen with Upgrade and Revert (Mac and
-  Windows) and is still `./mx5-flex diagnose` in a terminal. It temporarily replaces the
+- **"Install Hardware Test"** is a text link on the app's start screen, below the two cards
+  Upgrade and Revert (Mac and Windows), and is still `./mx5-flex diagnose` in a terminal. It temporarily replaces the
   MX5's firmware with a test system, and says so before the write. Same safety rules as the
   install: only `rootfs` is written, a word is typed first (TEST), the image is built from your own updaters, gated, and pinned. The
   report now comes back on a tiny FAT disk (`MX5REPORT`, one file `REPORT.TXT`) that a Mac or a
@@ -35,6 +35,25 @@ the toolkit — you do those steps yourself.
   free space is below the 756 MB that Flex Prime's first start needs (its 256 MB USB transfer
   image plus the 500 MB its own script keeps in reserve; below that the firmware's guard holds
   the app back and the MX5 stays on its logo).
+- **The journal of the earlier Flex Prime starts is kept for the hardware test.** Flex Prime
+  keeps a journal on the data partition, in its `/var` overlay, and the step that wipes the
+  overlays when another image starts (`az01-hybrid-overlay-fresh`) used to delete it just before
+  the hardware test could read it. It now moves the journal folder to `system/prev-journal`
+  first (a rename, replacing an older one, kept within the journal's own 32 MiB cap), and wipes
+  the rest as before. The hardware test's own journal is not kept. The test reads it read-only
+  and its report has a section "previous Flex starts": the list of starts and, for the last
+  three, the app's and the USB guard's lines, the data bind's and the freshener's lines, failed
+  units, kernel warnings and errors, and whether the app was started at all. The summary has
+  one line, such as "previous Flex starts: 3 found, app never started: usb guard refused
+  (612 MiB free)". This changes both images, so both known-good pins change.
+- Windows: the report is read from the mounted `MX5REPORT` volume even when Windows lists no
+  partition for the report disk (the volume is also asked for directly by its label), so the
+  administrator prompt is no longer needed there. The log says what Windows reported for the
+  report disk: counts, labels and yes/no, never a path or an ID.
+- The list of U-Boot variable names of the tested unit is complete (42 names; the two
+  `fastboot.partition-type:*` names are optional), and names with `.` or `:` are kept.
+- The saved report holds the MX5's report once (the copy inside the run's log is left out).
+- The start screen's footer reads "Nothing on your MX5 changes until you confirm."
 - Tests: scratch folders (`hr tools *`, `hr7z-*`, `hrd-*`, `hrsys-*`, `hrux-*`, `hrw-*`,
   `hrwin-*`) are removed when a test run ends.
 - **Logs and everything shown on screen no longer name you.** One sanitizer

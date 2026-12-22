@@ -39,6 +39,7 @@ PROBE_IMG="${AZ01_EXTRA_LUN_FILE:-$PROBE_DIR/probe.img}"
 PROBE_TXT="$PROBE_DIR/probe.txt"
 PROBE_HEAD="$PROBE_DIR/probe.head"
 PROBE_DATA="$PROBE_DIR/probe.data"
+PROBE_PREV="$PROBE_DIR/probe.prev"
 PROBE_TAIL="$PROBE_DIR/probe.tail"
 TEMPLATE="${AZ01_REPORT_TEMPLATE:-/usr/lib/az01/report-template.img}"
 REPORT_SEEK="${AZ01_REPORT_SEEK:-23}"     # REPORT.TXT's first 512-byte sector on the disk
@@ -131,7 +132,7 @@ if [ -n "$env_node" ]; then
     v=$(printf '%s\n' "$env_all" | grep '^board_name=' | head -n 1 | sed -e 's/^board_name=//' | tr -cd 'A-Za-z0-9._-' | head -c 32)
     [ -n "$v" ] && env_board_name="$v"
     # the variables' NAMES only, sorted, on one line
-    v=$(printf '%s\n' "$env_all" | sed -n -e 's/^\([A-Za-z0-9_.#+-]\{1,64\}\)=.*/\1/p' | sort | head -n 400 | tr '\n' ' ' | sed -e 's/ $//')
+    v=$(printf '%s\n' "$env_all" | sed -n -e 's/^\([A-Za-z0-9_.:#+-]\{1,64\}\)=.*/\1/p' | sort | head -n 400 | tr '\n' ' ' | sed -e 's/ $//')
     [ -n "$v" ] && env_keys="$v"
     # the values of the seven boot variables, each cut to 2000 characters
     env_boot=$(printf '%s\n' "$env_all" | grep -e '^bootcmd=' -e '^bootargs=' -e '^boot_targets=' -e '^boot_scripts=' \
@@ -365,6 +366,82 @@ publish() {
 # is already on the disk.
 publish "$PROBE_HEAD" "$PROBE_TAIL"
 
+# ---- THEN the journal of the earlier Flex starts. The live image keeps its journal on the data
+# partition, and az01-hybrid-overlay-fresh moved it to system/prev-journal before it wiped the
+# overlays for this system. Read-only (journalctl -D reads, nothing is written there). At most
+# the last three starts, each cut to PREV_BOOT_BYTES, the newest first and the whole section cut
+# to PREV_BYTES: so when it is too long the OLDEST start is the one that loses lines. No host
+# names (--no-hostname), and everything goes through mask() like the rest.
+PREV_JOURNAL="${AZ01_PREV_JOURNAL:-$DATA_MP/system/prev-journal}"
+PREV_BYTES="${AZ01_PREV_BYTES:-240000}"
+PREV_BOOT_BYTES="${AZ01_PREV_BOOT_BYTES:-120000}"
+prev_boots=0; prev_app=none; prev_reason=; prev_last=; prev_ids=; prev_newest=
+: > "$PROBE_PREV.boots" 2>/dev/null || true
+if [ -d "$PREV_JOURNAL" ]; then
+    journalctl -D "$PREV_JOURNAL" --list-boots --no-pager > "$PROBE_PREV.boots" 2>/dev/null || true
+    # a start's line is: index, 32 hex digits of boot id, first and last time
+    v=$(awk 'length($2) == 32 && $2 !~ /[^0-9a-f]/ { print $2 }' "$PROBE_PREV.boots" 2>/dev/null)
+    prev_boots=$(printf '%s\n' "$v" | grep -c . 2>/dev/null)
+    [ -n "$prev_boots" ] || prev_boots=0
+    # the last three, the newest first
+    prev_ids=$(printf '%s\n' "$v" | grep . 2>/dev/null | tail -n 3 | awk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }')
+    prev_newest=$(printf '%s\n' "$prev_ids" | head -n 1)
+fi
+if [ -n "$prev_newest" ]; then
+    # The one-line answer, from the newest start: did the app start at all, and did it stop?
+    # (systemd's own lines about the unit: "Starting", "Started", "Main process exited",
+    # "Failed with result"; the usb guard says why it refused.)
+    journalctl -D "$PREV_JOURNAL" -b "$prev_newest" -u evil.service -o cat --no-pager 2>/dev/null | tail -n 400 > "$PROBE_PREV.evil" || true
+    journalctl -D "$PREV_JOURNAL" -b "$prev_newest" -u az01-hybrid-usb-guard.service -o cat --no-pager 2>/dev/null | tail -n 50 > "$PROBE_PREV.guard" || true
+    prev_app=never
+    grep -q -E "^(Starting|Started) " "$PROBE_PREV.evil" 2>/dev/null && prev_app=running
+    [ "$prev_app" = running ] && grep -q -E "Main process exited|Failed with result|Deactivated successfully|^Stopped " "$PROBE_PREV.evil" 2>/dev/null && prev_app=exited
+    prev_last=$(grep . "$PROBE_PREV.evil" 2>/dev/null | tail -n 2 | cut -c 1-160 | tr '\n' '|' | sed -e 's/|$//' -e 's/|/ | /g')
+    if [ "$prev_app" = never ]; then
+        v=$(sed -n -e 's/.*only \([0-9][0-9]*\) MiB effective free.*refusing.*/\1/p' "$PROBE_PREV.guard" 2>/dev/null | tail -n 1)
+        [ -n "$v" ] && prev_reason="usb guard refused ($v MiB free)"
+        [ -z "$prev_reason" ] && grep -q "refusing" "$PROBE_PREV.guard" 2>/dev/null && prev_reason="usb guard refused (could not read the free space)"
+        [ -z "$prev_reason" ] && grep -q "Dependency failed" "$PROBE_PREV.evil" 2>/dev/null && prev_reason="something it needs failed first"
+        [ -z "$prev_reason" ] && [ -s "$PROBE_PREV.evil" ] && prev_reason="no start was logged"
+        [ -z "$prev_reason" ] && prev_reason="the start never got as far as the app"
+    fi
+fi
+{
+    echo "=== previous Flex starts (the journal the live system kept; newest first, at most 3) ==="
+    echo "result prev_boots=$prev_boots"
+    echo "result prev_app=$prev_app"
+    echo "result prev_reason=$prev_reason"
+    echo "result prev_last=$prev_last"
+    if [ ! -d "$PREV_JOURNAL" ]; then
+        echo "(no journal of earlier starts at $PREV_JOURNAL: Flex has not started on this MX5 since it was installed, or its journal was not kept)"
+    else
+        echo "--- the starts in the journal (journalctl --list-boots) ---"
+        tail -n 40 "$PROBE_PREV.boots" 2>&1
+        [ "$prev_boots" = 0 ] && echo "(the journal holds no start)"
+    fi
+    for b in $prev_ids; do
+        {
+            echo
+            echo "=== previous Flex start, boot $b ==="
+            grep -- "$b" "$PROBE_PREV.boots" 2>/dev/null | head -n 1
+            n=$(journalctl -D "$PREV_JOURNAL" -b "$b" -u evil.service -o cat --no-pager 2>/dev/null | grep -c -E "^(Starting|Started) " 2>/dev/null)
+            if [ "${n:-0}" -gt 0 ] 2>/dev/null; then echo "reached the start of evil.service (the app): yes"; else echo "reached the start of evil.service (the app): no"; fi
+            echo "--- evil.service and az01-hybrid-usb-guard.service ---"
+            journalctl -D "$PREV_JOURNAL" -b "$b" -u evil.service -u az01-hybrid-usb-guard.service --no-pager --no-hostname 2>&1 | tail -n 150
+            echo "--- az01-hybrid-data.service and az01-hybrid-overlay-fresh.service ---"
+            journalctl -D "$PREV_JOURNAL" -b "$b" -u az01-hybrid-data.service -u az01-hybrid-overlay-fresh.service --no-pager --no-hostname 2>&1 | tail -n 60
+            echo "--- failed units (systemd's own warnings and errors that say so) ---"
+            journalctl -D "$PREV_JOURNAL" -b "$b" -p 4 _PID=1 --no-pager --no-hostname 2>&1 | grep -i "fail" | tail -n 40
+            echo "--- kernel warnings and errors (priority 4 and worse) ---"
+            journalctl -D "$PREV_JOURNAL" -b "$b" -p 4 _TRANSPORT=kernel --no-pager --no-hostname 2>&1 | tail -n 200
+        } 2>&1 | head -c "$PREV_BOOT_BYTES"
+    done
+    echo
+} 2>&1 | head -c "$PREV_BYTES" > "$PROBE_PREV" 2>/dev/null || true
+echo >> "$PROBE_PREV" 2>/dev/null || true
+rm -f "$PROBE_PREV.boots" "$PROBE_PREV.evil" "$PROBE_PREV.guard" 2>/dev/null || true
+publish "$PROBE_HEAD" "$PROBE_PREV" "$PROBE_TAIL"
+
 # ---- THEN the data partition: space, and NAMES ONE LEVEL DEEP of four folders. Read-only: df
 # and ls only. Never a file's contents, never a second level (rig, preset and IR names stay on
 # the MX5), and a link's target is cut off. The section goes in before the full kernel log.
@@ -383,7 +460,7 @@ publish "$PROBE_HEAD" "$PROBE_TAIL"
     done
     echo
 } > "$PROBE_DATA" 2>&1 || true
-publish "$PROBE_HEAD" "$PROBE_DATA" "$PROBE_TAIL"
-rm -f "$PROBE_HEAD" "$PROBE_DATA" "$PROBE_TAIL" 2>/dev/null || true
+publish "$PROBE_HEAD" "$PROBE_PREV" "$PROBE_DATA" "$PROBE_TAIL"
+rm -f "$PROBE_HEAD" "$PROBE_PREV" "$PROBE_DATA" "$PROBE_TAIL" 2>/dev/null || true
 
 exit 0

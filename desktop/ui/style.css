@@ -20,7 +20,7 @@ button:disabled { cursor: default; }
 .wordmark { width: min(520px, 70vw); filter: drop-shadow(0 0 28px rgba(232, 32, 42, .45)); }
 .wordmark.small { width: 150px; filter: drop-shadow(0 0 10px rgba(232, 32, 42, .35)); }
 .tagline { margin: 0 0 10px; color: var(--dim); letter-spacing: .14em; text-transform: uppercase; font-size: 12px; }
-.cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; width: min(860px, 100%); }
+.cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; width: min(700px, 100%); }
 .card {
   position: relative; text-align: left; padding: 22px 18px 18px; border-radius: 14px; min-height: 150px;
   background: linear-gradient(180deg, var(--panel-2), var(--panel)); border: 1px solid var(--line);

@@ -2213,6 +2213,108 @@ def test_backup_gadget_boot_lun_drop():
     for d in (sb, udc, cfg): shutil.rmtree(d, ignore_errors=True)
     print("OK backup_gadget_boot_lun_drop: unopenable boot0 dropped; main eMMC + boot1 still READY")
 
+def test_overlay_freshener_keeps_the_journal_across_an_image_change():
+    """az01-hybrid-overlay-fresh.sh, run for real: on a build-id change the /var overlay's journal
+    is MOVED to system/prev-journal (a rename, replacing an older one, trimmed to the cap) and
+    everything else in the overlay dirs is wiped as before; the same id changes nothing; the
+    hardware test's own journal is not kept."""
+    if not sys.platform.startswith("linux"):
+        print("SKIP overlay_freshener_keeps_the_journal: a Linux shell script (it runs on the MX5)"); return
+    import subprocess, time
+    from hrpatch import stage1
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hrpatch", "assets", "az01-hybrid-overlay-fresh.sh")
+    work = _scratch("hrtest-fresh-")
+    data, idf = os.path.join(work, "data"), os.path.join(work, "build-id")
+    sysd = os.path.join(data, "system")
+    jdir = os.path.join(sysd, "var/overlay/log/journal")
+    prev = os.path.join(sysd, "prev-journal")
+    mid = "0123456789abcdef0123456789abcdef"
+
+    def put(path, content=b"x"):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "wb").write(content)
+
+    def fill(tag, journal=True):
+        for rel in ("etc/overlay/hostname", "etc/.work/work/x", "var/overlay/lib/thing", "var/overlay/log/other.log", "var/.work/work/y"):
+            put(os.path.join(sysd, rel), tag.encode())
+        if journal:
+            put(os.path.join(jdir, mid, "system.journal"), b"JOURNAL-" + tag.encode())
+            put(os.path.join(jdir, mid, "system@old.journal"), b"OLD-" + tag.encode())
+
+    def run(build_id, **env):
+        open(idf, "w").write(build_id + "\n")
+        return subprocess.run(["sh", script], env=dict(os.environ, AZ01_DATA_MP=data, AZ01_BUILD_ID_FILE=idf, **env),
+                              capture_output=True, text=True, timeout=60)
+
+    def tree(root):
+        return sorted(os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs)
+
+    # 1. the live system ran (its journal is in the /var overlay); now the hardware test boots
+    fill("live1"); put(os.path.join(sysd, ".az01-hybrid-build-id"), b"live-aaaa\n")
+    put(os.path.join(data, "Evil", "evil.db"), b"the user's data")
+    ino = os.stat(os.path.join(jdir, mid, "system.journal")).st_ino
+    r = run("diag-bbbb")
+    assert r.returncode == 0 and "kept the journal" in r.stdout, r.stdout + r.stderr
+    assert tree(prev) == [f"{mid}/system.journal", f"{mid}/system@old.journal"], tree(prev)
+    assert open(os.path.join(prev, mid, "system.journal"), "rb").read() == b"JOURNAL-live1"
+    assert os.stat(os.path.join(prev, mid, "system.journal")).st_ino == ino, "the journal was copied, not renamed"
+    for d in ("etc/overlay", "etc/.work", "var/overlay", "var/.work"):
+        assert not os.path.exists(os.path.join(sysd, d)), f"{d} was not wiped"
+    assert tree(sysd) == [".az01-hybrid-build-id", f"prev-journal/{mid}/system.journal", f"prev-journal/{mid}/system@old.journal"], tree(sysd)
+    assert open(os.path.join(sysd, ".az01-hybrid-build-id")).read() == "diag-bbbb\n"
+    assert open(os.path.join(data, "Evil", "evil.db"), "rb").read() == b"the user's data", "nothing outside system/ is touched"
+
+    # 2. the same image again: nothing changes (overlays AND the kept journal stay)
+    fill("diag1")
+    before = tree(sysd)
+    r = run("diag-bbbb")
+    assert r.returncode == 0 and "unchanged" in r.stdout and tree(sysd) == before
+    assert open(os.path.join(prev, mid, "system.journal"), "rb").read() == b"JOURNAL-live1"
+
+    # 3. a newer hardware test, then back to live: the test's OWN journal is wiped with the rest,
+    #    and the journal of the Flex starts is still the kept one
+    for new_id in ("diag-cccc", "live-aaaa"):
+        fill("diagN")
+        r = run(new_id)
+        assert r.returncode == 0 and "kept the journal" not in r.stdout, r.stdout
+        assert not os.path.exists(os.path.join(sysd, "var/overlay")) and not os.path.exists(os.path.join(sysd, "etc/overlay"))
+        assert open(os.path.join(prev, mid, "system.journal"), "rb").read() == b"JOURNAL-live1", "a hardware test's journal replaced the Flex one"
+
+    # 4. live ran again and failed again; the hardware test comes back: the NEWER journal replaces the older
+    fill("live2")
+    os.remove(os.path.join(jdir, mid, "system@old.journal"))
+    r = run("diag-cccc")
+    assert r.returncode == 0 and tree(prev) == [f"{mid}/system.journal"], tree(prev)
+    assert open(os.path.join(prev, mid, "system.journal"), "rb").read() == b"JOURNAL-live2"
+
+    # 5. no journal in the overlay: the older kept one stays, the rest is wiped
+    fill("live3", journal=False)
+    r = run("diag-dddd")
+    assert r.returncode == 0 and not os.path.exists(os.path.join(sysd, "var/overlay"))
+    assert open(os.path.join(prev, mid, "system.journal"), "rb").read() == b"JOURNAL-live2"
+
+    # 6. no marker at all (first start after an install over an older system): kept as well
+    shutil.rmtree(sysd); fill("first")
+    r = run("diag-eeee")
+    assert r.returncode == 0 and open(os.path.join(prev, mid, "system.journal"), "rb").read() == b"JOURNAL-first"
+
+    # 7. the cap: a journal bigger than it loses its OLDEST files until it fits (journald keeps
+    #    the live one at 32 MiB already; the script's own figure is the same)
+    shutil.rmtree(sysd); fill("big", journal=False)
+    put(os.path.join(sysd, ".az01-hybrid-build-id"), b"live-aaaa\n")
+    now = time.time()
+    for i, name in enumerate(("system@1.journal", "system@2.journal", "system@3.journal", "system.journal")):
+        f = os.path.join(jdir, mid, name)
+        put(f, os.urandom(300 * 1024))
+        os.utime(f, (now - 1000 + i * 100, now - 1000 + i * 100))
+    r = run("diag-ffff", AZ01_PREV_JOURNAL_MAX_KIB="700")
+    assert r.returncode == 0 and tree(prev) == [f"{mid}/system.journal", f"{mid}/system@3.journal"], tree(prev)
+    body = open(script).read()
+    assert 'PREV_MAX_KIB="${AZ01_PREV_JOURNAL_MAX_KIB:-32768}"' in body and stage1.JOURNAL_MAX_MIB * 1024 == 32768, "the cap is the journal's own 32 MiB"
+    assert "cp " not in body and 'mv "$JOURNAL" "$PREV_JOURNAL"' in body, "a rename, never a copy"
+    print("ok   overlay_freshener_keeps_the_journal_across_an_image_change")
+
+
 def _mk_stage1_flex_tree(work, name="flex1"):
     """A Flex-like rootfs for Stage 1: the real data layout + /boot (via _mk_hybrid_tree),
     plus create_usb_img with the stock `$total_free - 500` anchor, evil.service + its enable
@@ -2245,8 +2347,9 @@ def _mk_stage1_flex_tree(work, name="flex1"):
             "#!/bin/sh\n# neutralised by hrpatch: this component is disabled on the MX5 hybrid\nexit 0\n")
     # fake busybox + applets the guard + probe need, with PATH symlinks
     applets = ["[", "[[", "awk", "basename", "cat", "chmod", "cp", "date", "dd", "df", "dmesg", "du",
-               "grep", "head", "ln", "ls", "lsmod", "mkdir", "modprobe", "mount", "mountpoint", "printf",
-               "rm", "rmdir", "sed", "sleep", "sort", "sync", "tail", "tr", "truncate", "umount", "uname"]
+               "grep", "head", "ln", "ls", "lsmod", "mkdir", "modprobe", "mount", "mountpoint", "mv",
+               "printf", "rm", "rmdir", "sed", "sleep", "sort", "sync", "tail", "tr", "truncate", "umount",
+               "uname"]
     table = b"\x00".join(a.encode() for a in applets) + b"\x00"
     open(os.path.join(tree, "usr/bin/busybox"), "wb").write(
         b"\x7fELF" + os.urandom(2048) + table + os.urandom(128))
@@ -4014,6 +4117,7 @@ TESTS = [
     test_stage0b_app_enable_link_drop, test_stage0b_builder,
     test_stage0b_probe_cannot_block_disk,
     test_scripts_use_only_stock_commands,
+    test_overlay_freshener_keeps_the_journal_across_an_image_change,
     test_az01_backup_data_unmounted, test_verify_image,
     test_flash_rootfs_rejects_junk, test_flash_rootfs_fake_fastboot,
     test_verify_damaged_images, test_verify_pair_and_boot_area,
