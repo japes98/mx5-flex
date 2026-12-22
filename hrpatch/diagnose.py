@@ -51,6 +51,24 @@ NO_REPORT_LINES = (
 )
 BOARD_WORDS = {"az01": "az01 (original)", "az01b": "az01b (revised)"}      # board_name in the U-Boot environment
 EMMC_DT_NODE = "/dwmmc@ff0f0000"
+# What Flex Prime's first start needs free on the data drive, in MiB. Not measured on a device:
+# it is read from the firmware itself. Flex's own /usr/Evil/Scripts/create_usb_img makes its USB
+# transfer image as large as (free space - 500 MiB), "space for evil.db and /var + /etc overlays";
+# MX5-flex caps that image at 256 MiB (stage1.USB_CAP_MIB); and the installed firmware's guard
+# (az01-hybrid-usb-guard) holds the Flex Prime app back below 256 + 500 = 756 MiB
+# (stage1.FREE_FLOOR_MIB), which leaves the MX5 on its logo. The guard counts the space an old
+# image would give back, and asks for nothing when the image and its flag are both there.
+FIRST_BOOT_FREE_MIB = 756
+
+# The names of the U-Boot environment's variables on the unit MX5-flex was tested on (JP's az01
+# on stock 2.7). HeadRush's updater rewrites only the system, so a variable an earlier firmware
+# mod added or removed is still there after "back to stock"; the report says how the names differ.
+TESTED_ENV_KEYS = frozenset("""
+az01_bootcmd az01_recovercmd baudrate board board_name boot_a_script boot_extlinux boot_prefixes
+boot_script_dhcp boot_scripts boot_targets bootargs bootcmd bootcmd_mmc0 bootcmd_mmc1 bootdelay cpu
+distro_bootcmd fdt_addr_r fdt_high initrd_high kernel_addr_r loadaddr mmc_boot partitions
+pxefile_addr_r ramdisk_addr_r scan_dev_for_boot scan_dev_for_boot_part scan_dev_for_extlinux
+scan_dev_for_scripts scriptaddr soc splashpos stderr stdin stdout vendor""".split())
 PARTS = (("screen", "Screen"), ("graphics", "Graphics"), ("sound", "Sound"), ("controls", "Controls"))
 
 
@@ -533,6 +551,17 @@ class Report:
         bn = r.get("board_name")
         self.board_name = bn if bn and re.match(r"^[A-Za-z0-9._-]{1,32}$", bn) and bn != "unreadable" else None
         self.board = self.board_name if self.board_name in BOARD_WORDS else None
+        # the NAMES of the U-Boot environment's variables (never their values)
+        names = (r.get("env_keys") or "").split()
+        ok_names = [n for n in names if re.match(r"^[A-Za-z0-9_.#+-]{1,64}$", n)]
+        self.env_keys = sorted(set(ok_names)) if names and names != ["unreadable"] and len(ok_names) == len(names) else None
+        # the data drive: size and free space in KiB, and Flex's USB transfer image in the hybrid folder
+        def kb(key):
+            v = r.get(key) or ""
+            return int(v) if v.isdigit() and len(v) < 16 else None
+        self.data_total_kb, self.data_free_kb = kb("data_total_kb"), kb("data_free_kb")
+        self.usb_img_kb = kb("usb_img_kb") or 0
+        self.usb_ready = r.get("usb_img") == "yes" and r.get("usb_flag") == "yes"
         # the board revision as HeadRush's own script words it: "AZ05<suffix> rev <rev>"
         self.pcb = r.get("pcb") if re.match(r"^AZ0[15][A-Za-z0-9._-]* rev [A-Za-z0-9._-]+$", r.get("pcb") or "") else None
         self.hs200 = {"yes": True, "no": False}.get(r.get("emmc_hs200_1_8v"))
@@ -563,8 +592,46 @@ class Report:
     def pcb_words(self):
         return self.pcb or "AZ05 rev unknown"
 
+    def env_keys_words(self):
+        """"env keys: same as the tested unit", or which names are extra / missing, or unreadable."""
+        if self.env_keys is None:
+            return "env keys: unreadable"
+        have = set(self.env_keys)
+        extra, missing = sorted(have - TESTED_ENV_KEYS), sorted(TESTED_ENV_KEYS - have)
+        if not extra and not missing:
+            return "env keys: same as the tested unit"
+        return "env keys: " + "; ".join(p for p in ("extra: " + " ".join(extra) if extra else "",
+                                                    "missing: " + " ".join(missing) if missing else "") if p)
+
+    def data_words(self):
+        """"data drive: 3.1 GB, 480 MB free", or None when the report has no numbers."""
+        if "data_total_kb" not in self.results:
+            return None
+        if self.data_total_kb is None or self.data_free_kb is None:
+            return "data drive: unreadable"
+        return f"data drive: {_size_words(self.data_total_kb)}, {_size_words(self.data_free_kb)} free"
+
+    def data_low(self):
+        """True when free space is below what Flex Prime's first start needs. Same sum as the
+        firmware's own guard: free space plus what an old image gives back, against 756 MiB;
+        nothing is needed when the image and its flag are already there."""
+        if self.data_free_kb is None or self.usb_ready:
+            return False
+        return (self.data_free_kb + self.usb_img_kb) // 1024 < FIRST_BOOT_FREE_MIB
+
+    def data_warning(self):
+        if not self.data_low():
+            return []
+        return [f"Warning: the data drive has less free space than Flex Prime needs at its first start ({FIRST_BOOT_FREE_MIB} MB:",
+                "256 MB for its USB transfer image plus the 500 MB its own script keeps in reserve). With less,",
+                "the Flex Prime app is held back and the MX5 stays on its logo. Free up space on the MX5",
+                "(with the original firmware) before you install Flex Prime."]
+
     def board_lines(self):
-        return [f"board_name: {self.board_words()}", f"board: {self.pcb_words()}"]
+        lines = [f"board_name: {self.board_words()}", f"board: {self.pcb_words()}"]
+        if "env_keys" in self.results:                      # a probe that reports the names
+            lines.append(self.env_keys_words())
+        return lines
 
     def raw_lines(self):
         """Raw device-tree info for the saved report. It does not identify the board."""
@@ -572,6 +639,12 @@ class Report:
             return []
         return [f"raw info: mmc-hs200-1_8v {'present' if self.hs200 else 'absent'} on {EMMC_DT_NODE} "
                 "(in the base device tree of every MX5; it does not identify the board)"]
+
+
+def _size_words(kb):
+    """KiB as people read it: "480 MB", "3.1 GB" (1 GB = 1024 MB)."""
+    mb = kb / 1024.0
+    return f"{mb / 1024.0:.1f} GB" if mb >= 1000 else f"{mb:.0f} MB"
 
 
 def _node_present(text, path):
@@ -859,11 +932,17 @@ def _show_report(ui, report):
             ui.say(f"    {line}")
         if report.emmc_timing and report.emmc_timing != "unknown":
             ui.say(f"    internal storage running as: {report.emmc_timing}")
+        if report.data_words():
+            ui.say(f"    {report.data_words()}")
         if report.failed_units not in (None, "0", "unknown"):
             ui.say(f"    {report.failed_units} system service(s) didn't start (details are in the report)")
     ui.say("")
+    for i, line in enumerate(report.data_warning()):
+        ui.say("  " + (ui.red(line) if i == 0 else line))
+    if report.data_warning():
+        ui.say("")
     if report.all_ok():
-        ui.say("  Everything the MX5 needs for Flex Prime is there. You're good to install.")
+        ui.say("  Everything the MX5 needs for Flex Prime is there." + ("" if report.data_low() else " You're good to install."))
     else:
         missing = [label.lower() for key, label in PARTS if not getattr(report, key)]
         ui.say(f"  Flex Prime did not find this MX5's {_and(missing)}, so it would not work properly on it.")
@@ -971,7 +1050,9 @@ def shareable_text(logger, report, log_text):
         if report.state in ("pass", "partial"):
             for key, label in PARTS:
                 out.append(f"  {label:<9} {'OK' if getattr(report, key) else 'not found'}")
-            out += [f"  {line}" for line in report.board_lines() + report.raw_lines()]
+            out += [f"  {line}" for line in report.board_lines() + ([report.data_words()] if report.data_words() else [])
+                    + report.raw_lines()]
+            out += report.data_warning()
             if report.emmc_timing:
                 out.append(f"  internal storage running as: {report.emmc_timing}")
         out.append("")

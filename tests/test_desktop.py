@@ -28,6 +28,26 @@ def windows_only_skip(key):
         return True
     return False
 
+# Scratch folders of single tests are removed when the run ends, whatever happened in between:
+# nothing may be left in the system's temp folder (desktop/ci/smoke.py checks that folder too).
+_SCRATCH = []
+def _remove_scratch():
+    import gc
+    gc.collect()                                           # a log file still held open (Windows)
+    for p in _SCRATCH:
+        shutil.rmtree(p, ignore_errors=True)
+        try:
+            if os.path.isfile(p): os.unlink(p)
+        except OSError:
+            pass
+__import__("atexit").register(_remove_scratch)
+
+def _scratch(prefix):
+    d = tempfile.mkdtemp(prefix=prefix)
+    _SCRATCH.append(d)
+    return d
+
+
 PASSED = 0
 def ok(cond, name):
     global PASSED
@@ -87,7 +107,7 @@ def test_abort_and_eof_and_stale_answers():
     ok(ui.ask_exact("Type FLASH: ", "FLASH") is False, "stale id ignored")
 
 def test_paths_survive_backslashes_spaces_and_quotes():
-    d = tempfile.mkdtemp()
+    d = _scratch("hrtmp-")
     names = ["plain.zip", "with space.zip", "it's.zip"]
     if not windows_only_skip("names_with_quote_or_backslash"):
         names += ['quo"te.zip', "back\\slash.zip", "both'\".zip"]
@@ -154,7 +174,7 @@ def test_hostos_backend_and_tools_path():
         ok(H.fastboot_backend() == "libusb", "libusb selectable")
         os.environ["HRPATCH_FASTBOOT"] = "something-else"
         ok(H.fastboot_backend() == "exe", "unknown falls back to the proven default")
-        d = tempfile.mkdtemp()
+        d = _scratch("hrtmp-")
         os.environ["HRPATCH_TOOLS_DIR"] = d
         H._path_applied = False
         H.apply_tools_path()
@@ -173,7 +193,7 @@ def test_hostos_backend_and_tools_path():
 
 def test_headrush_drive_detection_unchanged_for_folder_volumes():
     from hrpatch import sounds_backup as BK
-    root = tempfile.mkdtemp()
+    root = _scratch("hrtmp-")
     for vol, folders in (("HEADRUSH", BK.FOLDER_MARKERS), ("HeadRush 2", ("Rigs",)), ("USB", BK.FOLDER_MARKERS)):
         for f in folders:
             os.makedirs(os.path.join(root, vol, f))
@@ -304,6 +324,7 @@ def test_flash_sends_exact_bytes_and_recon_accepts_it():
     payload = os.urandom(3 * F.CHUNK + 12345)
     with tempfile.NamedTemporaryFile(delete=False) as f:
         f.write(payload)
+    _SCRATCH.append(f.name)
     dev = FakeMX5()
     rc, out = _run(dev, "flash", "rootfs", f.name)
     ok(rc == 0 and R._flash_succeeded(rc, out), "recon judges the flash OK: " + out)
@@ -313,6 +334,7 @@ def test_flash_sends_exact_bytes_and_recon_accepts_it():
 def test_flash_failure_is_never_reported_as_success():
     with tempfile.NamedTemporaryFile(delete=False) as f:
         f.write(b"x" * 4096)
+    _SCRATCH.append(f.name)
     rc, out = _run(FakeMX5(fail_flash=True), "flash", "rootfs", f.name)
     ok(rc != 0 and not R._flash_succeeded(rc, out) and "Sending 'rootfs'" in out, "write FAIL: " + out)
     # too big for the device: refuse BEFORE sending anything
@@ -905,7 +927,7 @@ def test_app_wording_never_names_a_terminal_command():
     ok("missing some of its parts: debugfs." in text and "Download the app again" in text, "missing parts: " + text)
     ok(not any(e.get("event") == "prompt" for e in ev) and _terminal_words_in(ev) == [], "and nothing to answer")
     # a part that is THERE but cannot be loaded or run: the real reason, never "missing" or "fastboot"
-    tools = tempfile.mkdtemp(prefix="hr tools ")
+    tools = _scratch("hr tools ")
     old_env = dict(os.environ); saved = (A._required_tools_missing, H._path_applied, F._lib, F._lib_path, F._lib_refused)
     try:
         lib = os.path.join(tools, "libusb-1.0.dll" if H.IS_WINDOWS else "libusb-1.0.0.dylib" if H.IS_MAC else "libusb-1.0.so.0")
@@ -1048,7 +1070,7 @@ def test_ci_publishes_an_installer_only_after_all_platforms_compare_equal():
 def test_bundled_7zip_is_preferred():
     from hrpatch import installer as I
     old = dict(os.environ)
-    tools = tempfile.mkdtemp(prefix="hr tools "); sysbin = tempfile.mkdtemp(prefix="hrsys-")
+    tools = _scratch("hr tools "); sysbin = _scratch("hrsys-")
     try:
         _fake_7z(sysbin, "7zz"); _fake_7z(sysbin, "7z")
         os.environ["PATH"] = sysbin
@@ -1081,7 +1103,7 @@ def test_windows_updater_that_cannot_be_opened_says_use_mac_zips():
     from hrpatch import installer as I
     old = dict(os.environ)
     saved = (I._find_7z, I.identify)
-    work = tempfile.mkdtemp(prefix="hrwin-")
+    work = _scratch("hrwin-")
     try:
         exe = os.path.join(work, "HeadRush MX5 2.7 Firmware Updater - Win.exe")
         open(exe, "wb").write(b"MZ" + b"\0" * 4096)             # a Windows program with no firmware
@@ -1106,7 +1128,7 @@ def test_windows_updater_that_cannot_be_opened_says_use_mac_zips():
         ok(got is None and "Use the Mac .zip versions instead." in text and "setup.sh" not in text,
            "app: same sentence, no terminal advice")
         # 3. 7-Zip is there but nothing usable came out (it could not run, or not a HeadRush file)
-        fake = _fake_7z(tempfile.mkdtemp(prefix="hr7z-"), "7zz")
+        fake = _fake_7z(_scratch("hr7z-"), "7zz")
         I._find_7z = lambda: fake
         got, text = run(work)
         ok(got is None and "Use the Mac .zip versions instead." in text, "extraction failed: use the Mac zips")
@@ -1247,7 +1269,7 @@ def test_path_prompt_accepts_a_folder_only_for_installers():
 
 # --------------------------------------------------------------------------- download: where it failed, retry, never-sent
 def _flash_file(dev, payload, work=None):
-    d = work or tempfile.mkdtemp()
+    d = work or _scratch("hrtmp-")
     p = os.path.join(d, "img.bin"); open(p, "wb").write(payload)
     try:
         del F.last_details[:]
@@ -1603,7 +1625,7 @@ def test_download_failure_in_the_app_says_nothing_was_written_and_locks_only_for
 def _debugfs_w(img, lines):
     """Run debugfs -w commands on an image from a script file (works the same on Windows)."""
     import subprocess
-    d = tempfile.mkdtemp()
+    d = _scratch("hrtmp-")
     try:
         script = os.path.join(d, "cmds"); open(script, "w", newline="\n").write("\n".join(lines) + "\n")
         r = subprocess.run(["debugfs", "-w", "-f", script, img], capture_output=True, text=True)

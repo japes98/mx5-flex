@@ -29,12 +29,15 @@ def ok(cond, name):
 
 
 def _report(screen="pass", graphics="pass", sound="pass", controls="pass", board="az01", hs200="yes",
-            pcb="AZ05B rev 2", extra=""):
+            pcb="AZ05B rev 2", extra="", env_keys="same", data=(7340032, 5242880), usb=("no", "no", 0)):
     return ("=== az01 Stage 1 first-boot probe v2 (collected Tue Dec 22 12:00:00 UTC 2026) ===\n\n"
             "=== RESULT: pass/fail for each part (the app reads these lines) ===\n"
             f"result screen={screen}\nresult graphics={graphics}\nresult sound={sound}\nresult controls={controls}\n" +
             (f"result board_name={board}\nresult board={board}\nresult env_partition=found\n" if board else "") +
+            (f"result env_keys={' '.join(sorted(D.TESTED_ENV_KEYS)) if env_keys == 'same' else env_keys}\n" if env_keys is not None else "") +
             (f"result pcb={pcb}\n" if pcb else "") +
+            (f"result data_staged=yes\nresult hybrid_bind=yes\nresult data_total_kb={data[0]}\nresult data_used_kb=1\nresult data_free_kb={data[1]}\n"
+             f"result usb_img={usb[0]}\nresult usb_flag={usb[1]}\nresult usb_img_kb={usb[2]}\n" if data else "") +
             f"result emmc_hs200_1_8v={hs200}\nresult emmc_timing=9 (mmc HS200)\nresult board_overlay_file=yes\n"
             "result failed_units=0\nresult waited=0s\n\n" + extra + "\n=== end of Stage 1 probe ===\n").encode()
 
@@ -112,9 +115,26 @@ def test_check_image_carries_the_template_and_the_probe_agrees_with_it():
     ok(code.count("$env_node") >= 1 and re.findall(r"\S*=\"\$env_node\"", code) == ['if="$env_node"'],
        "the env partition is only ever an INPUT file of dd (read-only), found by name")
     ok(not re.search(r"seek=\d|skip=\d{2,}|\b98304\b|0x18000", code.replace('seek="$REPORT_SEEK"', "")), "no hard-coded offset anywhere")
-    pipe = code[code.index("env_pairs=$("):code.index("env_pairs=\n")]
-    ok("grep -e '^board=' -e '^board_name='" in pipe and pipe.count("env_pairs") == 3 and "PROBE" not in pipe and ">" not in pipe.replace("2>/dev/null", ""),
-       "only the board and board_name lines leave the env pipe, and nothing of it is written to a file")
+    pipe = code[code.index("env_all=$("):code.index("env_all=\n")]
+    ok("PROBE" not in pipe and ">" not in pipe.replace("2>/dev/null", "") and code.count("$env_all") == pipe.count("$env_all") == 4,
+       "the environment is held in a variable only, never written to a file, and dropped at once")
+    wanted = re.findall(r"-e '\^([a-z0-9_]+)='", pipe)
+    ok(wanted == ["bootcmd", "bootargs", "boot_targets", "boot_scripts", "boot_prefixes", "fdtfile", "az01_bootcmd"],
+       f"values are taken of exactly the seven boot variables: {wanted}")
+    ok(re.findall(r"grep '\^([a-z_]+)='", pipe) == ["board", "board_name"] and "s/^\\([A-Za-z0-9_.#+-]\\{1,64\\}\\)=.*/\\1/p" in pipe,
+       "plus board and board_name, and the names (cut at the = sign) of the rest")
+    from hrpatch import hybrid
+    ok(f"DATA_STAGE={hybrid.STAGE_MP}" in probe and f"DATA_NS={hybrid.HYBRID_NS}" in probe and 'BIND_SCRIPT="${AZ01_BIND_SCRIPT:-' + hybrid.BIND_SCRIPT + '}"' in probe
+       and hybrid.BIND_SERVICE in probe, "the data paths come from the bind script, with hybrid.py's own values as the fallback")
+    look = code[code.index('publish "$PROBE_HEAD" "$PROBE_TAIL"'):]
+    ok('"$DATA_STAGE" "$DATA_STAGE/Evil" "$DATA_MP/Evil" "$DATA_STAGE/$DATA_NS"; do' in look, "four folders are listed, and no other")
+    cmds = set(re.findall(r"(?m)^\s+(?:\| )?([a-z]+) ", look[:look.index('> "$PROBE_DATA"')]))
+    ok(cmds <= {"echo", "df", "ls", "for", "sed", "head", "done"} and "ls -lA" in look and "-R" not in look and "cat " not in look.split('> "$PROBE_DATA"')[0]
+       and "du " not in look and "find " not in look, f"the look at the data partition is df and ls of one level only: {cmds}")
+    ok(code.index('publish "$PROBE_HEAD" "$PROBE_TAIL"') < code.index('df -k "$DATA_STAGE"'),
+       "a complete report is on the disk BEFORE the data partition is looked at")
+    for w in ("mount ", "umount", "rm -rf", "mkfs", "fw_setenv", "> /dev", "of=\"$env_node\"", "of=$DEV"):
+        ok(w not in look and (w not in code or w in ("mount ",)), f"nothing here can change the MX5: {w!r}")
     ok("overlay was applied" not in probe and "board=az01b; hs200" not in probe and "does not identify the board" in probe,
        "mmc-hs200-1_8v is raw info: nothing about the board is inferred from the device tree")
 
@@ -129,9 +149,40 @@ def _uboot_env(pairs, *, redundant=False, crc=b"\x8a\x42\x0a\x31", size=32768, t
 
 ENV_OTHER = [b"bootdelay=1", b"ethaddr=00:11:22:33:44:55", b"serial#=HR0123456789", b"xboard=wrong", b"myboard_name=wrong",
              b"bootcmd=if test ${board_name} = az01b; then echo board_name=fooled; fi"]
+SECRET_VALUES = ("00:11:22", "SECRETVALUE", "leftover-from-a-mod", "0x61000000", "HR0123456789", "HRSER999")
+
+def _full_env(extra=(), drop=(), **over):
+    """An environment with exactly the tested unit's variable names (plus `extra`, minus `drop`).
+    Every value that must NOT be reported carries SECRETVALUE."""
+    vals = {k: "SECRETVALUE-" + k for k in D.TESTED_ENV_KEYS}
+    vals.update(board="az01", board_name="az01", bootcmd="run az01_bootcmd; setenv serial# HRSER999; run distro_bootcmd",
+                bootargs="console=ttyS2,115200 androidboot.serialno=HR0123456789 rootwait", boot_targets="mmc1 mmc0",
+                boot_scripts="boot.scr.uimg boot.scr", boot_prefixes="/ /boot/", az01_bootcmd="mmc dev 1; run mmc_boot")
+    vals.update(over)
+    for k in drop: vals.pop(k, None)
+    pairs = [f"{k}={v}".encode() for k, v in vals.items()] + list(extra)
+    return _uboot_env(pairs)
 
 
-def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, env=b"default", env_by="sysfs"):
+
+DATA_TREE = {
+    "Evil/evil.db": b"SQLITE-CONTENTS-PRIVATE" * 10,
+    "Evil/Rigs/PRIVATE Rig Name.rig": b"RIG-CONTENTS-PRIVATE",
+    "Evil/Impulses/PRIVATE IR Name.wav": b"IR-CONTENTS-PRIVATE",
+    "Evil/mx5bridge/state/PRIVATE-bridge-state.json": b"{}",
+    "Evil/mx5bridge/evil.db.bak-PRIVATE": b"BACKUP-CONTENTS-PRIVATE",
+    "Evil/.Trash/PRIVATE deleted rig.rig": b"x",
+    "lolgab-leftover.sh": b"#!/bin/sh\nMOD-SCRIPT-CONTENTS-PRIVATE\n",
+    "forge/SECONDLEVEL/DEEP-PRIVATE-NAME.json": b"{}",
+    ".hidden-flag": b"",
+    "hybrid/Evil/evil.db": b"HYBRID-DB-CONTENTS-PRIVATE",
+    "hybrid/Evil/usb.img": b"\x00" * 4096,
+    "hybrid/Evil/Rigs/HYBRID PRIVATE Rig.rig": b"x",
+    "hybrid/overlay/THIRDLEVEL/DEEP-PRIVATE-ETC": b"x",
+}
+
+
+def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, env=b"default", env_by="sysfs", data=True, bound=True):
     """Run the real probe script with sh against a made-up /proc, /sys and /dev."""
     proc, sysd, dev, out = (os.path.join(work, n) for n in ("proc", "sys", "dev", "out"))
     shutil.rmtree(work, ignore_errors=True)
@@ -172,10 +223,23 @@ def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, 
         put(os.path.join(dev, "mmcblk0p2") if env_by == "sysfs" else os.path.join(dev, "disk/by-partlabel/env"), env)
     env_file = os.path.join(dev, "mmcblk0p2") if env_by == "sysfs" else os.path.join(dev, "disk/by-partlabel/env")
     before = open(env_file, "rb").read() if env is not None else None
+    # the data partition mounted aside, with what stock and earlier mods left on it, and the hybrid folder
+    stage, mp = os.path.join(work, "mnt", "az01-data"), os.path.join(work, "data")
+    if data:
+        for rel, content in DATA_TREE.items():
+            put(os.path.join(stage, rel), content)
+        os.makedirs(os.path.join(stage, "empty-folder"))
+        os.symlink("Evil/Rigs/PRIVATE Rig Name.rig", os.path.join(stage, "link-to-a-rig"))
+        if bound:
+            os.symlink(os.path.join(stage, "hybrid"), mp)          # stands in for the bind mount
+    bind = os.path.join(work, "az01-hybrid-data.sh")
+    put(bind, f'#!/bin/sh\nset -eu\nSTAGE="{stage}"\nMP="{mp}"\nWHAT="PARTUUID=x"\nNS="hybrid"\n')
+    put(os.path.join(proc, "mounts"), "/dev/root / ext4 ro 0 0\n" + (f"/dev/mmcblk0p8 {stage} ext4 rw 0 0\n" if data else "")
+        + (f"/dev/mmcblk0p8 {mp} ext4 rw 0 0\n" if data and bound else ""))
     os.makedirs(out)
     tpl = os.path.join(work, "template.img"); open(tpl, "wb").write(fatimg.template())
     had_env = env is not None
-    env = dict(os.environ, AZ01_PROC=proc, AZ01_SYS=sysd, AZ01_DEV=dev, AZ01_PROBE_DIR=out, AZ01_REPORT_TEMPLATE=tpl,
+    env = dict(os.environ, AZ01_BIND_SCRIPT=bind, AZ01_PROC=proc, AZ01_SYS=sysd, AZ01_DEV=dev, AZ01_PROBE_DIR=out, AZ01_REPORT_TEMPLATE=tpl,
                AZ01_PROBE_WAIT_TRIES="1", AZ01_PROBE_WAIT_SLEEP="0")
     env.pop("AZ01_EXTRA_LUN_FILE", None)
     r = subprocess.run(["sh", os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh")], env=env,
@@ -205,7 +269,7 @@ def test_probe_writes_a_report_the_app_can_read():
         t = rep.text
         ok("model: inMusic AZ05 HG04" in t and "inmusic,hg04\ninmusic,az05\nrockchip,rk3288" in t, "model and compatible are recorded")
         ok("board: AZ05B rev 2" in t and "board_name: az01 (original)" in t, "the board lines are in the report")
-        for other in ("ethaddr", "00:11:22", "bootdelay", "bootcmd", "fooled", "decoy", "xboard", "myboard"):
+        for other in ("ethaddr=", "00:11:22", "bootdelay=", "decoy", "xboard=", "myboard_name=", "=wrong", "HR0123456789"):
             ok(other not in t, f"no other value of the U-Boot environment is in the report: {other}")
         ok("HR0123456789" not in t and "androidboot.serialno=<masked>" in t, "the serial on the kernel command line is masked")
         ok("DEADBEEF" not in t and "cid: 1501004d4b3236343201XXXXXXXXa123" in t, "the eMMC CID's serial field is masked")
@@ -263,18 +327,177 @@ def test_probe_writes_a_report_the_app_can_read():
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_probe_reports_leftovers_on_the_data_partition_and_in_the_uboot_env():
+    """What an earlier firmware mod may have left behind: the report shows the data partition's
+    space and its names ONE level deep, whether the hybrid folder was bound, the NAMES of the
+    U-Boot variables and the values of exactly seven of them. Never a file's contents, a deeper
+    path or any other value."""
+    if not sys.platform.startswith("linux"):
+        print("     SKIP: the probe is a Linux shell script (it runs on the MX5); it is run on the Linux leg only")
+        return
+    work = tempfile.mkdtemp(prefix="hrtest-left-")
+    try:
+        w = os.path.join(work, "a")
+        r, disk = _run_probe(w, env=_full_env())
+        rep = D.Report(D.report_bytes(disk)); t = rep.text
+        ok(r.returncode == 0 and rep.state == "pass" and rep.board_name == "az01", f"the probe finishes and the parts pass: {r.stderr[-300:]}")
+        # ---- the U-Boot environment
+        ok(rep.env_keys == sorted(D.TESTED_ENV_KEYS) and rep.env_keys_words() == "env keys: same as the tested unit",
+           f"the names are the tested unit's: {rep.env_keys_words()}")
+        ok("names: " + " ".join(sorted(D.TESTED_ENV_KEYS)) in t, "the names are listed, sorted, in the report")
+        for line in ("bootcmd=run az01_bootcmd; setenv serial# <masked>; run distro_bootcmd",
+                     "bootargs=console=ttyS2,115200 androidboot.serialno=<masked> rootwait", "boot_targets=mmc1 mmc0",
+                     "boot_scripts=boot.scr.uimg boot.scr", "boot_prefixes=/ /boot/", "az01_bootcmd=mmc dev 1; run mmc_boot"):
+            ok(("\n" + line + "\n") in t, f"reported: {line}")
+        ok("fdtfile=" not in t and "bootcmd_mmc0=" not in t and "bootdelay=" not in t, "a variable that is not there, or not one of the seven, has no value line")
+        for secret in SECRET_VALUES:
+            ok(secret not in t, f"no other value, and nothing serial-like, is in the report: {secret}")
+        ok(len(re.findall(r"(?m)^[A-Za-z0-9_.#+-]+=.*SECRETVALUE", t)) == 0 and "SECRETVALUE" not in t, "not one of the other 31 values")
+        ok(t.index("=== BOARD") < t.index("=== U-Boot environment") < t.index("=== DATA PARTITION: was the hybrid folder bound")
+           < t.index("=== kernel command line") < t.index("errors and warnings only") < t.index("=== DATA PARTITION: space")
+           < t.index("=== kernel log (FULL"), "the order is unchanged: results and errors first, the listings before the whole kernel log")
+        # ---- the data partition
+        stage, mp = os.path.join(w, "mnt", "az01-data"), os.path.join(w, "data")
+        ok(rep.results["data_staged"] == "yes" and rep.results["hybrid_bind"] == "yes" and "result hybrid_service=" in t,
+           f"mounted aside and bound: {rep.results}")
+        ok(f"hybrid folder {stage}/hybrid bound onto {mp}: yes" in t and "az01-hybrid-data.service journal" in t, "the bind and its service are reported")
+        def section(title):
+            i = t.index(title); j = t.index("\n===", i + 5)
+            return t[i:j]
+        space = section("=== DATA PARTITION: space")
+        ok(len(re.findall(r"(?m)^\S+\s+\d+\s+\d+\s+\d+\s+\d+%", space)) == 2, "total, used and free for the partition and for the hybrid folder:\n" + space)
+        top = section(f"=== DATA PARTITION: {stage}, one level")
+        names = sorted(l.split()[-1] for l in top.splitlines()[1:] if re.match(r"^[-dl]", l))
+        ok(names == [".hidden-flag", "Evil", "empty-folder", "forge", "hybrid", "link-to-a-rig", "lolgab-leftover.sh"], f"the top level, hidden files too: {names}")
+        ok(re.search(r"(?m)^d\S+ .* forge$", top) and re.search(r"(?m)^-\S+ .* 38 .* lolgab-leftover\.sh$", top) and re.search(r"(?m)^l\S+ .* link-to-a-rig$", top),
+           "each with its type and size; a link without its target:\n" + top)
+        stock_evil = section(f"=== DATA PARTITION: {stage}/Evil, one level")
+        ok(sorted(l.split()[-1] for l in stock_evil.splitlines()[1:] if re.match(r"^[-dl]", l)) == [".Trash", "Impulses", "Rigs", "evil.db", "mx5bridge"],
+           "the stock firmware's Evil folder, where earlier mods keep their leftovers: folder names only, nothing inside them:\n" + stock_evil)
+        ok(rep.data_total_kb > 0 and rep.data_free_kb > 0 and rep.results["data_used_kb"].isdigit() and rep.results["usb_img"] == "yes"
+           and rep.results["usb_flag"] == "no" and rep.usb_img_kb >= 4 and re.fullmatch(r"data drive: [\d.]+ (GB|MB), [\d.]+ (GB|MB) free", rep.data_words()),
+           f"size and free space as numbers, and Flex's USB image: {rep.data_words()} {rep.results}")
+        evil = section(f"=== DATA PARTITION: {mp}/Evil, one level")
+        ok(sorted(l.split()[-1] for l in evil.splitlines()[1:] if re.match(r"^[-dl]", l)) == ["Rigs", "evil.db", "usb.img"] and " 4096 " in evil,
+           "/data/Evil as the test system sees it (the hybrid's own):\n" + evil)
+        hyb = section(f"=== DATA PARTITION: {stage}/hybrid, one level")
+        ok(sorted(l.split()[-1] for l in hyb.splitlines()[1:] if re.match(r"^[-dl]", l)) == ["Evil", "overlay"], "the hybrid folder:\n" + hyb)
+        for private in ("PRIVATE", "CONTENTS", "DEEP", "SECONDLEVEL", "THIRDLEVEL", "SQLITE", "Rig Name", "IR Name", "bridge-state", "evil.db.bak", "deleted"):
+            ok(private not in t, f"no file contents and no deeper path: {private}")
+        ok(t.count("=== DATA PARTITION: ") == 6, "exactly these sections, nothing else of the partition")
+        for rel, content in DATA_TREE.items():
+            ok(open(os.path.join(stage, rel), "rb").read() == content, f"nothing on the data partition was changed: {rel}")
+        ok(sorted(os.listdir(os.path.join(w, "out"))) == ["probe.img", "probe.txt"], f"the probe leaves no working files: {os.listdir(os.path.join(w, 'out'))}")
+        # ---- leftovers in the environment: extra and missing names; odd names; nothing readable
+        r, disk = _run_probe(os.path.join(work, "b"), env=_full_env(extra=[b"lolgab_boot=leftover-from-a-mod", b"forge_dtb=leftover-from-a-mod", b"fdtfile=rk3288-az05-hg04.dtb"],
+                                                                 drop=("splashpos", "az01_recovercmd"), bootcmd="run lolgab_boot"))
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.env_keys_words() == "env keys: extra: fdtfile forge_dtb lolgab_boot; missing: az01_recovercmd splashpos", f"extra and missing names: {rep.env_keys_words()}")
+        ok("\nbootcmd=run lolgab_boot\n" in rep.text and "\nfdtfile=rk3288-az05-hg04.dtb\n" in rep.text and "leftover-from-a-mod" not in rep.text,
+           "a changed bootcmd is shown; the value of a mod's own variable is not")
+        r, disk = _run_probe(os.path.join(work, "c"), env=_full_env(bootcmd="x" * 5000))
+        rep = D.Report(D.report_bytes(disk))
+        ok("\nbootcmd=" + "x" * 1992 + " [cut]\n" in rep.text and "x" * 1993 not in rep.text, "a very long value is cut")
+        r, disk = _run_probe(os.path.join(work, "d"), env=os.urandom(4096) + b"\x00\x00")
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.state == "pass" and rep.env_keys_words() != "env keys: same as the tested unit", "noise is never 'the same as the tested unit'")
+        r, disk = _run_probe(os.path.join(work, "e"), env=None)
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.results["env_keys"] == "unreadable" and rep.env_keys_words() == "env keys: unreadable" and "names: unreadable" in rep.text
+           and "(none of bootcmd bootargs" in rep.text, "no env partition: unreadable, said once")
+        # ---- the data partition not mounted, or the bind failed: said, and the report is still whole
+        r, disk = _run_probe(os.path.join(work, "f"), env=_full_env(), bound=False)
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.state == "pass" and rep.results["data_staged"] == "yes" and rep.results["hybrid_bind"] == "no" and "bound onto" in rep.text
+           and "PRIVATE" not in rep.text, f"the bind failed: {rep.results['hybrid_bind']}")
+        r, disk = _run_probe(os.path.join(work, "g"), env=_full_env(), data=False)
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.state == "pass" and rep.results["data_staged"] == "no" and rep.results["hybrid_bind"] == "no" and "=== end of Stage 1 probe ===" in rep.text
+           and rep.text.count("=== DATA PARTITION: ") == 6 and rep.data_words() == "data drive: unreadable" and not rep.data_low()
+           and rep.results["data_free_kb"] == "unknown", "no data partition: the sections say so, no numbers are made up, and the report is complete")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_data_drive_line_and_the_free_space_warning():
+    from hrpatch import stage1 as S1
+    ok(D.FIRST_BOOT_FREE_MIB == S1.FREE_FLOOR_MIB == S1.USB_CAP_MIB + 500 == 756,
+       "the need is the firmware's own: its guard's floor = the 256 MiB image cap + the 500 MiB Flex's script keeps in reserve")
+    guard = open(os.path.join(ROOT, "hrpatch", "assets", "az01-hybrid-usb-guard.sh"), encoding="utf-8").read()
+    ok('FLOOR_MIB="${AZ01_FREE_FLOOR_MIB:-756}"' in guard and "effective_mib=$((free_mib + release_mib))" in guard, "and the guard counts as the summary does")
+    MB = 1024
+    rep = D.Report(_report(data=(3250586, 491520)))
+    ok(rep.data_words() == "data drive: 3.1 GB, 480 MB free", f"the plain line: {rep.data_words()}")
+    ok(rep.data_low() and rep.data_warning()[0].startswith("Warning: the data drive has less free space than Flex Prime needs at its first start (756 MB:")
+       and "stays on its logo" in " ".join(rep.data_warning()), "480 MB free: the warning, with what is needed and why")
+    for free, usb, low, why in ((756 * MB, ("no", "no", 0), False, "exactly enough"), (756 * MB - 1, ("no", "no", 0), True, "one KiB short"),
+                                (600 * MB, ("yes", "no", 256 * MB), False, "an old image gives its space back"),
+                                (400 * MB, ("yes", "no", 256 * MB), True, "even with the old image's space"),
+                                (10 * MB, ("yes", "yes", 256 * MB), False, "the image and its flag are there: nothing is needed"),
+                                (10 * MB, ("no", "yes", 0), True, "a flag without the image does not count"), (5 * 1024 * MB, ("no", "no", 0), False, "plenty")):
+        rep = D.Report(_report(data=(7 * 1024 * MB, free), usb=usb))
+        ok(rep.data_low() is low and bool(rep.data_warning()) is low, f"{why}: warning {low}")
+    ok(D.Report(_report(data=(7168 * MB, 5 * 1024 * MB))).data_words() == "data drive: 7.0 GB, 5.0 GB free" and D._size_words(999 * MB) == "999 MB"
+       and D._size_words(1000 * MB) == "1.0 GB" and D._size_words(0) == "0 MB", "sizes in words")
+    rep = D.Report(_report(data=None))
+    ok(rep.data_words() is None and not rep.data_low() and rep.data_warning() == [], "an older report: no line, no warning")
+    rep = D.Report(_report(data=("unknown", "unknown")))
+    ok(rep.data_words() == "data drive: unreadable" and not rep.data_low(), "unreadable numbers: said, and no warning is made up")
+    for bad in ("-5", "1e9", "12 34", "9" * 20, ""):
+        ok(D.Report(_report(data=(7168 * MB, bad))).data_words() == "data drive: unreadable", f"not a number: {bad!r}")
+    # in the flow: the line in the summary; the warning in place of "good to install"
+    with _Flow() as f:
+        rc, ev, text = f.run(["TEST", D.SAVE_WORD, D.RESTORE_WORD, "FLASH"], report=_report(data=(3250586, 491520)))
+        flat = " ".join(text.split())
+        ok(rc == 0 and "data drive: 3.1 GB, 480 MB free" in text and "Warning: the data drive has less free space than Flex Prime needs at its first start "
+           "(756 MB: 256 MB for its USB transfer image plus the 500 MB its own script keeps in reserve)." in flat, "the line and the warning on screen")
+        ok("Everything the MX5 needs for Flex Prime is there." in text and "You're good to install." not in text, "and it no longer says good to install")
+        saved = open(f.saved_reports()[0], encoding="utf-8").read()
+        ok("  data drive: 3.1 GB, 480 MB free" in saved and "Warning: the data drive has less free space" in saved, "both are in the saved report")
+        rc, ev, text = f.run(["TEST", D.RESTORE_WORD, "FLASH"], report=_report(data=(7168 * MB, 5 * 1024 * MB)))
+        ok("data drive: 7.0 GB, 5.0 GB free" in text and "Warning" not in text and "You're good to install." in text, "enough space: the line, no warning")
+
+
+def test_test_suites_leave_no_scratch_folders_in_the_temp_folder():
+    import test_roundtrip as T
+    for mod, name in ((TD, "tests/test_desktop.py"), (T, "tests/test_roundtrip.py")):
+        src = open(os.path.join(ROOT, *name.split("/")), encoding="utf-8").read()
+        for pre in ("hr tools ", "hr7z-", "hrd-", "hrsys-", "hrux-", "hrw-", "hrwin-"):
+            ok(f'tempfile.mkdtemp(prefix="{pre}")' not in src, f"{name}: no '{pre}*' folder is made without being removed")
+        d = mod._scratch("hrscratchtest-")
+        ok(os.path.isdir(d) and d in mod._SCRATCH, f"{name}: a scratch folder is registered for removal at the end of the run")
+        os.rmdir(d); mod._SCRATCH.remove(d)
+
+
+def test_env_key_names_are_compared_with_the_tested_unit():
+    ok(len(D.TESTED_ENV_KEYS) == 38 and {"az01_bootcmd", "board_name", "vendor", "scan_dev_for_boot_part"} <= D.TESTED_ENV_KEYS, "the tested unit's 38 names")
+    rep = D.Report(_report())
+    ok(rep.env_keys_words() == "env keys: same as the tested unit" and rep.board_lines()[-1] == "env keys: same as the tested unit", "the same names")
+    some = sorted(D.TESTED_ENV_KEYS - {"vendor", "soc"})
+    rep = D.Report(_report(env_keys=" ".join(some + ["zz_mod", "serial#"])))
+    ok(rep.env_keys_words() == "env keys: extra: serial# zz_mod; missing: soc vendor", f"extra and missing: {rep.env_keys_words()}")
+    ok(D.Report(_report(env_keys=" ".join(some))).env_keys_words() == "env keys: missing: soc vendor", "missing only")
+    ok(D.Report(_report(env_keys=" ".join(sorted(D.TESTED_ENV_KEYS) + ["extra_one"]))).env_keys_words() == "env keys: extra: extra_one", "extra only")
+    for bad in ("unreadable", "", "a b $(reboot)", "name=value other", "x" * 65):
+        ok(D.Report(_report(env_keys=bad)).env_keys_words() == "env keys: unreadable", f"not a list of names: {bad!r}")
+    ok(D.Report(_report(env_keys=None)).board_lines() == ["board_name: az01 (original)", "board: AZ05B rev 2"],
+       "a report from before this line existed shows no env line at all")
+    ok(D.Report(_report(env_keys=" ".join(reversed(sorted(D.TESTED_ENV_KEYS))) + " board")).env_keys_words() == "env keys: same as the tested unit",
+       "order and repeats do not matter")
+
+
 # --------------------------------------------------------------------------- reading the report
 def test_report_parsing_pass_partial_garbage_and_timed_out():
     rep = D.Report(_report())
     ok(rep.state == "pass" and rep.all_ok() and rep.board_words() == "az01 (original)", "a pass")
-    ok(rep.board_lines() == ["board_name: az01 (original)", "board: AZ05B rev 2"], f"the summary's board lines: {rep.board_lines()}")
+    ok(rep.board_lines() == ["board_name: az01 (original)", "board: AZ05B rev 2", "env keys: same as the tested unit"], f"the summary's board lines: {rep.board_lines()}")
     ok(rep.hs200 is True and rep.board == "az01" and "does not identify the board" in rep.raw_lines()[0] and "present" in rep.raw_lines()[0],
        "mmc-hs200-1_8v present does NOT make it an az01b: it is raw info only")
     rep = D.Report(_report(board="az01b", hs200="no", pcb="AZ05 rev 1"))
-    ok(rep.board_lines() == ["board_name: az01b (revised)", "board: AZ05 rev 1"] and "absent" in rep.raw_lines()[0],
+    ok(rep.board_lines()[:2] == ["board_name: az01b (revised)", "board: AZ05 rev 1"] and "absent" in rep.raw_lines()[0],
        f"the revised board, whatever the device tree says: {rep.board_lines()}")
     rep = D.Report(_report(pcb=None, board="something", hs200="maybe"))
-    ok(rep.board_lines() == ["board_name: something (unknown board)", "board: AZ05 rev unknown"] and rep.raw_lines() == [] and rep.board is None,
+    ok(rep.board_lines()[:2] == ["board_name: something (unknown board)", "board: AZ05 rev unknown"] and rep.raw_lines() == [] and rep.board is None,
        f"another value: {rep.board_lines()}")
     for bad in ("unreadable", None, "az01 (original)", "a/b", "x" * 33, "$(reboot)"):
         ok(D.Report(_report(board=bad)).board_lines()[0] == "board_name: unreadable", f"unreadable: {bad!r}")
@@ -736,8 +959,8 @@ def test_app_check_that_passes_then_save_and_go_back():
                 "Type TEST to install the hardware test: ", "The MX5 is running the hardware test and will stay on its loading screen.",
                 "The report can take up to five minutes. Keep it plugged in.", "Reading the report ... done", "Results:",
                 "Screen    OK", "Graphics  OK", "Sound     OK", "Controls  OK",
-                "board_name: az01 (original)", "board: AZ05B rev 2",
-                "internal storage running as: 9 (mmc HS200)",
+                "board_name: az01 (original)", "board: AZ05B rev 2", "env keys: same as the tested unit",
+                "internal storage running as: 9 (mmc HS200)", "data drive: 7.0 GB, 5.0 GB free",
                 "Everything the MX5 needs for Flex Prime is there. You're good to install.", "What next? ", "Report saved.",
                 "with your user name and any serial numbers removed", "What next? ", "Put the MX5 back into update mode:",
                 "Type FLASH to restore: ", "Finished! Your MX5 is restarting with the original firmware."]
@@ -763,7 +986,7 @@ def test_app_check_that_passes_then_save_and_go_back():
         ok(os.path.basename(files[0]) in text, "and the screen says where it is")
         saved = open(files[0], encoding="utf-8").read()
         ok(saved.startswith("MX5-flex hardware test report\n") and "Result: pass" in saved and "  board: AZ05B rev 2" in saved
-           and "  board_name: az01 (original)" in saved and "  raw info: mmc-hs200-1_8v present on /dwmmc@ff0f0000" in saved, "it opens with the summary")
+           and "  board_name: az01 (original)" in saved and "  env keys: same as the tested unit" in saved and "  raw info: mmc-hs200-1_8v present on /dwmmc@ff0f0000" in saved, "it opens with the summary")
         ok("=== the MX5's report ===" in saved and "result screen=pass" in saved and "=== the log of this run ===" in saved
            and "$ fastboot" in saved and "report wait:" in saved, "then the MX5's report and the log of this run")
         for where, t in (("the saved file", saved), ("the log", f.log), ("the screen", text)):

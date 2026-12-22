@@ -14,6 +14,26 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hrpatch import containers as C, installer as I
 from hrpatch.slim import dq as _dq          # quote local paths in debugfs commands (folders with spaces)
 
+# Scratch folders of single tests are removed when the run ends, whatever happened in between:
+# nothing may be left in the system's temp folder (desktop/ci/smoke.py checks that folder too).
+_SCRATCH = []
+def _remove_scratch():
+    import gc
+    gc.collect()                                           # a log file still held open (Windows)
+    for p in _SCRATCH:
+        shutil.rmtree(p, ignore_errors=True)
+        try:
+            if os.path.isfile(p): os.unlink(p)
+        except OSError:
+            pass
+__import__("atexit").register(_remove_scratch)
+
+def _scratch(prefix):
+    d = tempfile.mkdtemp(prefix=prefix)
+    _SCRATCH.append(d)
+    return d
+
+
 def _xz(b): return lzma.compress(b, preset=1)
 
 
@@ -443,7 +463,7 @@ def _run_expose(sysblock, udc_dir, extra_setup="true"):
     """Run the REAL on-device gadget script in test mode against fake sysfs dirs
     and return (result_token, configfs_root)."""
     import subprocess
-    cfg = tempfile.mkdtemp(prefix="cfg-")
+    cfg = _scratch("cfg-")
     env = dict(os.environ, AZ01_TEST="1", AZ01_CONFIGFS=cfg, AZ01_SYSBLOCK=sysblock,
                AZ01_UDC_DIR=udc_dir, AZ01_DEV="/dev")
     harness = f'{extra_setup}\n. "{_SCRIPT}"\n'   # extra_setup can tweak env before sourcing
@@ -452,7 +472,7 @@ def _run_expose(sysblock, udc_dir, extra_setup="true"):
     return tok, cfg
 
 def _fake_sysblock(with_emmc=True, with_boot=False):
-    d = tempfile.mkdtemp(prefix="sysblk-")
+    d = _scratch("sysblk-")
     if with_emmc:
         os.makedirs(os.path.join(d, "mmcblk0"))
         with open(os.path.join(d, "mmcblk0", "removable"), "w") as f: f.write("0\n")
@@ -465,7 +485,7 @@ def _fake_sysblock(with_emmc=True, with_boot=False):
     return d
 
 def _fake_udc(present=True):
-    d = tempfile.mkdtemp(prefix="udc-")
+    d = _scratch("udc-")
     if present:
         open(os.path.join(d, "ff580000.usb"), "w").close()
     return d
@@ -520,7 +540,7 @@ def test_backup_gadget_assert_rejects_writable_lun():
     import shutil as _sh, subprocess
     if not _sh.which("sh"):
         print("SKIP backup_gadget_assert: no POSIX sh"); return
-    cfg = tempfile.mkdtemp(prefix="cfg-")
+    cfg = _scratch("cfg-")
     lun = os.path.join(cfg, "usb_gadget", "az01backup", "functions", "mass_storage.0", "lun.0")
     os.makedirs(lun)
     open(os.path.join(lun, "ro"), "w").write("0\n")           # writable — must be rejected
@@ -1543,7 +1563,7 @@ esac
 '''
 
 def _fake_fastboot_dir():
-    d = tempfile.mkdtemp(prefix="fb-")
+    d = _scratch("fb-")
     p = os.path.join(d, "fastboot")
     open(p, "w").write(_FAKE_FASTBOOT)
     os.chmod(p, 0o755)
@@ -2178,7 +2198,7 @@ def test_backup_gadget_boot_lun_drop():
     if not _sh.which("sh"):
         print("SKIP backup_gadget_boot_lun_drop: no POSIX sh"); return
     sb, udc = _fake_sysblock(True, with_boot=True), _fake_udc(True)
-    cfg = tempfile.mkdtemp(prefix="cfg-")
+    cfg = _scratch("cfg-")
     env = dict(os.environ, AZ01_TEST="1", AZ01_CONFIGFS=cfg, AZ01_SYSBLOCK=sb,
                AZ01_UDC_DIR=udc, AZ01_DEV="/dev", AZ01_TEST_UNOPENABLE="mmcblk0boot0")
     out = subprocess.run(["sh", "-c", f'. "{_SCRIPT}"'], capture_output=True, text=True, env=env).stdout
@@ -2225,8 +2245,8 @@ def _mk_stage1_flex_tree(work, name="flex1"):
             "#!/bin/sh\n# neutralised by hrpatch: this component is disabled on the MX5 hybrid\nexit 0\n")
     # fake busybox + applets the guard + probe need, with PATH symlinks
     applets = ["[", "[[", "awk", "basename", "cat", "chmod", "cp", "date", "dd", "df", "dmesg", "du",
-               "grep", "head", "ln", "ls", "lsmod", "mkdir", "modprobe", "mount", "mountpoint",
-               "rm", "rmdir", "sed", "sleep", "sync", "tail", "tr", "truncate", "umount", "uname"]
+               "grep", "head", "ln", "ls", "lsmod", "mkdir", "modprobe", "mount", "mountpoint", "printf",
+               "rm", "rmdir", "sed", "sleep", "sort", "sync", "tail", "tr", "truncate", "umount", "uname"]
     table = b"\x00".join(a.encode() for a in applets) + b"\x00"
     open(os.path.join(tree, "usr/bin/busybox"), "wb").write(
         b"\x7fELF" + os.urandom(2048) + table + os.urandom(128))
@@ -2601,7 +2621,7 @@ def _mk_ext4_relnotes(path, body, blocks="4096"):
     subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", "1024", "-I", "256",
                     "-O", "^has_journal,^64bit,^metadata_csum_seed,^orphan_file",
                     "-L", "root", path, blocks], check=True, capture_output=True, text=True)
-    d = tempfile.mkdtemp(); f = os.path.join(d, "rn.md"); open(f, "wb").write(body)
+    d = _scratch("hrtmp-"); f = os.path.join(d, "rn.md"); open(f, "wb").write(body)
     script = ("mkdir /usr\nmkdir /usr/Evil\nmkdir /usr/Evil/ReleaseNotes\n"
               f'write {_dq(f)} /usr/Evil/ReleaseNotes/5.2.0.md\nquit\n')
     _dbgw(path, script)
@@ -2611,7 +2631,7 @@ def _mk_ext4_relnotes(path, body, blocks="4096"):
 def _overwrite_relnotes(path, body):
     import subprocess
     from hrpatch import stage1
-    d = tempfile.mkdtemp(); f = os.path.join(d, "rn.md"); open(f, "wb").write(body)
+    d = _scratch("hrtmp-"); f = os.path.join(d, "rn.md"); open(f, "wb").write(body)
     script = (f'rm "{stage1.RELNOTES_PATH}"\nwrite {_dq(f)} "{stage1.RELNOTES_PATH}"\n'
               f'sif "{stage1.RELNOTES_PATH}" mode 0100644\nquit\n')
     _dbgw(path, script)
@@ -2707,7 +2727,7 @@ def test_identify_installer_cases():
 def test_windows_updater_detection():
     from hrpatch import installer as I
     import zipfile
-    work = tempfile.mkdtemp(prefix="hrwin-")
+    work = _scratch("hrwin-")
     try:
         exe = os.path.join(work, "MX5 Win.exe"); open(exe, "wb").write(b"MZ" + os.urandom(100))
         assert I.is_windows_updater(exe), "bare .exe should be a Windows updater"
@@ -3043,7 +3063,7 @@ def test_app_flash_wording_flash_sent():
     old_stdin = sys.stdin
     saved = recon.flash_rootfs
     try:
-        logger = app.Logger(os.path.join(tempfile.mkdtemp(prefix="hrw-"), "l.log"))
+        logger = app.Logger(os.path.join(_scratch("hrw-"), "l.log"))
 
         def raise_with(transcript, flashed_ok=False):
             def fr(*a, **k):
@@ -3492,7 +3512,7 @@ def test_app_diagnose_build_before_update_mode():
         app._wait_for_mx5 = lambda ui, **k: order.append("wait")
         app._load_unlock = lambda ui, mx5: order.append("unlock")
         ui = _ui_nontty("install\nnope\n")   # choose install, then a non-FLASH to stop
-        logger = app.Logger(os.path.join(tempfile.mkdtemp(prefix="hrd-"), "l.log"))
+        logger = app.Logger(os.path.join(_scratch("hrd-"), "l.log"))
         # record when the update-mode instructions are printed
         real_say = ui.say
         def say(m=""):
@@ -3500,7 +3520,7 @@ def test_app_diagnose_build_before_update_mode():
                 order.append("update_mode_prompt")
             real_say(m)
         ui.say = say
-        D._offer_next(ui, logger, ["--build-dir", tempfile.mkdtemp()], "flex", "mx5")
+        D._offer_next(ui, logger, ["--build-dir", _scratch("hrtmp-")], "flex", "mx5")
         logger.close()
         assert "build" in order and "update_mode_prompt" in order, order
         assert order.index("build") < order.index("update_mode_prompt"), order
@@ -3806,7 +3826,7 @@ def test_app_second_file_problem_message():
 def test_app_unexpected_after_flash():
     """Item 7: an unexpected error AFTER flashing has started must never say the MX5 is unchanged."""
     from hrpatch import app
-    logger = app.Logger(os.path.join(tempfile.mkdtemp(prefix="hrux-"), "l.log"))
+    logger = app.Logger(os.path.join(_scratch("hrux-"), "l.log"))
     try:
         # before any flash: safe to say unchanged
         ui = _ui_nontty(); ui._logpath = logger.path

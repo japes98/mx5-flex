@@ -19,9 +19,11 @@
 # last is what gets cut): a pass/fail line for each part; which main board this is (board_name
 # from the U-Boot environment, az01 or the revised az01b, exactly as the boot script reads it),
 # its board revision as HeadRush's own script reports it (AZ05<suffix> rev <rev>) and how the eMMC
-# is running; the kernel command line (serials masked); failed systemd units; kernel errors and
+# is running; the names of the U-Boot environment's variables and its seven boot variables;
+# whether the data partition's hybrid folder was bound; the kernel command line (serials masked); failed systemd units; kernel errors and
 # warnings; display/DRM connectors and the panel; GPU; ALSA cards and the sequencer; input
-# devices; the eMMC's name and type (the CID's serial field masked); and last the whole kernel log.
+# devices; the eMMC's name and type (the CID's serial field masked); the data partition's space
+# and its names one level deep (never contents); and last the whole kernel log.
 #
 # NOTHING PERSONAL leaves the MX5: every `...serial...=value` (androidboot.serialno and the like)
 # and the eMMC CID's serial field are masked here, and the host sanitizes the report again.
@@ -35,7 +37,9 @@ set -u
 PROBE_DIR="${AZ01_PROBE_DIR:-/run/az01-probe}"
 PROBE_IMG="${AZ01_EXTRA_LUN_FILE:-$PROBE_DIR/probe.img}"
 PROBE_TXT="$PROBE_DIR/probe.txt"
-PROBE_RAW="$PROBE_DIR/probe.raw"
+PROBE_HEAD="$PROBE_DIR/probe.head"
+PROBE_DATA="$PROBE_DIR/probe.data"
+PROBE_TAIL="$PROBE_DIR/probe.tail"
 TEMPLATE="${AZ01_REPORT_TEMPLATE:-/usr/lib/az01/report-template.img}"
 REPORT_SEEK="${AZ01_REPORT_SEEK:-23}"     # REPORT.TXT's first 512-byte sector on the disk
 REPORT_BYTES="${AZ01_REPORT_BYTES:-983040}"    # REPORT.TXT's fixed size
@@ -63,7 +67,9 @@ cp "$TEMPLATE" "$PROBE_IMG" 2>/dev/null || true
 mask() {
     sed -e 's/\([A-Za-z0-9_.]*[Ss][Ee][Rr][Ii][Aa][Ll][A-Za-z0-9_.]*=\)[^ ]*/\1<masked>/g' \
         -e 's/\([Ss]erial[A-Za-z]*: *\)[^ ]*/\1<masked>/' \
-        -e 's/^\(U: Uniq=\).*/\1<masked>/'
+        -e 's/^\(U: Uniq=\).*/\1<masked>/' \
+        -e 's/\([Ss]erial#=\)[^ ;]*/\1<masked>/g' \
+        -e 's/\(setenv  *[A-Za-z0-9_.]*[Ss]erial[A-Za-z0-9_.#]*  *\)[^ ;]*/\1<masked>/g'
 }
 
 # The sound card and the USB control surface appear LATE (DT codec probe; USB enumeration), so a
@@ -97,8 +103,12 @@ r_controls=fail; [ "$have_seq" = yes ] && r_controls=pass
 # eMMC node, on every MX5.)
 #   - the partition is found by its GPT NAME (sysfs; by-partlabel as a second way), never by offset
 #   - it is opened READ-ONLY (dd if=...), at most 128 KiB of it
-#   - ONLY the values of `board` and `board_name` are taken; no other variable leaves this pipe
-#   - a value is cut to letters, digits and . _ - and to 32 characters
+#   - `board` and `board_name` are cut to letters, digits and . _ - and to 32 characters
+#   - besides those two, the report gets the NAMES of the variables (no values) and the values of
+#     exactly: bootcmd bootargs boot_targets boot_scripts boot_prefixes fdtfile az01_bootcmd
+#     (what decides how the MX5 boots; an earlier firmware mod may have changed them, and
+#     HeadRush's updater does not rewrite the environment). No other value leaves this script:
+#     the environment is held in a shell variable only, never in a file, and is dropped at once.
 env_node=
 for u in "$SYS"/block/mmcblk[0-9]*/mmcblk*p*/uevent; do
     [ -f "$u" ] || continue
@@ -108,19 +118,25 @@ for u in "$SYS"/block/mmcblk[0-9]*/mmcblk*p*/uevent; do
     fi
 done
 [ -z "$env_node" ] && [ -e "$DEV/disk/by-partlabel/env" ] && env_node="$DEV/disk/by-partlabel/env"
-env_partition=missing; env_board=unreadable; env_board_name=unreadable
+env_partition=missing; env_board=unreadable; env_board_name=unreadable; env_keys=unreadable; env_boot=
 if [ -n "$env_node" ]; then
     env_partition=found
     # skip the 4-byte CRC; NUL -> line end; drop every non-printable byte (a 5th header byte, the
     # "active" flag of a redundant environment, goes with them); stop at the environment's end
-    # (an empty line = two NULs); keep the two wanted lines only.
-    env_pairs=$(dd if="$env_node" bs=4 skip=1 count=32768 2>/dev/null | tr '\000' '\n' | tr -cd '\n\040-\176' \
-        | sed -n -e '1{/^$/d;}' -e '/^$/q' -e p | grep -e '^board=' -e '^board_name=')
-    v=$(echo "$env_pairs" | grep '^board=' | head -n 1 | sed -e 's/^board=//' | tr -cd 'A-Za-z0-9._-' | head -c 32)
+    # (an empty line = two NULs).
+    env_all=$(dd if="$env_node" bs=4 skip=1 count=32768 2>/dev/null | tr '\000' '\n' | tr -cd '\n\040-\176' \
+        | sed -n -e '1{/^$/d;}' -e '/^$/q' -e p)
+    v=$(printf '%s\n' "$env_all" | grep '^board=' | head -n 1 | sed -e 's/^board=//' | tr -cd 'A-Za-z0-9._-' | head -c 32)
     [ -n "$v" ] && env_board="$v"
-    v=$(echo "$env_pairs" | grep '^board_name=' | head -n 1 | sed -e 's/^board_name=//' | tr -cd 'A-Za-z0-9._-' | head -c 32)
+    v=$(printf '%s\n' "$env_all" | grep '^board_name=' | head -n 1 | sed -e 's/^board_name=//' | tr -cd 'A-Za-z0-9._-' | head -c 32)
     [ -n "$v" ] && env_board_name="$v"
-    env_pairs=
+    # the variables' NAMES only, sorted, on one line
+    v=$(printf '%s\n' "$env_all" | sed -n -e 's/^\([A-Za-z0-9_.#+-]\{1,64\}\)=.*/\1/p' | sort | head -n 400 | tr '\n' ' ' | sed -e 's/ $//')
+    [ -n "$v" ] && env_keys="$v"
+    # the values of the seven boot variables, each cut to 2000 characters
+    env_boot=$(printf '%s\n' "$env_all" | grep -e '^bootcmd=' -e '^bootargs=' -e '^boot_targets=' -e '^boot_scripts=' \
+        -e '^boot_prefixes=' -e '^fdtfile=' -e '^az01_bootcmd=' | sed -e 's/^\(.\{2000\}\).*/\1 [cut]/')
+    env_all=
 fi
 board_name_words="$env_board_name (unknown board)"
 [ "$env_board_name" = az01 ] && board_name_words="az01 (original)"
@@ -158,6 +174,40 @@ for f in "$SYS"/kernel/debug/mmc*/ios; do
     [ -n "$t" ] && { emmc_timing="$t"; break; }
 done
 
+# ---- the data partition, as the test system mounted it. HeadRush's updater rewrites only the
+# system, so what an earlier firmware mod left on the data partition survives it. The paths are
+# read from the bind script itself (hrpatch/hybrid.py writes them there).
+BIND_SCRIPT="${AZ01_BIND_SCRIPT:-/usr/local/sbin/az01-hybrid-data.sh}"
+DATA_STAGE=$(sed -n -e 's/^STAGE="\(.*\)"$/\1/p' "$BIND_SCRIPT" 2>/dev/null | head -n 1)
+DATA_MP=$(sed -n -e 's/^MP="\(.*\)"$/\1/p' "$BIND_SCRIPT" 2>/dev/null | head -n 1)
+DATA_NS=$(sed -n -e 's/^NS="\(.*\)"$/\1/p' "$BIND_SCRIPT" 2>/dev/null | head -n 1)
+[ -n "$DATA_STAGE" ] || DATA_STAGE=/mnt/az01-data
+[ -n "$DATA_MP" ] || DATA_MP=/data
+[ -n "$DATA_NS" ] || DATA_NS=hybrid
+DATA_STAGE="${AZ01_DATA_STAGE:-$DATA_STAGE}"
+DATA_MP="${AZ01_DATA_MP:-$DATA_MP}"
+data_staged=no; grep -q -- " $DATA_STAGE " "$PROC/mounts" 2>/dev/null && data_staged=yes
+hybrid_bind=no; grep -q -- " $DATA_MP " "$PROC/mounts" 2>/dev/null && [ "$data_staged" = yes ] && [ -d "$DATA_STAGE/$DATA_NS" ] && hybrid_bind=yes
+hybrid_service=$(systemctl show -p ActiveState -p Result az01-hybrid-data.service 2>/dev/null | tr '\n' ' ' | sed -e 's/ $//')
+[ -n "$hybrid_service" ] || hybrid_service=unknown
+# Free space is the main risk of leftovers: at its first start Flex makes its USB transfer image
+# in the hybrid folder, and the firmware's own guard (az01-hybrid-usb-guard) holds the app back
+# when there is not enough room. So: the partition's size, used and free space (1K blocks; one
+# statfs, nothing is walked), and whether that image and its flag are already there.
+data_total_kb=unknown; data_used_kb=unknown; data_free_kb=unknown
+usb_img=no; usb_flag=no; usb_img_kb=0
+if [ "$data_staged" = yes ]; then
+    v=$(df -k -P "$DATA_STAGE" 2>/dev/null | tail -n 1 | awk '{ print $(NF-4) " " $(NF-3) " " $(NF-2) }' | tr -cd '0-9 ')
+    set -- $v
+    if [ "$#" -eq 3 ]; then data_total_kb="$1"; data_used_kb="$2"; data_free_kb="$3"; fi
+    [ -e "$DATA_STAGE/$DATA_NS/Evil/new_usb_flag" ] && usb_flag=yes
+    if [ -e "$DATA_STAGE/$DATA_NS/Evil/usb.img" ]; then
+        usb_img=yes
+        v=$(du -k -s "$DATA_STAGE/$DATA_NS/Evil/usb.img" 2>/dev/null | awk '{ print $1 }' | head -n 1 | tr -cd '0-9')
+        [ -n "$v" ] && usb_img_kb="$v"
+    fi
+fi
+
 failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c . 2>/dev/null)
 [ -n "$failed_units" ] || failed_units=unknown
 
@@ -172,6 +222,16 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo "result board_name=$env_board_name"
     echo "result board=$env_board"
     echo "result env_partition=$env_partition"
+    echo "result env_keys=$env_keys"
+    echo "result data_staged=$data_staged"
+    echo "result hybrid_bind=$hybrid_bind"
+    echo "result hybrid_service=$hybrid_service"
+    echo "result data_total_kb=$data_total_kb"
+    echo "result data_used_kb=$data_used_kb"
+    echo "result data_free_kb=$data_free_kb"
+    echo "result usb_img=$usb_img"
+    echo "result usb_flag=$usb_flag"
+    echo "result usb_img_kb=$usb_img_kb"
     echo "result pcb=$pcb_board$suffix_word rev $rev_word"
     echo "result pcb_rev=$pcb_rev"
     echo "result pcb_suffix=$pcb_suffix"
@@ -191,6 +251,20 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     ls "$DT/$EMMC_NODE" 2>&1
     echo "--- /boot (the overlay must be here for an az01b board) ---"
     ls -l /boot 2>&1
+    echo
+    echo "=== U-Boot environment: variable NAMES, and the values of the seven boot variables only ==="
+    echo "names: $env_keys"
+    if [ -n "$env_boot" ]; then printf '%s\n' "$env_boot"; else echo "(none of bootcmd bootargs boot_targets boot_scripts boot_prefixes fdtfile az01_bootcmd could be read)"; fi
+    echo
+    echo "=== DATA PARTITION: was the hybrid folder bound? (az01-hybrid-data.service) ==="
+    echo "data partition mounted aside at $DATA_STAGE: $data_staged"
+    echo "hybrid folder $DATA_STAGE/$DATA_NS bound onto $DATA_MP: $hybrid_bind"
+    echo "az01-hybrid-data.service: $hybrid_service"
+    echo "space on the data partition (1K blocks): total $data_total_kb, used $data_used_kb, free $data_free_kb"
+    echo "Flex's USB transfer image in the hybrid folder: usb.img $usb_img ($usb_img_kb KiB on disk), new_usb_flag $usb_flag"
+    systemctl status az01-hybrid-data.service --no-pager 2>&1 | head -n 20
+    echo "--- az01-hybrid-data.service journal ---"
+    journalctl -u az01-hybrid-data.service -b --no-pager 2>&1 | tail -n 40
     echo
     echo "=== eMMC: name / type / timing (the CID's serial field is masked) ==="
     for d in "$SYS"/block/mmcblk[0-9]; do
@@ -265,22 +339,51 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo "=== evil.service journal (empty unless the app ran) ==="
     journalctl -u evil.service --no-pager 2>&1 | tail -n 120
     echo
+} > "$PROBE_HEAD" 2>&1 || true
+
+{
     echo "=== kernel log (FULL — early boot messages kept; cut here first if the report is full) ==="
     dmesg 2>&1
     echo
     echo "=== end of Stage 1 probe ==="
-} > "$PROBE_RAW" 2>&1 || true
-
-mask < "$PROBE_RAW" > "$PROBE_TXT" 2>/dev/null || true
-rm -f "$PROBE_RAW" 2>/dev/null || true
+} > "$PROBE_TAIL" 2>&1 || true
 
 # Write the collected text into REPORT.TXT's data area: exactly at its first sector, and never
 # more than the file's fixed size. Overwrites the placeholder; the rest of the file keeps the
 # template's padding (line feeds). If collection failed PROBE_TXT may be empty or absent, and the
 # placeholder stays.
-if [ -s "$PROBE_TXT" ] && [ -f "$PROBE_IMG" ]; then
-    head -c "$REPORT_BYTES" "$PROBE_TXT" 2>/dev/null \
-        | dd of="$PROBE_IMG" bs=512 seek="$REPORT_SEEK" conv=notrunc 2>/dev/null || true
-fi
+publish() {
+    cat "$@" 2>/dev/null | mask > "$PROBE_TXT" 2>/dev/null || true
+    if [ -s "$PROBE_TXT" ] && [ -f "$PROBE_IMG" ]; then
+        head -c "$REPORT_BYTES" "$PROBE_TXT" 2>/dev/null \
+            | dd of="$PROBE_IMG" bs=512 seek="$REPORT_SEEK" conv=notrunc 2>/dev/null || true
+    fi
+}
+
+# FIRST the report as it stands: whatever the look at the data partition below does (a damaged
+# filesystem can make it slow, and systemd ends this unit at TimeoutStartSec), a complete report
+# is already on the disk.
+publish "$PROBE_HEAD" "$PROBE_TAIL"
+
+# ---- THEN the data partition: space, and NAMES ONE LEVEL DEEP of four folders. Read-only: df
+# and ls only. Never a file's contents, never a second level (rig, preset and IR names stay on
+# the MX5), and a link's target is cut off. The section goes in before the full kernel log.
+{
+    echo "=== DATA PARTITION: space (df, 1K blocks) ==="
+    echo "--- the data partition, mounted aside at $DATA_STAGE ---"
+    df -k "$DATA_STAGE" 2>&1
+    echo "--- the hybrid folder $DATA_STAGE/$DATA_NS ---"
+    df -k "$DATA_STAGE/$DATA_NS" 2>&1
+    # $DATA_STAGE/Evil is the stock firmware's own Evil folder (/media/az01-internal/Evil there):
+    # where earlier mods keep their leftovers. $DATA_MP/Evil is the one this system sees.
+    for d in "$DATA_STAGE" "$DATA_STAGE/Evil" "$DATA_MP/Evil" "$DATA_STAGE/$DATA_NS"; do
+        echo
+        echo "=== DATA PARTITION: $d, one level (names, types, sizes; no contents) ==="
+        ls -lA "$d" 2>&1 | sed -e 's/ -> .*//' | head -n 200
+    done
+    echo
+} > "$PROBE_DATA" 2>&1 || true
+publish "$PROBE_HEAD" "$PROBE_DATA" "$PROBE_TAIL"
+rm -f "$PROBE_HEAD" "$PROBE_DATA" "$PROBE_TAIL" 2>/dev/null || true
 
 exit 0

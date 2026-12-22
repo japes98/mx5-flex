@@ -26,6 +26,17 @@ the toolkit — you do those steps yourself.
   is a result too and leads straight to the original firmware. The flow always ends with
   "Install Flex Prime" (only if every part passed) or "Go back to the original firmware", and
   "Save report to share" writes one file.
+- The hardware test's report also shows what an earlier firmware mod may have left behind
+  (HeadRush's updater rewrites only the system): the data partition's space and its names one
+  level deep (never contents), whether the hybrid folder was bound, and from the U-Boot
+  environment the variable names plus the values of the seven boot variables. The summary says
+  "env keys: same as the tested unit" or lists the extra and missing names.
+  The summary also has a plain line such as "data drive: 3.1 GB, 480 MB free" and warns when
+  free space is below the 756 MB that Flex Prime's first start needs (its 256 MB USB transfer
+  image plus the 500 MB its own script keeps in reserve; below that the firmware's guard holds
+  the app back and the MX5 stays on its logo).
+- Tests: scratch folders (`hr tools *`, `hr7z-*`, `hrd-*`, `hrsys-*`, `hrux-*`, `hrw-*`,
+  `hrwin-*`) are removed when a test run ends.
 - **Logs and everything shown on screen no longer name you.** One sanitizer
   (`hrpatch/sanitize.py`) replaces the home folder with `~` or `%USERPROFILE%` and masks the
   instance part of Windows device IDs and other devices' serial numbers on macOS and Linux.
