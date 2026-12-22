@@ -57,6 +57,15 @@ the toolkit — you do those steps yourself.
     the flash step. Never the serial number or the unlock code.
   - No change to how a transfer that works is made: the same commands, the same 1 MiB pieces
     (HeadRush's own Windows updater also sends 1 MiB per transfer, with libusb 1.0.24).
+- Desktop app (not released): **a hang after a finished Revert on a Mac is fixed.** The MX5 was
+  written and had restarted, but the app stayed on "Don't unplug" until it was force-quit:
+  `libusb_exit` had deadlocked inside libusb against its own hotplug thread, because the MX5
+  was detaching at that moment. Every fastboot command used to make and destroy its own libusb
+  context. Now there is ONE context per engine process, made when first needed (the tools check
+  at step 1 starts it) and never shut down by a flow; and the libusb calls that can block with
+  no timeout of their own (close, release_interface, reset_device, clear_halt, exit) run on a
+  side thread with a deadline. One that does not come back is noted in the log and left
+  behind; the flow goes on.
 - **The restart after a written image no longer waits 10 minutes for an answer.** An MX5 that
   restarts at once may never confirm the `reboot` command; the tool then sat on "Don't unplug"
   although the MX5 had already restarted. Now `reboot` waits 15 seconds; with no answer, a

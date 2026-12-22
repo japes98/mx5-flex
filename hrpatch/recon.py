@@ -670,6 +670,7 @@ def flash_rootfs(rootfs_img, serial=None, do_reboot=True, *,
             pass
     if do_reboot:
         rc, out = step("reboot", "reboot", timeout=REBOOT_TIMEOUT)   # only reached after a clean flash
+        _add_left_behind(transcript)
         if _step_failed(rc, out):
             # No (clean) answer to `reboot`. A device that restarts may never send its OKAY, so
             # look whether it is still in update mode: gone means it restarted, and that is a
@@ -711,6 +712,18 @@ def _never_sent(part, out):
     """True only if the libusb transport put its own "never sent" line in the output."""
     from . import fastboot_usb
     return fastboot_usb.never_sent(part) in (out or "")
+
+
+def _add_left_behind(transcript):
+    """If the libusb transport had to leave a libusb call behind because it did not come back
+    (see fastboot_usb.bounded), say so in the transcript, so it is in the log."""
+    from . import hostos
+    if hostos.fastboot_backend() != "libusb":
+        return
+    from . import fastboot_usb
+    if fastboot_usb.left_behind:
+        transcript.append(("libusb calls that did not come back (left behind, the flow went on)",
+                           ", ".join(fastboot_usb.left_behind)))
 
 
 def _add_usb_details(transcript, label):

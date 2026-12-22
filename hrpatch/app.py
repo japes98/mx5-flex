@@ -431,8 +431,8 @@ def _tools_that_cannot_run(deep=False):
     out = []
     if hostos.fastboot_backend() == "libusb":
         from . import fastboot_usb
-        # Loaded AND started (libusb_init / libusb_exit: no device is touched, it takes
-        # milliseconds). A USB layer that will not start must stop the flow here at step 1, not
+        # Loaded AND started (libusb_init: no device is touched, it takes milliseconds; it is
+        # the one context this process then keeps using, and it is never shut down again). A USB layer that will not start must stop the flow here at step 1, not
         # after the build, at the moment of the install.
         why = fastboot_usb.load_problem(start=True)
         if not why and deep and hostos.tools_dir():

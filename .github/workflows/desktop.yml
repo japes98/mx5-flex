@@ -91,8 +91,8 @@ jobs:
 
       # ---- every bundled part must load or run HERE, under the native Python that runs the engine
       # (on Windows that is not Cygwin, which built them). `check-tools` goes the engine's own way:
-      # ctypes loads the libusb in the tools folder by its full path and calls libusb_init and
-      # libusb_exit; debugfs, e2fsck, resize2fs, mke2fs, dumpe2fs and tune2fs are run with -V and the
+      # ctypes loads the libusb in the tools folder by its full path and calls libusb_init
+      # (not libusb_exit: the engine keeps one context per process); debugfs, e2fsck, resize2fs, mke2fs, dumpe2fs and tune2fs are run with -V and the
       # bundled 7-Zip with `i`. A part that is there but cannot load or run fails this step with
       # its own error (a DLL without the "execute" right on NTFS: access denied), not a later one.
       - name: Every bundled tool loads and runs (native Python)

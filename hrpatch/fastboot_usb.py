@@ -20,7 +20,7 @@ cannot make it send those.
 Not yet proven on a real MX5. Default transport remains Google's fastboot (hostos.fastboot_backend).
 """
 from __future__ import annotations
-import ctypes, os, re, time
+import ctypes, os, re, threading, time
 from ctypes import (POINTER, Structure, byref, c_char_p, c_int, c_ssize_t, c_ubyte, c_uint,
                     c_uint8, c_uint16, c_void_p)
 
@@ -428,10 +428,11 @@ def run(args, serial=None, timeout=10):
     if big:
         del last_details[:]
     try:
-        usb = _Usb()
+        usb = shared_usb()
     except TransportError as e:
         return 255, f"<error: {e}>{not_sent}"
     try:
+        usb.forget()                       # the device references of the command before this one
         if big:
             usb.capture_debug()
             _note(f"libusb {usb.version()} from {_lib_path}; chunk {CHUNK} bytes, timeout {timeout}s per transfer, "
@@ -454,10 +455,7 @@ def run(args, serial=None, timeout=10):
         links = [link]
         def reopen(_old):
             """Close the link, wait for the same device to be there again, open it."""
-            try:
-                links[-1].close()
-            except Exception:
-                pass
+            bounded("closing the device", links[-1].close, deadline=2 * CLOSE_DEADLINE + 1)
             want = found[0].serial
             end = time.time() + 15
             while True:
@@ -472,14 +470,69 @@ def run(args, serial=None, timeout=10):
         try:
             return run_on_session(Session(link), args, timeout, reopen if big else None)
         finally:
-            try:
-                links[-1].close()
-            except Exception:
-                pass
+            bounded("closing the device", links[-1].close, deadline=2 * CLOSE_DEADLINE + 1)
     finally:
         if big:
             usb.end_debug()
-        usb.close()
+        # NOT usb.close(): the libusb context lives as long as this process (see shared_usb).
+
+
+# ---- one libusb context for the whole process, and no libusb call that can hold the flow up
+#
+# Found on a Mac (Apple silicon, libusb 1.0.29): the MX5 had been written and was restarting, and
+# the engine hung for good. libusb_exit() was waiting for libusb's hotplug thread to stop, and
+# that thread, handling the MX5's detach at that very moment, was waiting for a lock held by the
+# exit: a deadlock inside libusb. It can happen whenever a device leaves while libusb_exit runs,
+# and every fastboot command used to make and destroy its own context.
+#
+# So: ONE context per process, made when first needed and used for every command, and
+# libusb_exit is never called by a flow (the system frees everything when the process ends).
+# And the calls that can block with no timeout of their own (close, release_interface,
+# reset_device, clear_halt, unref, exit) run through bounded(): on a daemon thread, with a
+# deadline. A call that misses it is noted in the log and left behind; the flow goes on.
+CLOSE_DEADLINE = 5.0       # seconds for release_interface + close of one device
+RESET_DEADLINE = 10.0      # seconds for clear_halt / reset_device (recovery after a failed download)
+EXIT_DEADLINE = 5.0        # seconds for libusb_exit, where something still asks for it
+
+_shared = None
+_shared_lock = threading.Lock()
+left_behind = []           # what missed its deadline in this process, for the log and the tests
+
+
+def shared_usb():
+    """The one _Usb (libusb context) of this process. Raises TransportError if libusb cannot be
+    loaded or started; nothing is kept then, so a later call tries again."""
+    global _shared
+    with _shared_lock:
+        if _shared is None:
+            _shared = _Usb()
+        return _shared
+
+
+_TIMED_OUT = object()
+
+def bounded(what, fn, *args, deadline=CLOSE_DEADLINE):
+    """Run fn(*args) where it cannot hold us up: on a daemon thread, waited for `deadline` seconds.
+    Returns its result; an exception from it is noted and gives None. If it is still running at
+    the deadline it is left behind (noted in the log, listed in left_behind) and _TIMED_OUT is
+    returned. Never raises."""
+    box = {}
+    def call():
+        try:
+            box["result"] = fn(*args)
+        except BaseException as e:      # noqa: BLE001 - reported, never raised into the flow
+            box["error"] = e
+    t = threading.Thread(target=call, name=f"libusb: {what}", daemon=True)
+    t.start()
+    t.join(deadline)
+    if t.is_alive():
+        left_behind.append(what)
+        _note(f"{what}: libusb did not come back within {deadline:g}s; left behind, going on")
+        return _TIMED_OUT
+    if "error" in box:
+        _note(f"{what}: {type(box['error']).__name__}: {box['error']}")
+        return None
+    return box.get("result")
 
 
 def available() -> bool:
@@ -491,11 +544,12 @@ def load_problem(start=False):
     """None when libusb loads, else the real reason as text: the file that was tried and what the
     system said about it. A library that is there but cannot be loaded (no permission, a missing
     dependency, the wrong architecture) must never be reported as merely "missing".
-    start=True also starts and stops it (libusb_init / libusb_exit), as the tools check at the
-    beginning of every flow and `check-tools` do."""
+    start=True also starts it (libusb_init), as the tools check at the beginning of every flow and
+    `check-tools` do. It is NOT stopped again: what is started here is the one context this
+    process goes on to use (see shared_usb), and libusb_exit is not something to call lightly."""
     try:
         if start:
-            _Usb().close()
+            shared_usb()
         else:
             _load_libusb()
         return None
@@ -640,27 +694,30 @@ class _Link:
 
     def clear_halt(self):
         """Clear a halted (stalled) endpoint on both ends. Returns what happened, as text."""
-        try:
+        def both():
             self.lib.libusb_clear_halt.argtypes = [c_void_p, c_ubyte]
             return "; ".join(self._rc(f"clear_halt(0x{ep:02x})", self.lib.libusb_clear_halt(self.handle, ep))
                              for ep in (self.f.ep_out, self.f.ep_in))
-        except Exception as e:
-            return f"clear_halt not possible: {e}"
+        r = bounded("clear_halt", both, deadline=RESET_DEADLINE)
+        return (f"clear_halt did not come back within {RESET_DEADLINE:g}s" if r is _TIMED_OUT
+                else r or "clear_halt not possible")
 
     def reset(self):
         """Ask the system to reset the device (a real re-enumeration on macOS and Linux; with
         WinUSB on Windows libusb can only reset the pipes)."""
-        try:
+        def reset():
             self.lib.libusb_reset_device.argtypes = [c_void_p]
             return self._rc("reset_device", self.lib.libusb_reset_device(self.handle))
-        except Exception as e:
-            return f"reset_device not possible: {e}"
+        r = bounded("reset_device", reset, deadline=RESET_DEADLINE)
+        return (f"reset_device did not come back within {RESET_DEADLINE:g}s" if r is _TIMED_OUT
+                else r or "reset_device not possible")
 
     def close(self):
-        try:
-            self.lib.libusb_release_interface(self.handle, self.f.iface)
-        finally:
-            self.lib.libusb_close(self.handle)
+        """Release the interface and close the device. Each call has its own deadline and its
+        own name in the log, so a stuck one is known by name; neither can hold the flow up."""
+        bounded("libusb_release_interface", self.lib.libusb_release_interface, self.handle, self.f.iface,
+                deadline=CLOSE_DEADLINE)
+        bounded("libusb_close", self.lib.libusb_close, self.handle, deadline=CLOSE_DEADLINE)
 
 
 class _Usb:
@@ -673,11 +730,22 @@ class _Usb:
                                  f"{_error_name(self.lib, rc)})")
         self._refs = []
 
+    def forget(self):
+        """Give back the device references of the last find(). Bounded: it takes libusb's device
+        locks, which a device that is just leaving can keep busy."""
+        refs, self._refs = self._refs, []
+        if refs:
+            def unref():
+                for d in refs:
+                    self.lib.libusb_unref_device(d)
+            bounded("releasing device references", unref, deadline=CLOSE_DEADLINE)
+
     def close(self):
-        for d in self._refs:
-            self.lib.libusb_unref_device(d)
-        self._refs = []
-        self.lib.libusb_exit(self.ctx)
+        """libusb_exit. No flow calls this (see shared_usb): it can deadlock inside libusb when a
+        device detaches at the same moment. Kept for a caller that owns a context of its own, and
+        even then it cannot hold anything up."""
+        self.forget()
+        return bounded("libusb_exit", self.lib.libusb_exit, self.ctx, deadline=EXIT_DEADLINE) is not _TIMED_OUT
 
     def version(self):
         try:
@@ -860,6 +928,6 @@ class _Usb:
         self.lib.libusb_set_auto_detach_kernel_driver(h, 1)     # harmless where unsupported
         rc = self.lib.libusb_claim_interface(h, found.iface)
         if rc != 0:
-            self.lib.libusb_close(h)
+            bounded("closing the device", self.lib.libusb_close, h, deadline=CLOSE_DEADLINE)
             raise TransportError(f"could not claim the fastboot interface (libusb error {rc})")
         return _Link(self.lib, h, found)

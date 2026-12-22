@@ -4,7 +4,7 @@ fastboot transport (against a simulated device — no hardware, no libusb needed
 
 Run:  python3 tests/test_desktop.py
 """
-import io, json, os, shutil, sys, tempfile, time
+import io, json, os, shutil, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hrpatch import app as A, jsonui as J, hostos as H, fastboot_usb as F, recon as R
 
@@ -199,8 +199,13 @@ class FakeMX5:
         # the restart: silent_reboot = no answer to `reboot` (a device that restarts at once may
         # never send its OKAY); leaves_on_reboot = it then drops off USB, as a restarting MX5 does.
         self.silent_reboot, self.leaves_on_reboot, self.read_waits = False, False, []
+        # hang_close: "always", or "after reboot": closing the device never comes back (as a libusb
+        # call can do while the device is leaving). Set .let_go to end the stuck calls after a test.
+        self.hang_close, self.let_go, self.stuck_closes = None, threading.Event(), 0
     def close(self):
-        pass
+        if self.hang_close == "always" or (self.hang_close == "after reboot" and "reboot" in self.cmds):
+            self.stuck_closes += 1
+            self.let_go.wait()
     def clear_halt(self):
         self.recover_calls.append("clear_halt"); self.halted = False
         return "clear_halt -> 0 (ok)"
@@ -346,7 +351,10 @@ def test_allow_list_still_runs_first_with_libusb_backend():
 class _FakeUsb:
     """Stands in for fastboot_usb._Usb: the devices 'plugged in' are whatever is in .plugged."""
     plugged = []
-    def close(self): pass
+    made, closed = 0, 0                  # how many contexts were made / shut down (libusb_init / _exit)
+    def __init__(self): _FakeUsb.made += 1
+    def close(self): _FakeUsb.closed += 1
+    def forget(self): pass
     def find(self): return list(_FakeUsb.plugged)
     def open(self, found): return found
     def version(self): return "1.0.0.0 (simulated)"
@@ -383,6 +391,8 @@ class _LibusbRoute:
         import hashlib
         self.env = dict(os.environ)
         self.saved = (F._Usb, F.available, set(R._ACCEPTED_OEM_UNLOCK_SHA256), sys.stdin, sys.stdout)
+        self.saved_shared = F._shared; F._shared = None; del F.left_behind[:]
+        _FakeUsb.made = _FakeUsb.closed = 0
         self.saved_lib = (F._load_libusb, F._lib, F.ctypes.CDLL)
         os.environ["HRPATCH_FASTBOOT"] = "libusb"
         F._Usb = _FakeUsb; F.available = lambda: True
@@ -393,6 +403,7 @@ class _LibusbRoute:
         return self.work
     def __exit__(self, *exc):
         F._Usb, F.available, pins, sys.stdin, sys.stdout = self.saved
+        F._shared = self.saved_shared; del F.left_behind[:]
         F._load_libusb, F._lib, F.ctypes.CDLL = self.saved_lib
         R._ACCEPTED_OEM_UNLOCK_SHA256.clear(); R._ACCEPTED_OEM_UNLOCK_SHA256.update(pins)
         R.clear_oem_unlock()
@@ -1928,6 +1939,138 @@ def test_libusb_debug_level_is_set_without_the_variadic_call_and_never_gets_in_t
     import inspect
     src = inspect.getsource(F._Usb.capture_debug) + inspect.getsource(F._Usb.end_debug)
     ok("libusb_set_option" not in src, "capture_debug and end_debug no longer call libusb_set_option themselves")
+
+
+# --------------------------------------------------------------------------- no libusb call may hang the flow
+def test_one_libusb_context_per_process_and_no_libusb_call_can_hang_the_flow():
+    """Found on a Mac: the MX5 was written and restarting, and libusb_exit deadlocked inside libusb
+    against its own hotplug thread (the device was detaching). The engine hung for good."""
+    import types, inspect
+    # ---- 1. whole flows through the simulated MX5: ONE context, never shut down
+    with _LibusbRoute() as work:
+        img = os.path.join(work, "live.img.rootfs.img"); _small_ext4(img, "4096")
+        sha = R.sha256_file(img); size = os.path.getsize(img)
+        mx5file = os.path.join(work, "mx5.bin"); open(mx5file, "wb").write(b"pad" + _TEST_UNLOCK + b"pad")
+        names = ("_get_both_installers", "_build_or_reuse", "_check_free_space")
+        saved = {k: getattr(A, k) for k in names}
+        saved_deadlines = (F.CLOSE_DEADLINE, F.EXIT_DEADLINE, F.RESET_DEADLINE, R.REBOOT_GONE_WAIT)
+        stuck = []
+        try:
+            A._check_free_space = lambda *a, **k: None
+            A._get_both_installers = lambda ui: (mx5file, mx5file)
+            A._build_or_reuse = lambda ui, flex, mx5, bd, mode: (img, sha, size)
+            def install(dev):
+                _FakeUsb.plugged = [dev]; stuck.append(dev)
+                t0 = time.time()
+                rc, ev = _run_app_flow(A.install, ["--build-dir", work], ["yes", "skip", "FLASH"])
+                took = time.time() - t0
+                hello = [e for e in ev if e.get("event") == "hello"][0]
+                log = open(hello["log"], encoding="utf-8").read()
+                return rc, "\n".join(e.get("text", "") for e in ev), took, log
+            dev = FakeMX5()
+            rc, text, took, log = install(dev)
+            ok(rc == 0 and _FakeUsb.made == 1 and _FakeUsb.closed == 0,
+               f"a whole install ({len(dev.cmds)} commands, the device search included): {_FakeUsb.made} libusb context made, {_FakeUsb.closed} shut down")
+            # the tools check at step 1, the device search and the USB test use that same context
+            ok(F.load_problem(start=True) is None and R.devices() == ["SER0001"] and _FakeUsb.made == 1 and _FakeUsb.closed == 0,
+               "the tools check and the device search: still the one context, not shut down")
+            saved_default = R.usb_test.__defaults__
+            R.usb_test.__defaults__ = (None, F.CHUNK + 4096, "0.4")
+            try:
+                dev = FakeMX5(); _FakeUsb.plugged = [dev]
+                rc, ev = _run_app_flow(A.usb_test, ["--build-dir", work], [])
+            finally:
+                R.usb_test.__defaults__ = saved_default
+            ok(rc == 0 and _FakeUsb.made == 1 and _FakeUsb.closed == 0, "the USB test too")
+
+            # ---- 2. closing the device never comes back once it restarts: the install still ends, with success
+            F.CLOSE_DEADLINE = 0.5
+            dev = FakeMX5(); dev.hang_close = "after reboot"; dev.leaves_on_reboot = True
+            rc, text, took, log = install(dev)
+            ok(rc == 0 and "Finished! Your MX5 is restarting into Flex Prime." in text and dev.flashed is not None,
+               "a close that never returns after the restart: finished, with success:\n" + text[-300:])
+            ok(dev.stuck_closes == 1 and took < 10, f"within the deadline: {took:.1f}s (deadline for one libusb call: 0.5 s here, 5 s in the app)")
+            ok("closing the device" in F.left_behind and "libusb calls that did not come back" in log and "closing the device" in log,
+               f"and the log says what was left behind: {F.left_behind}\n{log[-700:]}")
+            # the same with no answer to reboot either (what a restarting MX5 can do)
+            del F.left_behind[:]
+            dev = FakeMX5(); dev.hang_close = "after reboot"; dev.leaves_on_reboot = dev.silent_reboot = True
+            rc, text, took, log = install(dev)
+            ok(rc == 0 and "Finished!" in text and took < 10, f"no answer, gone, and a close that hangs: success in {took:.1f}s")
+            # no answer, close hangs, and the MX5 is STILL there: written, restart not confirmed
+            R.REBOOT_GONE_WAIT = 1
+            dev = FakeMX5(); dev.hang_close = "after reboot"; dev.silent_reboot = True
+            rc, text, took, log = install(dev)
+            ok(rc == 1 and "the firmware was written, but the MX5 didn't confirm its restart." in text and took < 12,
+               f"still in update mode: the written-but-not-restarted message, in {took:.1f}s")
+            # a close that NEVER returns, on every command: nothing hangs; one write at most
+            dev = FakeMX5(); dev.hang_close = "always"; dev.leaves_on_reboot = True
+            rc, text, took, log = install(dev)
+            ok(took < 30 and dev.verbs().count("flash") <= 1 and (rc == 0 or "Sorry" in text),
+               f"every close hangs: the flow still ends ({'finished' if rc == 0 else 'stopped with a message'}) in {took:.1f}s, {dev.stuck_closes} closes left behind")
+        finally:
+            for d in stuck: d.let_go.set()
+            for k, v in saved.items(): setattr(A, k, v)
+            F.CLOSE_DEADLINE, F.EXIT_DEADLINE, F.RESET_DEADLINE, R.REBOOT_GONE_WAIT = saved_deadlines
+
+    # ---- 3. the real classes on a stand-in library whose calls never return
+    never = threading.Event()
+    hang = lambda *a: never.wait()
+    saved = (F._load_libusb, F._shared, F.CLOSE_DEADLINE, F.EXIT_DEADLINE, F.RESET_DEADLINE, F._Usb)
+    counts = {"init": 0, "exit": 0, "list": 0}
+    def init(ctx): counts["init"] += 1; return 0
+    def lst(ctx, out): counts["list"] += 1; return 0
+    def exit_(ctx): counts["exit"] += 1; never.wait()
+    lib = types.SimpleNamespace(libusb_init=init, libusb_exit=exit_, libusb_get_device_list=lst,
+                                libusb_free_device_list=lambda l, u: None, libusb_unref_device=hang,
+                                libusb_release_interface=hang, libusb_close=hang, libusb_reset_device=hang,
+                                libusb_clear_halt=hang, libusb_error_name=lambda rc: b"LIBUSB_ERROR_X")
+    try:
+        F._load_libusb = lambda: lib; F._shared = None
+        F.CLOSE_DEADLINE = F.EXIT_DEADLINE = F.RESET_DEADLINE = 0.3
+        del F.left_behind[:]
+        ok(F.load_problem(start=True) is None and F.run(["devices"]) == (0, "") and F.run(["devices"]) == (0, "")
+           and F.run(["getvar", "version-bootloader"])[0] == 1,
+           "the tools check, two device searches and a command with no device")
+        ok(counts == {"init": 1, "exit": 0, "list": 3}, f"libusb_init once, libusb_exit never: {counts}")
+        usb = F.shared_usb()
+        ok(usb is F.shared_usb(), "the same context every time")
+        t0 = time.time()
+        link = F._Link(lib, F.c_void_p(), types.SimpleNamespace(iface=0, ep_in=0x81, ep_out=0x02))
+        link.close()
+        ok(F.left_behind == ["libusb_release_interface", "libusb_close"], f"release_interface and close that never return: each left behind, by name: {F.left_behind}")
+        ok(any("libusb_close: libusb did not come back within 0.3s; left behind, going on" == l for l in F.last_details), "and that is what the log line says")
+        ok("did not come back within" in link.reset() and "did not come back within" in link.clear_halt(), "reset_device and clear_halt too")
+        usb._refs = [F.c_void_p()]
+        usb.forget()
+        ok(usb._refs == [] and "releasing device references" in F.left_behind, "and giving back device references")
+        ok(usb.close() is False and counts["exit"] == 1, "libusb_exit itself, if anything ever asks for it: bounded as well")
+        ok(time.time() - t0 < 5, f"five calls that never return took {time.time() - t0:.1f}s in all")
+        ok("clear_halt" in F.left_behind and "reset_device" in F.left_behind and "libusb_exit" in F.left_behind,
+           f"each is on record: {F.left_behind}")
+        ok(F.bounded("x", lambda: 7) == 7 and F.bounded("x", lambda: 1 / 0) is None, "a call that returns or raises: its result, or None; never an exception")
+        # a libusb that cannot start is not kept: the next call tries again
+        F._shared = None
+        bad = types.SimpleNamespace(libusb_init=lambda ctx: -99, libusb_error_name=lambda rc: b"LIBUSB_ERROR_OTHER")
+        F._load_libusb = lambda: bad
+        ok("libusb_init returned -99" in (F.load_problem(start=True) or "") and F._shared is None, "a failed start keeps nothing")
+        F._load_libusb = lambda: lib
+        ok(F.load_problem(start=True) is None and F._shared is not None, "and a later start works")
+    finally:
+        never.set()
+        F._load_libusb, F._shared, F.CLOSE_DEADLINE, F.EXIT_DEADLINE, F.RESET_DEADLINE, F._Usb = saved
+        del F.left_behind[:]
+    # ---- 4. in the code: no flow shuts libusb down, and the blocking calls go through bounded()
+    src = inspect.getsource(F)
+    body = {n: inspect.getsource(getattr(F, n)) for n in ("run", "load_problem", "run_on_session", "shared_usb")}
+    ok(all("usb.close()" not in b.split("# NOT usb.close()")[0] and "libusb_exit" not in b.replace("NOT stopped again", "") or n == "load_problem"
+           for n, b in body.items()) and "_Usb().close()" not in src, "run(), load_problem() and shared_usb() never shut libusb down")
+    ok(src.count("libusb_exit, self.ctx") == 1 and "self.lib.libusb_exit(self.ctx)" not in src, "libusb_exit is only ever called through bounded()")
+    for call in ("libusb_reset_device(self.handle)", "libusb_clear_halt(self.handle, ep)"):
+        ok(src.count(call) == 1, f"{call} appears once, inside its bounded() wrapper")
+    ok("links[-1].close()" not in src and src.count('bounded("closing the device", links[-1].close') == 2 and "self.lib.libusb_close(self.handle)" not in src
+       and "self.lib.libusb_release_interface(self.handle" not in src, "every close of a device in run() has a deadline")
+    ok("atexit" not in src, "and nothing shuts libusb down at the end of the process either")
 
 
 if __name__ == "__main__":
