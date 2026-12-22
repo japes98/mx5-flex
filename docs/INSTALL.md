@@ -8,7 +8,7 @@ HeadRush MX5, and you can go back to the original firmware at any time.
 > [open an issue here](https://github.com/japes98/mx5-flex/issues) instead.
 > **MX5 only:** don't use it on a Gigboard, Pedalboard or any other HeadRush pedal.
 
-<!-- TODO screenshots: app-08 (Revert finished) is still to come. Before adding one,
+<!-- Screenshots: Before adding one,
      crop or blur anything personal (other files in Downloads, your user name in paths) and strip
      its metadata. -->
 
@@ -196,7 +196,7 @@ Open MX5-flex and click **Revert**. You only need the **MX5 2.7 Firmware Updater
    while you turn it on until you see the update screen, then USB in.
 3. Type **FLASH**. The restore takes under a minute.
 
-<!-- screenshot to come: images/app-08-revert-finished.png (Restore finished) -->
+<img src="images/app-08-revert-finished.png" alt="Restore finished" width="700">
 
 The MX5 restarts with the original HeadRush firmware. Your rigs, presets and saved content should
 be just as you left them. If anything is missing, copy it back from your backup with USB Transfer
