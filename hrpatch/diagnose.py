@@ -318,9 +318,10 @@ class LinuxDisks:
 # One PowerShell script, no administrator rights: every disk with its bus, size and volumes, and the
 # VID:PID of the USB device it hangs off (taken from the parent device's ID INSIDE the script: the
 # instance part of that ID, which is the device's serial, never leaves PowerShell).
-# The report disk has no partition table (the FAT volume starts at its first sector), and for such
-# a disk Get-Partition gives nothing, so the disk -> partition -> volume chain ends empty although
-# Windows has mounted the volume. So the volumes LABELLED MX5REPORT are also asked for directly.
+# On JP's Windows (test15) the disk -> partition -> volume chain ended empty although Windows had
+# mounted the volume (the report disk does have an MBR with one FAT12 partition, see fatimg.py; why
+# the chain missed it is not known yet, and the log line below records what Windows said). So the
+# volumes LABELLED MX5REPORT are also asked for directly.
 _WINDOWS_DISKS_PS = r"""
 $ErrorActionPreference = 'SilentlyContinue'
 $out = @()

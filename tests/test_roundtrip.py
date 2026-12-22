@@ -2218,8 +2218,6 @@ def test_overlay_freshener_keeps_the_journal_across_an_image_change():
     is MOVED to system/prev-journal (a rename, replacing an older one, trimmed to the cap) and
     everything else in the overlay dirs is wiped as before; the same id changes nothing; the
     hardware test's own journal is not kept."""
-    if not sys.platform.startswith("linux"):
-        print("SKIP overlay_freshener_keeps_the_journal: a Linux shell script (it runs on the MX5)"); return
     import subprocess, time
     from hrpatch import stage1
     script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hrpatch", "assets", "az01-hybrid-overlay-fresh.sh")
@@ -4482,6 +4480,7 @@ WINDOWS_SKIPS = {
     "test_backup_gadget_assert_rejects_writable_lun": _PEDAL_SH,
     "test_az01_backup_data_unmounted":                _PEDAL_SH,
     "test_stage0b_probe_cannot_block_disk":           _PEDAL_SH,
+    "test_overlay_freshener_keeps_the_journal_across_an_image_change": _PEDAL_SH,
     "test_sounds_backup_failed_copy":             _POSIX_MODE,
     "test_sounds_backup_unreadable_folder_retry": _POSIX_MODE,
 }

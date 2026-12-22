@@ -1076,7 +1076,7 @@ def test_windows_disks():
         ok(w.notes and all(n.startswith("Windows, report disk: ") for n in w.notes) and "read of the disk's own volume, by its volume path: ok" in " ".join(w.notes),
            f"what Windows said is kept for the log: {w.notes[:1]}")
 
-        # ---- JP's Windows: the report disk has no partition table, so the partition chain is
+        # ---- JP's Windows: the partition chain came back
         # empty, but Windows mounted the volume and Get-Volume has it (here with a drive letter
         # that is really a folder, and once with a volume path only)
         def listing(report_volumes, chain=()):
