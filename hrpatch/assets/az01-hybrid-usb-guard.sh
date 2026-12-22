@@ -2,7 +2,8 @@
 # az01-hybrid-usb-guard.sh — Stage 1 free-space floor for the Flex app's usb.img.
 #
 # The hybrid's create_usb_img sizes the app's USB transfer image as
-#     min(256 MiB, non-root free - 128 MiB headroom), and makes none below 64 MiB.
+#     min(256 MiB, max(48 MiB, non-root free - 128 MiB)): a small image rather than none.
+# It makes none only when fewer than 96 MiB would be left, i.e. below 144 MiB free.
 # (Flex's own line, free - 500 MiB, can never be met on an MX5 whose STOCK usb.img is fully
 # allocated: 2600 MiB of the 3.1 GB data partition, about 280 MiB left.) Without an image,
 # mount_usb_img retries losetup once a second with no exit — runevil then never reaches the app
@@ -13,8 +14,8 @@
 #   * usb.img AND new_usb_flag BOTH exist -> create_usb_img reuses the image; no check, exit 0.
 #   * otherwise create_usb_img will (re)create it. runevil DELETES an existing usb.img first when
 #     new_usb_flag is missing (v7.0 review item 4), releasing that image's space — so require
-#     (non-root free + the space the old image would release) >= 192 MiB (the 64 MiB smallest
-#     image + the 128 MiB headroom). Below that, fail, so evil.service is not started and never
+#     (non-root free + the space the old image would release) >= 144 MiB (the 48 MiB smallest
+#     image + the 96 MiB Flex keeps for itself). Below that, fail, so evil.service is not started and never
 #     enters the loop — and SAY SO ON THE SCREEN, because otherwise the MX5 just sits on its logo.
 # Fail-closed if df can't be read. Never writes anything on the data partition; only ever looks
 # at the HYBRID folder's usb.img (AZ01_DATA_MP is the hybrid folder), never at the stock one.
@@ -38,7 +39,9 @@ FB_DEV="${AZ01_FB_DEV:-/dev/fb0}"
 # width and height come from fb0's `modes` (the visible size) or `virtual_size`, the depth from
 # `bits_per_pixel`, the line length from `stride`. Every pixel is all-zero or all-0xFF bytes,
 # which is black or white in every RGB layout (16, 24 and 32 bits); awk writes the characters
-# 0 and 1 and tr turns them into those bytes. Any value that does not make sense: no message.
+# 0 and 1 and tr turns them into those bytes. Both run with LC_ALL=C: bytes, not characters (a
+# tr under a UTF-8 locale writes \377 as the two bytes C3 BF). Any value that does not make
+# sense: no message.
 show_on_screen() {
     [ -c "$FB_DEV" ] || [ -f "$FB_DEV" ] || return 0
     vsize=$(cat "$FB_SYS/virtual_size" 2>/dev/null | tr -cd '0-9,')
@@ -47,7 +50,7 @@ show_on_screen() {
     stride=$(cat "$FB_SYS/stride" 2>/dev/null | tr -cd '0-9')
     [ -n "$vsize" ] || return 0
     [ -n "$mode" ] || mode="$vsize"
-    awk -v vsize="$vsize" -v mode="$mode" -v bpp="$bpp" -v stride="$stride" -v l1="$1" -v l2="$2" '
+    LC_ALL=C awk -v vsize="$vsize" -v mode="$mode" -v bpp="$bpp" -v stride="$stride" -v l1="$1" -v l2="$2" '
     BEGIN {
         split(vsize, v, ","); split(mode, m, ",")
         VW = v[1] + 0; VH = v[2] + 0; W = m[1] + 0; H = m[2] + 0
@@ -107,7 +110,7 @@ show_on_screen() {
             }
         }
         for (y = y0 + TH * k; y < VH; y++) printf "%s", blank
-    }' 2>/dev/null | tr '01' '\000\377' > "$FB_DEV" 2>/dev/null || true
+    }' 2>/dev/null | LC_ALL=C tr '01' '\000\377' > "$FB_DEV" 2>/dev/null || true
     return 0
 }
 

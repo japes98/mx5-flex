@@ -2525,6 +2525,10 @@ def test_usb_image_size_and_guard_verdict_by_free_space():
     assert len(writes) == 1 and '> "$FB_DEV"' in writes[0], f"the only thing the guard writes is the screen: {writes}"
 
     # ---- the message on the screen, in three framebuffer formats (nothing is assumed about the panel)
+    # bytes, not characters: a tr under a UTF-8 locale (macOS) writes \\377 as C3 BF, and the
+    # picture would be longer than the framebuffer. The guard keeps the toolkit's own locale rule.
+    assert "LC_ALL=C tr '01' '\\000\\377' > \"$FB_DEV\"" in body and "    LC_ALL=C awk -v vsize=" in body, "the screen's awk and tr run with LC_ALL=C"
+    assert ">= 144 MiB (the 48 MiB smallest" in body and "max(48 MiB, non-root free - 128 MiB)" in body and "64 MiB" not in body and "192" not in body, "the guard's own description has the numbers it uses"
     font = dict(re.findall(r'f\["(.)"\]="([01]{35})"', body))
     assert len(font) == 39, f"A-Z, 0-9, '.', ',' and space: {len(font)} glyphs"
     def decode(raw, vw, vh, bpp, stride, w, h):

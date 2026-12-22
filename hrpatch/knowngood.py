@@ -31,7 +31,7 @@ KNOWN_GOOD = {
     "live": {
         "size": 469762048,                         # 448 MiB
         "entries": 7952,                           # 7951 + /boot/rk3288-az01b.dtbo
-        "tree_sha256": "5c273471c45dc78791672690794acb638a04ad537bad1e2a30eb3db46e8b1139",
+        "tree_sha256": "844b473b5fe4512595e3ff0b7c2d48d64b02568d82e524a32e737fa8d82f98a2",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
     # The TEST image of "Install Hardware Test" (stage1-diag-rootfs): the same base with the Flex
@@ -40,7 +40,7 @@ KNOWN_GOOD = {
     "diag": {
         "size": 469762048,                         # 448 MiB
         "entries": 7957,
-        "tree_sha256": "b37d60fc19b6b323f4833be38eaafeaf3bb431f78c12995053100e53fa45245c",
+        "tree_sha256": "9b31e1bd1af048bb37c4f469af804a52888cc3b200f8105926cd6e21f7c3c896",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
 }
