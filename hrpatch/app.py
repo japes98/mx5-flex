@@ -97,7 +97,7 @@ LINKS = {
 }
 
 APP_FLOW_BUTTON = {"install": "Upgrade", "restore": "Revert",      # the start-screen buttons
-                   "diagnose": "Check my MX5 first"}
+                   "diagnose": "Install Hardware Test"}
 
 
 def _again(ui, flow, terminal):
@@ -1266,8 +1266,8 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
     """Build the live/diag image (or reuse a finished one proven by a valid receipt AND the
     current logo), run the full flash gate, and return (img, ref_sha, exp_size)."""
     from . import build as B, recon as R, receipt as RC, stage1 as S1
-    # the same rules for both images; only the words differ for the check image
-    built = "firmware" if mode == "live" else "check system"
+    # the same rules for both images; only the words differ for the test image
+    built = "firmware" if mode == "live" else "test system"
     out_base = os.path.join(build_dir, f"{mode}.img")
     img = out_base + ".rootfs.img"
 

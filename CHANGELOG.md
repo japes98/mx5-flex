@@ -3,7 +3,7 @@
 Unofficial. Tested on one HeadRush MX5. Nothing is flashed, pushed or published by
 the toolkit — you do those steps yourself.
 
-## Unreleased — board overlay fix, "Check my MX5 first", and no personal details in logs
+## Unreleased — board overlay fix, "Install Hardware Test", and no personal details in logs
 - **The az01b board overlay is now in the image.** The MX5 2.7 `/boot` has four files; the
   build copied three and left out `rk3288-az01b.dtbo`. The MX5 boot script applies that overlay
   when `board_name` is `az01b` (the revised main board), and it is what sets `mmc-hs200-1_8v`
@@ -12,14 +12,16 @@ the toolkit — you do those steps yourself.
   message if the MX5 2.7 rootfs has no such file, the boot-layout gate requires it, and a new
   gate compares it with the stock file. The known-good pin for the firmware changes (one more
   entry: 7952), and the check image is pinned as well.
-- **"Check my MX5 first"** is on the app's start screen (Mac and Windows) and is still
-  `./mx5-flex diagnose` in a terminal. Same safety rules as the install: only `rootfs` is
-  written, FLASH is typed, the image is built from your own updaters, gated, and pinned. The
+- **"Install Hardware Test"** is on the app's start screen with Upgrade and Revert (Mac and
+  Windows) and is still `./mx5-flex diagnose` in a terminal. It temporarily replaces the
+  MX5's firmware with a test system, and says so before the write. Same safety rules as the
+  install: only `rootfs` is written, a word is typed first (TEST), the image is built from your own updaters, gated, and pinned. The
   report now comes back on a tiny FAT disk (`MX5REPORT`, one file `REPORT.TXT`) that a Mac or a
   Windows PC opens by itself, so reading it needs no administrator rights; only if the computer
   does not open it is there one system prompt, for one read, with the reason given first.
-  The report has a pass/fail line for each part, the board (`AZ05<suffix> rev <rev>` as
-  HeadRush's own script reports it, and az01 or az01b from the overlay check), how the internal
+  The report has a pass/fail line for each part, the board (`board_name` az01 or az01b, read from the
+  eMMC's U-Boot environment as the boot script sees it, and `AZ05<suffix> rev <rev>` as
+  HeadRush's own script reports it), how the internal
   storage is running, failed services and kernel errors first. No report within five minutes
   is a result too and leads straight to the original firmware. The flow always ends with
   "Install Flex Prime" (only if every part passed) or "Go back to the original firmware", and

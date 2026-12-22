@@ -252,27 +252,34 @@ install step made:
 
 ## Check first (optional)
 
-If you want to confirm your MX5's screen, graphics, sound and controls before
-installing for good:
+If you want to know whether Flex Prime will see your MX5's screen, graphics, sound
+and controls before installing for good, install the hardware test:
 
 ```sh
 ./mx5-flex diagnose
 ```
 
-It flashes a **temporary** check image, reads one small report, and tells you in
-plain words whether each part is seen, and which main board your MX5 has (az01, or
-the revised az01b). Your MX5 stays on its loading screen the whole time (that's
-expected), and on a Mac you may see a few "disk not readable" pop-ups — click
-**Ignore**. Afterwards it offers to install Flex Prime (if every part passed) or
-restore the original, and `save` writes the report and the log to one file you can
-share (your user name and any serial numbers are removed).
+> Install Hardware Test: this temporarily replaces your MX5's firmware with a test
+> system. For about 10 minutes your MX5 can't be used as a pedal and stays on its
+> loading screen; that's expected. When the test finishes, you choose: go back to
+> the original firmware (about a minute), or install Flex Prime if every part
+> passed. Your rigs, presets and settings are not changed.
+
+You confirm the write by typing **TEST**. The test tells you in plain words whether
+each part is seen, and which main board your MX5 has (`board_name` az01, or the
+revised az01b, read the way the MX5's own boot script reads it). On a Mac you may see
+a few "disk not readable" pop-ups — click **Ignore**. Afterwards it offers to install
+Flex Prime (if every part passed) or to restore the original, and `save` writes the
+report and the log to one file you can share (your user name and any serial numbers
+are removed).
 
 The report arrives on a small read-only USB disk named `MX5REPORT`, which your
 computer opens by itself, so no password is needed. If no report comes back within
 five minutes, that is a result too: the MX5 didn't start the Flex Prime system far
 enough to report, which points at the start-up core (kernel) or the hardware
 description, not the app. The tool says so and takes you straight to restoring the
-original. In the desktop app this is **Check my MX5 first** on the start screen.
+original. In the desktop app this is **Install Hardware Test** on the start screen,
+next to Upgrade and Revert.
 
 ## Will it work on my MX5?
 

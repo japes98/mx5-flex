@@ -160,7 +160,7 @@ function onSay(text, spans) {
   addLine(text, spans);
 }
 
-// The engine saved a file for the user (the check's "Save report to share"). The engine has
+// The engine saved a file for the user (the hardware test's "Save report to share"). The engine has
 // already said where it is, in words that are safe to copy; this only adds a button that shows
 // the file in its folder. The path itself is never drawn in the window.
 function onFile(ev) {
@@ -208,7 +208,7 @@ function onPrompt(p) {
   } else {
     const input = document.createElement("input");
     const go = button(p.kind === "exact" ? p.word : "Send", "solid", () => answer(input.value));
-    if (p.kind === "exact") {                       // the typed FLASH confirmation
+    if (p.kind === "exact") {                       // the typed confirmation (FLASH, or TEST)
       el.prompt.classList.add("danger");
       const warn = document.createElement("small");
       warn.textContent = "This is the step that changes your MX5.";

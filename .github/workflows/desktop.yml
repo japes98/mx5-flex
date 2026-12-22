@@ -278,7 +278,7 @@ jobs:
           from hrpatch import knowngood
           # The app reuses a finished image WITHOUT building or gating when it matches the pins
           # in hrpatch/knowngood.py. So the pins must be exactly what every platform built here:
-          # for the firmware ("live") AND for the check image of "Check my MX5 first" ("diag").
+          # for the firmware ("live") AND for the test image of "Install Hardware Test" ("diag").
           pins = {"live": knowngood.KNOWN_GOOD["live"], "diag": knowngood.KNOWN_GOOD["diag"]}
           problems = []
           for mode, prefix, what in (("live", "manifest-", "firmware"), ("diag", "checkmanifest-", "check image")):

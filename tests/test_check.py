@@ -1,6 +1,6 @@
 """
-Tests for "Check my MX5 first" (hrpatch/diagnose.py), its report disk (hrpatch/fatimg.py), the
-on-device probe, and the az01b board overlay (rk3288-az01b.dtbo) in the live and check images.
+Tests for "Install Hardware Test" (hrpatch/diagnose.py), its report disk (hrpatch/fatimg.py), the
+on-device probe, and the az01b board overlay (rk3288-az01b.dtbo) in the live and test images.
 
 No hardware: the MX5 is test_desktop's simulated fastboot device, the disks are fakes, and the
 three disk providers (macOS, Linux, Windows) are driven with the text their system tools print,
@@ -15,6 +15,11 @@ sys.path.insert(0, ROOT); sys.path.insert(0, HERE)
 from hrpatch import app as A, diagnose as D, fatimg, jsonui as J, knowngood as KG, recon as R, sanitize as S
 import test_desktop as TD
 
+NOTICE = ("Install Hardware Test: this temporarily replaces your MX5's firmware with a test system. For about 10 minutes your MX5 "
+          "can't be used as a pedal and stays on its loading screen; that's expected. When the test finishes, you choose: go back "
+          "to the original firmware (about a minute), or install Flex Prime if every part passed. Your rigs, presets and settings "
+          "are not changed.")
+
 PASSED = 0
 def ok(cond, name):
     global PASSED
@@ -23,12 +28,13 @@ def ok(cond, name):
     PASSED += 1
 
 
-def _report(screen="pass", graphics="pass", sound="pass", controls="pass", board="az01b", hs200="yes",
+def _report(screen="pass", graphics="pass", sound="pass", controls="pass", board="az01", hs200="yes",
             pcb="AZ05B rev 2", extra=""):
     return ("=== az01 Stage 1 first-boot probe v2 (collected Tue Dec 22 12:00:00 UTC 2026) ===\n\n"
             "=== RESULT: pass/fail for each part (the app reads these lines) ===\n"
-            f"result screen={screen}\nresult graphics={graphics}\nresult sound={sound}\nresult controls={controls}\n"
-            f"result board={board}\n" + (f"result pcb={pcb}\n" if pcb else "") +
+            f"result screen={screen}\nresult graphics={graphics}\nresult sound={sound}\nresult controls={controls}\n" +
+            (f"result board_name={board}\nresult board={board}\nresult env_partition=found\n" if board else "") +
+            (f"result pcb={pcb}\n" if pcb else "") +
             f"result emmc_hs200_1_8v={hs200}\nresult emmc_timing=9 (mmc HS200)\nresult board_overlay_file=yes\n"
             "result failed_units=0\nresult waited=0s\n\n" + extra + "\n=== end of Stage 1 probe ===\n").encode()
 
@@ -99,11 +105,33 @@ def test_check_image_carries_the_template_and_the_probe_agrees_with_it():
        "no mkfs and no timeout command (stock BusyBox has neither)")
     ok("serial-number" not in probe, "the device tree's serial-number is never read")
     for path in ("inmusic,$pcb_key-pcb-rev", "inmusic,$pcb_key-pcb-suffix", "$SYS/firmware/devicetree/base",
-                 "$DT/$EMMC_NODE/mmc-hs200-1_8v", '"$SYS"/kernel/debug/mmc*/ios', "$DT/model", "$DT/compatible"):
+                 "$DT/$EMMC_NODE/mmc-hs200-1_8v", '"$SYS"/kernel/debug/mmc*/ios', "$DT/model", "$DT/compatible",
+                 "^PARTNAME=env$", "$DEV/disk/by-partlabel/env"):
         ok(path in probe, f"the probe reads {path}")
+    code = re.sub(r"(?m)^\s*#.*$", "", probe)
+    ok(code.count("$env_node") >= 1 and re.findall(r"\S*=\"\$env_node\"", code) == ['if="$env_node"'],
+       "the env partition is only ever an INPUT file of dd (read-only), found by name")
+    ok(not re.search(r"seek=\d|skip=\d{2,}|\b98304\b|0x18000", code.replace('seek="$REPORT_SEEK"', "")), "no hard-coded offset anywhere")
+    pipe = code[code.index("env_pairs=$("):code.index("env_pairs=\n")]
+    ok("grep -e '^board=' -e '^board_name='" in pipe and pipe.count("env_pairs") == 3 and "PROBE" not in pipe and ">" not in pipe.replace("2>/dev/null", ""),
+       "only the board and board_name lines leave the env pipe, and nothing of it is written to a file")
+    ok("overlay was applied" not in probe and "board=az01b; hs200" not in probe and "does not identify the board" in probe,
+       "mmc-hs200-1_8v is raw info: nothing about the board is inferred from the device tree")
 
 
-def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True):
+def _uboot_env(pairs, *, redundant=False, crc=b"\x8a\x42\x0a\x31", size=32768, tail=b"\xff"):
+    """A U-Boot environment as it sits in the "env" partition: a 4-byte CRC (5 bytes with the
+    "active" flag of a redundant environment), NUL-separated key=value pairs, a second NUL at the
+    end, then whatever the flash held before."""
+    body = b"".join(p + b"\x00" for p in pairs) + b"\x00"
+    head = crc + (b"\x01" if redundant else b"")
+    return head + body + tail * (size - len(head) - len(body))
+
+ENV_OTHER = [b"bootdelay=1", b"ethaddr=00:11:22:33:44:55", b"serial#=HR0123456789", b"xboard=wrong", b"myboard_name=wrong",
+             b"bootcmd=if test ${board_name} = az01b; then echo board_name=fooled; fi"]
+
+
+def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, env=b"default", env_by="sysfs"):
     """Run the real probe script with sh against a made-up /proc, /sys and /dev."""
     proc, sysd, dev, out = (os.path.join(work, n) for n in ("proc", "sys", "dev", "out"))
     shutil.rmtree(work, ignore_errors=True)
@@ -132,13 +160,28 @@ def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True):
     if suffix is not None:
         put(os.path.join(sysd, "firmware/devicetree/base/inmusic,az05-pcb-suffix"), suffix)
     put(os.path.join(dev, "fb0"), b""); put(os.path.join(dev, "mali0"), b"")
+    # the eMMC's partitions as sysfs names them; "env" is not the first, and has no fixed place
+    for n, name in ((1, "uboot_spl"), (2, "env"), (3, "uboot"), (7, "rootfs")):
+        if name == "env" and (env is None or env_by != "sysfs"):
+            continue
+        put(os.path.join(sysd, f"block/mmcblk0/mmcblk0p{n}/uevent"), f"MAJOR=179\nMINOR={n}\nDEVNAME=mmcblk0p{n}\nDEVTYPE=partition\nPARTN={n}\nPARTNAME={name}\n")
+        put(os.path.join(dev, f"mmcblk0p{n}"), b"board_name=decoy\x00board=decoy\x00\x00" if name != "env" else b"")
+    if env == b"default":
+        env = _uboot_env(ENV_OTHER[:3] + [b"board=az01", b"board_name=az01"] + ENV_OTHER[3:])
+    if env is not None:
+        put(os.path.join(dev, "mmcblk0p2") if env_by == "sysfs" else os.path.join(dev, "disk/by-partlabel/env"), env)
+    env_file = os.path.join(dev, "mmcblk0p2") if env_by == "sysfs" else os.path.join(dev, "disk/by-partlabel/env")
+    before = open(env_file, "rb").read() if env is not None else None
     os.makedirs(out)
     tpl = os.path.join(work, "template.img"); open(tpl, "wb").write(fatimg.template())
+    had_env = env is not None
     env = dict(os.environ, AZ01_PROC=proc, AZ01_SYS=sysd, AZ01_DEV=dev, AZ01_PROBE_DIR=out, AZ01_REPORT_TEMPLATE=tpl,
                AZ01_PROBE_WAIT_TRIES="1", AZ01_PROBE_WAIT_SLEEP="0")
     env.pop("AZ01_EXTRA_LUN_FILE", None)
     r = subprocess.run(["sh", os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh")], env=env,
                        capture_output=True, text=True, timeout=120)
+    if had_env:
+        assert open(env_file, "rb").read() == before, "the probe changed the env partition"
     return r, open(os.path.join(out, "probe.img"), "rb").read()
 
 
@@ -153,12 +196,17 @@ def test_probe_writes_a_report_the_app_can_read():
         ok(disk[:fatimg.DATA_OFFSET] == fatimg.template()[:fatimg.DATA_OFFSET], "only the file's data area was written")
         rep = D.Report(D.report_bytes(disk))
         ok(rep.state == "pass" and rep.all_ok(), f"every part passes on the made-up MX5: {rep.results}")
-        ok(rep.board == "az01b" and rep.hs200 is True and rep.results["emmc_hs200_1_8v"] == "yes", "the overlay property is there: az01b")
+        ok(rep.board_name == "az01" and rep.results["board"] == "az01" and rep.results["env_partition"] == "found",
+           f"board_name comes from the env partition, found by its name: {rep.results}")
+        ok(rep.hs200 is True and rep.results["emmc_hs200_1_8v"] == "yes" and rep.board_words() == "az01 (original)",
+           "mmc-hs200-1_8v is there (as in the base device tree of every MX5) and the board is still az01")
         ok(rep.pcb == "AZ05B rev 2" and rep.results["pcb_rev"] == "2" and rep.results["pcb_suffix"] == "B", f"board revision: {rep.pcb!r}")
         ok(rep.emmc_timing == "9 (mmc HS200)", f"eMMC timing from debugfs: {rep.emmc_timing!r}")
         t = rep.text
         ok("model: inMusic AZ05 HG04" in t and "inmusic,hg04\ninmusic,az05\nrockchip,rk3288" in t, "model and compatible are recorded")
-        ok("board: AZ05B rev 2" in t, "the board revision line is in the report")
+        ok("board: AZ05B rev 2" in t and "board_name: az01 (original)" in t, "the board lines are in the report")
+        for other in ("ethaddr", "00:11:22", "bootdelay", "bootcmd", "fooled", "decoy", "xboard", "myboard"):
+            ok(other not in t, f"no other value of the U-Boot environment is in the report: {other}")
         ok("HR0123456789" not in t and "androidboot.serialno=<masked>" in t, "the serial on the kernel command line is masked")
         ok("DEADBEEF" not in t and "cid: 1501004d4b3236343201XXXXXXXXa123" in t, "the eMMC CID's serial field is masked")
         ok("ABCDEF012345" not in t and "U: Uniq=<masked>" in t, "an input device's unique ID is masked")
@@ -168,14 +216,49 @@ def test_probe_writes_a_report_the_app_can_read():
         # the original board: no overlay property; revision properties absent, one at a time
         r, disk = _run_probe(os.path.join(work, "b"), overlay=False, rev=b"1\x00", suffix=None, card=False)
         rep = D.Report(D.report_bytes(disk))
-        ok(rep.board == "az01" and rep.hs200 is False and rep.pcb == "AZ05 rev 1" and rep.results["pcb_suffix"] == "absent",
-           f"original board, no suffix: {rep.results}")
+        ok(rep.hs200 is False and rep.pcb == "AZ05 rev 1" and rep.results["pcb_suffix"] == "absent" and rep.board_name == "az01",
+           f"no suffix; and a device tree without the property changes nothing about the board: {rep.results}")
         ok(rep.state == "partial" and not rep.sound and rep.screen, "a missing sound card is a fail for sound only")
         r, disk = _run_probe(os.path.join(work, "c"), rev=None, suffix=b"B\x00")
         rep = D.Report(D.report_bytes(disk))
         ok(rep.pcb == "AZ05B rev unknown" and rep.results["pcb_rev"] == "absent", f"no revision property: {rep.results.get('pcb')!r}")
         r, disk = _run_probe(os.path.join(work, "d"), rev=None, suffix=None)
         ok(D.Report(D.report_bytes(disk)).pcb == "AZ05 rev unknown", "neither property: still a line, saying unknown")
+        # ---- board_name from the U-Boot environment: az01b, another value, missing, garbage
+        def board(tag, **k):
+            r, disk = _run_probe(os.path.join(work, tag), **k)
+            rep = D.Report(D.report_bytes(disk))
+            ok(r.returncode == 0 and rep.state == "pass", f"{tag}: the probe still finishes and every part passes")
+            return rep
+        rep = board("e1", env=_uboot_env([b"board=az01b", b"board_name=az01b"] + ENV_OTHER), overlay=False)
+        ok(rep.board_name == "az01b" and rep.board_words() == "az01b (revised)" and "board_name: az01b (revised)" in rep.text,
+           "az01b, with board first in the environment (right behind the CRC) and no overlay property in the device tree")
+        rep = board("e2", env=_uboot_env(ENV_OTHER + [b"board_name=az01b", b"board=az01b"], redundant=True))
+        ok(rep.board_name == "az01b", "a redundant environment (a 5-byte header) reads the same")
+        rep = board("e3", env=_uboot_env([b"board_name=az01", b"board=az01"], redundant=True, crc=b"boar"))
+        ok(rep.board_name == "az01" and rep.results["board"] == "az01", "a CRC of printable bytes, and board_name right behind the header")
+        rep = board("e4", env=_uboot_env([b"board=az02", b"board_name=az02-x"] + ENV_OTHER))
+        ok(rep.board_words() == "az02-x (unknown board)" and "board_name: az02-x (unknown board)" in rep.text, "another value is shown as an unknown board")
+        rep = board("e5", env=_uboot_env(ENV_OTHER))
+        ok(rep.board_name is None and rep.results["board_name"] == "unreadable" and rep.results["env_partition"] == "found"
+           and "board_name: unreadable" in rep.text, "the two variables are not in the environment: unreadable")
+        rep = board("e6", env=_uboot_env(ENV_OTHER[:2], tail=b"\x00old=1\x00board_name=az01b\x00board=az01b\x00"))
+        ok(rep.results["board_name"] == "unreadable", "what lies behind the environment's end (older data) is not read")
+        for tag, junk in (("g1", os.urandom(32768)), ("g2", b"\xff" * 32768), ("g3", b"\x00" * 32768), ("g4", b""), ("g5", b"\x01\x02"),
+                          ("g6", _uboot_env([b"board_name=" + b"A" * 80 + b";rm -rf /", b"board=$(reboot)"]))):
+            rep = board(tag, env=junk)
+            if tag == "g6":
+                ok(rep.results["board_name"] == "A" * 32 and rep.results["board"] == "reboot" and rep.board_words() == "A" * 32 + " (unknown board)",
+                   "a hostile value is cut to 32 plain characters and never run")
+            elif tag == "g1":
+                ok(rep.board_name not in ("az01", "az01b"), "noise in the env partition is never read as a known board")
+            else:
+                ok(rep.results["board_name"] == "unreadable" and rep.board_words() == "unreadable", f"garbage in the env partition ({tag}): unreadable")
+        rep = board("m1", env=None)
+        ok(rep.results["env_partition"] == "missing" and rep.results["board_name"] == "unreadable" and "board_name: unreadable" in rep.text,
+           "no partition named env (the decoys in the other partitions are not read): unreadable")
+        rep = board("m2", env=_uboot_env([b"board=az01b", b"board_name=az01b"]), env_by="partlabel")
+        ok(rep.board_name == "az01b" and rep.results["env_partition"] == "found", "found by /dev/disk/by-partlabel/env when sysfs does not name it")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -183,14 +266,19 @@ def test_probe_writes_a_report_the_app_can_read():
 # --------------------------------------------------------------------------- reading the report
 def test_report_parsing_pass_partial_garbage_and_timed_out():
     rep = D.Report(_report())
-    ok(rep.state == "pass" and rep.all_ok() and rep.board_words() == "az01b (revised)", "a pass")
-    ok(rep.board_lines() == ["board: AZ05B rev 2", "board: az01b (revised) - overlay check: mmc-hs200-1_8v present on /dwmmc@ff0f0000"],
-       f"the summary's board lines: {rep.board_lines()}")
-    rep = D.Report(_report(board="az01", hs200="no", pcb="AZ05 rev 1"))
-    ok(rep.board_lines() == ["board: AZ05 rev 1", "board: az01 (original) - overlay check: mmc-hs200-1_8v absent on /dwmmc@ff0f0000"],
-       f"the original board: {rep.board_lines()}")
+    ok(rep.state == "pass" and rep.all_ok() and rep.board_words() == "az01 (original)", "a pass")
+    ok(rep.board_lines() == ["board_name: az01 (original)", "board: AZ05B rev 2"], f"the summary's board lines: {rep.board_lines()}")
+    ok(rep.hs200 is True and rep.board == "az01" and "does not identify the board" in rep.raw_lines()[0] and "present" in rep.raw_lines()[0],
+       "mmc-hs200-1_8v present does NOT make it an az01b: it is raw info only")
+    rep = D.Report(_report(board="az01b", hs200="no", pcb="AZ05 rev 1"))
+    ok(rep.board_lines() == ["board_name: az01b (revised)", "board: AZ05 rev 1"] and "absent" in rep.raw_lines()[0],
+       f"the revised board, whatever the device tree says: {rep.board_lines()}")
     rep = D.Report(_report(pcb=None, board="something", hs200="maybe"))
-    ok(rep.board_lines() == ["board: AZ05 rev unknown", "board: unknown - overlay check: unknown"], f"nothing known: {rep.board_lines()}")
+    ok(rep.board_lines() == ["board_name: something (unknown board)", "board: AZ05 rev unknown"] and rep.raw_lines() == [] and rep.board is None,
+       f"another value: {rep.board_lines()}")
+    for bad in ("unreadable", None, "az01 (original)", "a/b", "x" * 33, "$(reboot)"):
+        ok(D.Report(_report(board=bad)).board_lines()[0] == "board_name: unreadable", f"unreadable: {bad!r}")
+    ok("overlay" not in " ".join(rep.board_lines() + D.Report(_report()).raw_lines()), "nothing claims the overlay was applied")
     ok(D.Report(_report(pcb="AZ05 rev 1; rm -rf /")).pcb is None, "a revision line that is not a revision is not shown")
     rep = D.Report(_report(sound="fail", controls="fail"))
     ok(rep.state == "partial" and rep.screen and rep.graphics and not rep.sound and not rep.controls, "a partial result")
@@ -628,11 +716,11 @@ def test_app_check_that_passes_then_save_and_go_back():
     with _Flow() as f, _Home(r"C:\Users\Some One"):
         personal = ("\n=== kernel command line (serials masked) ===\nconsole=ttyS2 androidboot.serialno=HR0123456789\n"
                     "loaded from C:\\Users\\Some One\\AppData\\x and USB\\VID_046D&PID_08E5\\5A3B2C1D\n")
-        rc, ev, text = f.run(["FLASH", D.SAVE_WORD, D.RESTORE_WORD, "FLASH"], report=_report(extra=personal))
+        rc, ev, text = f.run(["TEST", D.SAVE_WORD, D.RESTORE_WORD, "FLASH"], report=_report(extra=personal))
         ok(rc == 0, "the check, a save and the way back all finish:\n" + text[-2500:])
         ok(_sequence(ev) == [
             ("hello",),
-            ("prompt", "exact", "FLASH"), ("critical", True), ("critical", False),
+            ("prompt", "exact", "TEST"), ("critical", True), ("critical", False),
             ("prompt", "word", (D.INSTALL_WORD, D.RESTORE_WORD, D.SAVE_WORD)),
             ("file",),
             ("prompt", "word", (D.INSTALL_WORD, D.RESTORE_WORD)),
@@ -643,32 +731,39 @@ def test_app_check_that_passes_then_save_and_go_back():
            "two writes, each to rootfs only: the check system, then the original firmware")
         ok(f.disks.plain_reads == 1 and f.disks.elevated_reads == 0 and "administrator" not in text, "the report was read with no administrator prompt")
         # what the screen said, in order
-        want = ["Check your HeadRush MX5", "1 of 3 - Your HeadRush updaters", "2 of 3 - Building the check system", "3 of 3 - Run the check",
-                "Type FLASH to run the check: ", "The MX5 is running the check and will stay on its loading screen.",
-                "This can take up to five minutes. Keep it plugged in.", "Reading the report ... done", "Results:",
+        want = ["Install Hardware Test", NOTICE, "1 of 3 - Your HeadRush updaters", "2 of 3 - Building the test system",
+                "3 of 3 - Install the hardware test", NOTICE,
+                "Type TEST to install the hardware test: ", "The MX5 is running the hardware test and will stay on its loading screen.",
+                "The report can take up to five minutes. Keep it plugged in.", "Reading the report ... done", "Results:",
                 "Screen    OK", "Graphics  OK", "Sound     OK", "Controls  OK",
-                "board: AZ05B rev 2", "board: az01b (revised) - overlay check: mmc-hs200-1_8v present on /dwmmc@ff0f0000",
+                "board_name: az01 (original)", "board: AZ05B rev 2",
                 "internal storage running as: 9 (mmc HS200)",
                 "Everything the MX5 needs for Flex Prime is there. You're good to install.", "What next? ", "Report saved.",
                 "with your user name and any serial numbers removed", "What next? ", "Put the MX5 back into update mode:",
                 "Type FLASH to restore: ", "Finished! Your MX5 is restarting with the original firmware."]
+        text_flat = text
+        text = " ".join(text.split())
         at = 0
         for w in want:
+            w = " ".join(w.split())
             i = text.find(w, at)
             ok(i >= 0, f"the screen says, in this order: {w!r}\n" + text[at:at + 1200])
             at = i + len(w)
+        text = text_flat
+        ok("FLASH" not in text[:text.index("What next?")] and "check" not in text.lower().replace("checking", ""),
+           "before the write the word is TEST, never FLASH; and it is never called a check")
         ok(TD._terminal_words_in(ev) == [], f"no terminal-only wording: {TD._terminal_words_in(ev)}")
         ok(TD._TEST_UNLOCK.decode() not in json.dumps(ev), "the unlock code never appears on the wire")
         ok("format" not in text.lower() or "click Cancel" in text, "no talk of formatting except the Windows pop-up advice")
         # the saved file: the sanitized report plus the log, and the app is told where it is
         files = f.saved_reports()
         fe = [e for e in ev if e["event"] == "file"]
-        ok(len(files) == 1 and re.fullmatch(r"MX5-flex check report \d{4}-\d\d-\d\d \d{6}\.txt", os.path.basename(files[0])), f"one report file: {files}")
+        ok(len(files) == 1 and re.fullmatch(r"MX5-flex hardware test report \d{4}-\d\d-\d\d \d{6}\.txt", os.path.basename(files[0])), f"one report file: {files}")
         ok(fe == [{"v": 1, "event": "file", "path": files[0], "what": "report"}], f"the file event carries its real path, for the window to reveal: {fe}")
         ok(os.path.basename(files[0]) in text, "and the screen says where it is")
         saved = open(files[0], encoding="utf-8").read()
-        ok(saved.startswith("MX5-flex check report\n") and "Result: pass" in saved and "  board: AZ05B rev 2" in saved
-           and "  board: az01b (revised) - overlay check: mmc-hs200-1_8v present" in saved, "it opens with the summary")
+        ok(saved.startswith("MX5-flex hardware test report\n") and "Result: pass" in saved and "  board: AZ05B rev 2" in saved
+           and "  board_name: az01 (original)" in saved and "  raw info: mmc-hs200-1_8v present on /dwmmc@ff0f0000" in saved, "it opens with the summary")
         ok("=== the MX5's report ===" in saved and "result screen=pass" in saved and "=== the log of this run ===" in saved
            and "$ fastboot" in saved and "report wait:" in saved, "then the MX5's report and the log of this run")
         for where, t in (("the saved file", saved), ("the log", f.log), ("the screen", text)):
@@ -683,45 +778,47 @@ def test_app_check_that_passes_then_save_and_go_back():
 
 def test_app_check_that_passes_then_install():
     with _Flow() as f:
-        rc, ev, text = f.run(["FLASH", D.INSTALL_WORD, "FLASH"])
+        rc, ev, text = f.run(["TEST", D.INSTALL_WORD, "FLASH"])
         ok(rc == 0 and f.built == ["diag", "live"], f"Install Flex Prime builds the firmware and installs it: {f.built}\n" + text[-800:])
         ok(f.dev.verbs().count("flash") == 2 and f.dev.flashed == ("rootfs", open(f.live, "rb").read()), "the second write is the Flex Prime firmware")
         ok("Type FLASH to install: " in text and "Finished! Your MX5 is restarting into Flex Prime." in text
            and "To go back to the original firmware, choose Revert." in text, "the install's own ending")
         ok(text.index("Put the MX5 back into update mode:") > text.index("What next? "), "update mode is asked for after the choice")
         # not FLASH at the second prompt: nothing more is written, and the user is told where the MX5 is
-        rc, ev, text = f.run(["FLASH", D.RESTORE_WORD, "flash"])
+        rc, ev, text = f.run(["TEST", D.RESTORE_WORD, "flash"])
         ok(rc == 1 and f.dev.verbs().count("flash") == 1, "not FLASH: no second write")
-        ok("That wasn't FLASH, so nothing was restored." in text and "Your MX5 is still on the temporary check system." in text
+        ok("That wasn't FLASH, so nothing was restored." in text and "Your MX5 is still on the temporary test system." in text
            and "Choose Revert to go back to the original firmware," in text, "and the MX5 is not left there without saying how to leave")
         # not FLASH at the first prompt: nothing at all
-        rc, ev, text = f.run(["nope"])
-        ok(rc == 1 and f.dev.flashed is None and "oem" not in f.dev.verbs() and "nothing was changed" in text
-           and "Choose Check my MX5 first again" in text and "still on the temporary" not in text, "the first FLASH prompt is exact")
+        for wrong in ("nope", "FLASH", "test", "TEST "[:5] + "x"):
+            rc, ev, text = f.run([wrong])
+            ok(rc == 1 and f.dev.flashed is None and "oem" not in f.dev.verbs() and "That wasn't TEST, so nothing was changed." in text
+               and "Choose Install Hardware Test again" in text and "still on the temporary" not in text,
+               f"the confirmation word is TEST, exactly; {wrong!r} writes nothing")
 
 
 def test_app_check_that_fails_a_part_never_offers_the_install():
     with _Flow() as f:
-        rc, ev, text = f.run(["FLASH", D.RESTORE_WORD, "FLASH"], report=_report(sound="fail", controls="fail", board="az01", hs200="no", pcb="AZ05 rev 1"))
+        rc, ev, text = f.run(["TEST", D.RESTORE_WORD, "FLASH"], report=_report(sound="fail", controls="fail", board="az01b", hs200="no", pcb="AZ05 rev 1"))
         ok(rc == 0, "ends with the original firmware back:\n" + text[-800:])
         nxt = [p for p in _prompts(ev) if p.get("kind") == "word"]
         ok([p["accept"] for p in nxt] == [[D.RESTORE_WORD, D.SAVE_WORD]], f"only Go back and Save are offered: {[p['accept'] for p in nxt]}")
         ok("Sound     not found" in text and "Controls  not found" in text and "Screen    OK" in text, "pass/fail for each part")
-        ok("board: AZ05 rev 1" in text and "board: az01 (original) - overlay check: mmc-hs200-1_8v absent on /dwmmc@ff0f0000" in text, "the board lines")
+        ok("board: AZ05 rev 1" in text and "board_name: az01b (revised)" in text and "overlay" not in text, "the board lines")
         ok("Flex Prime did not find this MX5's sound and controls, so it would not work properly on it." in text
            and "Please save the report and share it, then go back to the original firmware." in text, "a plain-language verdict")
         ok("good to install" not in text and D.INSTALL_WORD not in text, "Install Flex Prime is not mentioned")
         ok(f.built == ["diag"], "nothing else was built")
         # the placeholder came back (the probe never finished): not shown as four failures
-        rc, ev, text = f.run(["FLASH", D.RESTORE_WORD, "FLASH"], report=fatimg.PLACEHOLDER)
-        ok("The check didn't finish in time, so I can't tell you the results yet." in text and "not found" not in text and "Results:" not in text,
+        rc, ev, text = f.run(["TEST", D.RESTORE_WORD, "FLASH"], report=fatimg.PLACEHOLDER)
+        ok("The test didn't finish in time, so I can't tell you the results yet." in text and "not found" not in text and "Results:" not in text,
            "a timed-out report is said to be that")
         ok([p["accept"] for p in _prompts(ev) if p.get("kind") == "word"] == [[D.RESTORE_WORD, D.SAVE_WORD]], "and the install is not offered")
         # a disk that qualified but does not hold the report
         class Bad(_FakeDisks):
             def read_report(self, i): return b"\x00" * 4096
         dev = TD.FakeMX5()
-        rc, ev, text = f.run(["FLASH", D.RESTORE_WORD, "FLASH"], dev=dev, disks=Bad(dev, _report()))
+        rc, ev, text = f.run(["TEST", D.RESTORE_WORD, "FLASH"], dev=dev, disks=Bad(dev, _report()))
         ok(rc == 0 and "A report disk appeared, but I couldn't read the report from it." in text and "Results:" not in text
            and [p["accept"] for p in _prompts(ev) if p.get("kind") == "word"] == [[D.RESTORE_WORD, D.SAVE_WORD]],
            "a disk without the header is never shown as a result")
@@ -730,13 +827,13 @@ def test_app_check_that_fails_a_part_never_offers_the_install():
 def test_no_report_is_a_result_and_goes_straight_to_revert():
     with _Flow() as f:
         emmc = _disk("/dev/disk5", size=7818182656, volumes=[])
-        rc, ev, text = f.run(["FLASH", D.SAVE_WORD, D.RESTORE_WORD, "FLASH"], report=None, deadline=0.0, extra=[emmc])
+        rc, ev, text = f.run(["TEST", D.SAVE_WORD, D.RESTORE_WORD, "FLASH"], report=None, deadline=0.0, extra=[emmc])
         ok(rc == 0, "the flow still ends with the original firmware back:\n" + text[-1500:])
         ok("Your MX5 didn't start the Flex Prime system far enough to report: this points at the start-up core (kernel) or the hardware "
            "description, not the app." in " ".join(text.split()), "the sentence, word for word")
         ok("No report came back." in text and "That is a result too" in text and "The next step is to put the original firmware back." in text
            and "Your MX5 is not damaged" in text, "said as a result, with the next step")
-        ok(_sequence(ev) == [("hello",), ("prompt", "exact", "FLASH"), ("critical", True), ("critical", False),
+        ok(_sequence(ev) == [("hello",), ("prompt", "exact", "TEST"), ("critical", True), ("critical", False),
                              ("prompt", "word", (D.RESTORE_WORD, D.SAVE_WORD)), ("file",), ("prompt", "word", (D.RESTORE_WORD,)),
                              ("prompt", "exact", "FLASH"), ("critical", True)], f"straight to Go back (and Save): {_sequence(ev)}")
         ok(f.disks.plain_reads == 0 and f.disks.elevated_reads == 0, "no disk was read")
@@ -749,37 +846,37 @@ def test_no_report_is_a_result_and_goes_straight_to_revert():
            "the saved file says so and carries the log")
         ok(f.dev.flashed == ("rootfs", open(f.stock, "rb").read()), "and the original firmware went back")
         # no disks at all during the wait
-        rc, ev, text = f.run(["FLASH", D.RESTORE_WORD, "FLASH"], report=None, deadline=0.0)
+        rc, ev, text = f.run(["TEST", D.RESTORE_WORD, "FLASH"], report=None, deadline=0.0)
         ok(rc == 0 and "(no disk appeared or disappeared)" in f.log, "nothing appeared: the log says that")
 
 
 def test_stopping_after_the_check_was_written_says_to_revert():
     with _Flow() as f:
         # the app's Stop (the answers end) at "What next?"
-        rc, ev, text = f.run(["FLASH"])
+        rc, ev, text = f.run(["TEST"])
         ok(rc == 1 and f.dev.verbs().count("flash") == 1, "stopped after the one write")
-        ok("Stopped." in text and "Your MX5 is still on the temporary check system." in text
+        ok("Stopped." in text and "Your MX5 is still on the temporary test system." in text
            and "Choose Revert to go back to the original firmware," in text and "or Upgrade to install Flex Prime." in text,
            "a Stop after the write says where the MX5 is and how to leave:\n" + text[-600:])
         ok("Nothing was changed on your MX5" not in text, "and never says nothing was changed")
         ok({"v": 1, "event": "critical", "on": False} in ev, "the window was told the write is over, so Stop and Quit work during the wait")
         # the write itself fails: the usual words for a failed write, plus where the MX5 may be
-        rc, ev, text = f.run(["FLASH"], dev=TD.FakeMX5(fail_flash=True))
+        rc, ev, text = f.run(["TEST"], dev=TD.FakeMX5(fail_flash=True))
         ok(rc == 1 and "may be incomplete" in text and "Results:" not in text and "Finished!" not in text, "a failed write is never a result")
         ok(TD._terminal_words_in(ev) == [], f"app wording: {TD._terminal_words_in(ev)}")
         # something unexpected while reading: the truth about the MX5, not "nothing was changed"
         class Boom(_FakeDisks):
             def read_report(self, i): raise OSError("made to fail")
         dev = TD.FakeMX5()
-        rc, ev, text = f.run(["FLASH"], dev=dev, disks=Boom(dev, _report()))
-        ok(rc == 1 and "something went wrong and I stopped" in text and "Your MX5 is still on the temporary check system." in text,
+        rc, ev, text = f.run(["TEST"], dev=dev, disks=Boom(dev, _report()))
+        ok(rc == 1 and "something went wrong and I stopped" in text and "Your MX5 is still on the temporary test system." in text,
            "an unexpected error after the write says where the MX5 is")
         ok("made to fail" in f.log, "and the details are in the log")
 
 
 def test_elevation_in_the_flow_is_asked_once_and_says_why():
     with _Flow() as f:
-        rc, ev, text = f.run(["FLASH", D.RESTORE_WORD, "FLASH"], mounted=False)
+        rc, ev, text = f.run(["TEST", D.RESTORE_WORD, "FLASH"], mounted=False)
         ok(rc == 0 and f.disks.elevated_reads == 1, "one elevated read")
         flat = " ".join(text.split())
         ok("This computer didn't open the report disk by itself, so reading the report needs administrator rights, once, for this one read. "
@@ -789,16 +886,18 @@ def test_elevation_in_the_flow_is_asked_once_and_says_why():
 
 def test_terminal_check_keeps_working():
     with _Flow() as f:
-        rc, ev, text = f.run(["FLASH", "save", "restore", "FLASH"], in_app=False)
+        rc, ev, text = f.run(["TEST", "save", "restore", "FLASH"], in_app=False)
         ok(rc == 0 and f.dev.verbs().count("flash") == 2, "check, save, restore in a terminal:\n" + text[-800:])
-        ok("Diagnose your HeadRush MX5" in text and "2 of 3 - Building the diagnostic image" in text, "the terminal's own wording")
+        flat = " ".join(text.split())
+        ok("Install Hardware Test" in text and flat.count(NOTICE) == 2 and "Type TEST to install the hardware test: " in text
+           and "Nothing on your MX5 changes until you type TEST." in text, "the same name, notice and word in a terminal")
         ok("What next? [install/restore/save/quit]" in text and "What next? [install/restore/quit]" in text, "save is offered once")
         ok("board: AZ05B rev 2" in text and "Report saved." in text and len(f.saved_reports()) == 1, "results and the saved file")
-        rc, ev, text = f.run(["FLASH", "quit"], in_app=False, report=_report(screen="fail"))
+        rc, ev, text = f.run(["TEST", "quit"], in_app=False, report=_report(screen="fail"))
         ok(rc == 0 and "What next? [restore/save/quit]" in text and "Screen    not found" in text, "a failed part: no install offered")
-        ok("Your MX5 is on the temporary diagnostic image." in text and "./mx5-flex restore (to go back to stock)" in text,
+        ok("Your MX5 is on the temporary test system and can't be used as a pedal." in text and "./mx5-flex restore (to go back to stock)" in text,
            "quitting says the MX5 is on the check system and how to leave it")
-        rc, ev, text = f.run(["FLASH", "restore", "FLASH"], in_app=False, report=None, deadline=0.0)
+        rc, ev, text = f.run(["TEST", "restore", "FLASH"], in_app=False, report=None, deadline=0.0)
         ok(rc == 0 and "No report came back." in text and "What next? [restore/save/quit]" in text and 'use "save" below' in text,
            "no report in a terminal: the same result, the same way out")
 
@@ -818,13 +917,26 @@ def test_screen_copy_is_plain_and_says_what_to_click():
     finally:
         hostos.IS_WINDOWS, sys.platform = saved
     intro = D.APP_DIAGNOSE_INTRO
-    for w in ("loading screen", "original firmware", "FLASH"):
-        ok(w in intro or w == "FLASH", f"the intro mentions: {w}")
+    ok(" ".join(D.HARDWARE_TEST_NOTICE) == NOTICE and D.TEST_WORD == "TEST", "the notice is JP's wording, and the word is TEST")
+    for name, text in (("the app's intro", intro), ("the terminal's intro", D.DIAGNOSE_INTRO)):
+        ok(" ".join(text.split()).startswith(NOTICE) and "until you type TEST." in text and "FLASH" not in text, f"{name} opens with it")
+    for doc in ("README.md", os.path.join("desktop", "README.md"), os.path.join("docs", "INSTALL.md")):
+        t = " ".join(open(os.path.join(ROOT, doc), encoding="utf-8").read().replace("\n> ", "\n").split())
+        ok(NOTICE in t and "TEST" in t and "Install Hardware Test" in t and "Check my MX5 first" not in t, f"{doc} has the same wording")
     for jargon in ("rootfs", "LUN", "gadget", "FAT", "dmesg", "device tree", "sudo", "kernel"):
         ok(jargon not in intro, f"the intro has no jargon: {jargon}")
-    ok(A.APP_FLOW_BUTTON["diagnose"] == "Check my MX5 first", "the button's name is the one the engine uses in its messages")
+    ok(A.APP_FLOW_BUTTON["diagnose"] == "Install Hardware Test", "the button's name is the one the engine uses in its messages")
     html = open(os.path.join(ROOT, "desktop", "ui", "index.html"), encoding="utf-8").read()
-    ok(re.search(r'<button[^>]*data-flow="diagnose"[^>]*>', html) and "Check my MX5 first" in html, "the start screen has the button")
+    ok(re.search(r'<button[^>]*data-flow="diagnose"[^>]*>', html) and "<strong>Install Hardware Test</strong>" in html, "the start screen has the button")
+    cards = html[html.index('<div class="cards">'):html.index('<p class="needs">')]
+    group = cards[:cards.index("</div>")]
+    ok([m for m in re.findall(r'data-flow="([a-z-]+)"', group)] == ["install", "restore", "diagnose"] and 'data-flow="diagnose"' not in cards[len(group):],
+       "it is grouped with Upgrade and Revert")
+    fine = html[html.index('class="fineprint"'):]
+    ok('data-flow="usb-test"' in fine and "diagnose" not in fine and "writes nothing" in fine, "and not next to the harmless USB test")
+    ok("Temporarily replaces your MX5's firmware" in group and "check" not in group.lower(), "its card says what it does, and does not call it a check")
+    for src in ("hrpatch/diagnose.py", "hrpatch/app.py", "desktop/ui/index.html", "desktop/ui/app.js", "README.md", "desktop/README.md", "docs/INSTALL.md"):
+        ok("Check my MX5 first" not in open(os.path.join(ROOT, *src.split("/")), encoding="utf-8").read(), f"the old name is gone from {src}")
     ok("command-line tool" not in html, "and no longer sends people to the command line for it")
     js = open(os.path.join(ROOT, "desktop", "ui", "app.js"), encoding="utf-8").read()
     ok('case "file"' in js and "Show the report file" in js and "bridge.reveal" in js, "the window can show the saved report file")

@@ -33,13 +33,13 @@ KNOWN_GOOD = {
         "tree_sha256": "a3a083f23a3a8d27d0ccb960af95cd626e9040b914b12dd00cc9240811eb7e7c",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
-    # The CHECK image of "Check my MX5 first" (stage1-diag-rootfs): the same base with the Flex
+    # The TEST image of "Install Hardware Test" (stage1-diag-rootfs): the same base with the Flex
     # app held, the read-only backup gadget, the probe and the report disk's template. Pinned and
     # compared in CI exactly like the firmware.
     "diag": {
         "size": 469762048,                         # 448 MiB
         "entries": 7957,
-        "tree_sha256": "6d7afda36c302ffd8e12b89b9b570fe911f7ad5d02c818f36bcd2c24c7061b00",
+        "tree_sha256": "7e0c358a38da981e1315ae3817e7ed4eba4f9de547c01fde2c9155c8cb681b27",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
 }

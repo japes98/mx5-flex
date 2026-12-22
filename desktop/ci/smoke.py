@@ -13,7 +13,7 @@ With --manifest it also writes the built image's file tree (path, type, mode, ow
 so builds from different platforms can be compared file by file (images are not byte-identical by
 design — see docs/GATES.md).
 
-With --check-manifest it then drives "Check my MX5 first" (`diagnose --json`) the same way: the
+With --check-manifest it then drives "Install Hardware Test" (`diagnose --json`) the same way: the
 CHECK image is built and gated, must be the pinned known-good check image, and its file tree is
 written out for the same cross-platform compare.
 """
@@ -92,9 +92,9 @@ def main():
 
 
 def check_pass(cmd, bdir, env, paths, manifest, tools):
-    """"Check my MX5 first" as the app runs it, up to the wait for the MX5: the check image is
+    """"Install Hardware Test" as the app runs it, up to the wait for the MX5: the check image is
     built from the same two updaters and gated, and must be the pinned known-good check image."""
-    print("\n--- the check image (Check my MX5 first)")
+    print("\n--- the check image (Install Hardware Test)")
     t0 = time.time()
     p, reached, problems, _said = run_install(cmd, bdir, env, paths, "rebuild", t0, flow="diagnose")
     p.kill(); p.wait()

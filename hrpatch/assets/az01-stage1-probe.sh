@@ -1,7 +1,7 @@
 #!/bin/sh
-# az01-stage1-probe.sh — the MX5 check: a first-boot diagnostic (READ-ONLY output).
+# az01-stage1-probe.sh — the MX5 hardware test: a first-boot diagnostic (READ-ONLY output).
 #
-# The check image ships the full slim Flex userland, but its boot is a safe diagnostic boot: the
+# The test image ships the full slim Flex userland, but its boot is a safe diagnostic boot: the
 # HeadRush app's enable link is dropped, so evil.service does NOT auto-start and does NOT grab
 # the USB gadget. The read-only eMMC backup gadget (az01-backup) therefore owns the UDC and
 # exposes this probe's RAM file as an extra read-only LUN.
@@ -16,10 +16,10 @@
 # already holds the "collecting" placeholder.
 #
 # WHAT IT COLLECTS, most important first (the report is capped at the file's size, so what comes
-# last is what gets cut): a pass/fail line for each part; which main board this is (az01 or the
-# revised az01b: the boot script applies a device-tree overlay on az01b only), its board revision
-# as HeadRush's own script reports it (AZ05<suffix> rev <rev>) and how the eMMC is
-# running; the kernel command line (serials masked); failed systemd units; kernel errors and
+# last is what gets cut): a pass/fail line for each part; which main board this is (board_name
+# from the U-Boot environment, az01 or the revised az01b, exactly as the boot script reads it),
+# its board revision as HeadRush's own script reports it (AZ05<suffix> rev <rev>) and how the eMMC
+# is running; the kernel command line (serials masked); failed systemd units; kernel errors and
 # warnings; display/DRM connectors and the panel; GPU; ALSA cards and the sequencer; input
 # devices; the eMMC's name and type (the CID's serial field masked); and last the whole kernel log.
 #
@@ -90,11 +90,45 @@ r_graphics=fail; [ -e "$DEV/mali0" ] && r_graphics=pass
 r_sound=fail;    [ "$have_card" = yes ] && r_sound=pass
 r_controls=fail; [ "$have_seq" = yes ] && r_controls=pass
 
-# ---- which main board: the MX5 boot script applies rk3288-az01b.dtbo ONLY on the revised board,
-# and that overlay is what puts mmc-hs200-1_8v on the eMMC node. So the property being there
-# means: this is an az01b board AND the overlay was found and applied.
-board=az01; hs200=no
-if [ -e "$DT/$EMMC_NODE/mmc-hs200-1_8v" ]; then board=az01b; hs200=yes; fi
+# ---- which main board: read the board name EXACTLY as the MX5 boot script sees it. U-Boot keeps
+# its environment in the eMMC's GPT partition named "env", as NUL-separated key=value pairs behind
+# a CRC header; the boot script applies rk3288-az01b.dtbo only when board_name is az01b. (The
+# device tree cannot tell the boards apart: the BASE hg04 tree already has mmc-hs200-1_8v on the
+# eMMC node, on every MX5.)
+#   - the partition is found by its GPT NAME (sysfs; by-partlabel as a second way), never by offset
+#   - it is opened READ-ONLY (dd if=...), at most 128 KiB of it
+#   - ONLY the values of `board` and `board_name` are taken; no other variable leaves this pipe
+#   - a value is cut to letters, digits and . _ - and to 32 characters
+env_node=
+for u in "$SYS"/block/mmcblk[0-9]*/mmcblk*p*/uevent; do
+    [ -f "$u" ] || continue
+    if grep -q '^PARTNAME=env$' "$u" 2>/dev/null; then
+        n=$(grep '^DEVNAME=' "$u" 2>/dev/null | head -n 1 | sed -e 's/^DEVNAME=//')
+        [ -n "$n" ] && [ -e "$DEV/$n" ] && { env_node="$DEV/$n"; break; }
+    fi
+done
+[ -z "$env_node" ] && [ -e "$DEV/disk/by-partlabel/env" ] && env_node="$DEV/disk/by-partlabel/env"
+env_partition=missing; env_board=unreadable; env_board_name=unreadable
+if [ -n "$env_node" ]; then
+    env_partition=found
+    # skip the 4-byte CRC; NUL -> line end; drop every non-printable byte (a 5th header byte, the
+    # "active" flag of a redundant environment, goes with them); stop at the environment's end
+    # (an empty line = two NULs); keep the two wanted lines only.
+    env_pairs=$(dd if="$env_node" bs=4 skip=1 count=32768 2>/dev/null | tr '\000' '\n' | tr -cd '\n\040-\176' \
+        | sed -n -e '1{/^$/d;}' -e '/^$/q' -e p | grep -e '^board=' -e '^board_name=')
+    v=$(echo "$env_pairs" | grep '^board=' | head -n 1 | sed -e 's/^board=//' | tr -cd 'A-Za-z0-9._-' | head -c 32)
+    [ -n "$v" ] && env_board="$v"
+    v=$(echo "$env_pairs" | grep '^board_name=' | head -n 1 | sed -e 's/^board_name=//' | tr -cd 'A-Za-z0-9._-' | head -c 32)
+    [ -n "$v" ] && env_board_name="$v"
+    env_pairs=
+fi
+board_name_words="$env_board_name (unknown board)"
+[ "$env_board_name" = az01 ] && board_name_words="az01 (original)"
+[ "$env_board_name" = az01b ] && board_name_words="az01b (revised)"
+[ "$env_board_name" = unreadable ] && board_name_words="unreadable"
+
+# Raw device-tree info only: it does NOT identify the board (the base tree has it on every MX5).
+hs200=no; [ -e "$DT/$EMMC_NODE/mmc-hs200-1_8v" ] && hs200=yes
 overlay_file=no; [ -f /boot/rk3288-az01b.dtbo ] && overlay_file=yes
 
 # ---- board revision, read the way HeadRush's own stock script reads it: two device-tree
@@ -135,7 +169,9 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo "result graphics=$r_graphics"
     echo "result sound=$r_sound"
     echo "result controls=$r_controls"
-    echo "result board=$board"
+    echo "result board_name=$env_board_name"
+    echo "result board=$env_board"
+    echo "result env_partition=$env_partition"
     echo "result pcb=$pcb_board$suffix_word rev $rev_word"
     echo "result pcb_rev=$pcb_rev"
     echo "result pcb_suffix=$pcb_suffix"
@@ -146,11 +182,12 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo "result waited=${waited}s"
     echo
     echo "=== BOARD: device-tree model + compatible ==="
+    echo "board_name: $board_name_words   (from the U-Boot environment, as the boot script sees it; board=$env_board)"
     echo "board: $pcb_board$suffix_word rev $rev_word   (inmusic,$pcb_key-pcb-rev: $pcb_rev; inmusic,$pcb_key-pcb-suffix: $pcb_suffix)"
     echo "model: $(tr '\0' ' ' < "$DT/model" 2>/dev/null)"
     echo "compatible:"
     tr '\0' '\n' < "$DT/compatible" 2>&1
-    echo "--- eMMC node $DT/$EMMC_NODE (mmc-hs200-1_8v there = the az01b overlay was applied) ---"
+    echo "--- eMMC node $DT/$EMMC_NODE (raw info: mmc-hs200-1_8v present=$hs200; the base device tree has it on every MX5, so it does not identify the board) ---"
     ls "$DT/$EMMC_NODE" 2>&1
     echo "--- /boot (the overlay must be here for an az01b board) ---"
     ls -l /boot 2>&1

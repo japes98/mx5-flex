@@ -22,12 +22,12 @@
         <strong>Revert</strong>
         <span>Put the original MX5 2.7 firmware back, any time.</span>
       </button>
+      <button class="card" data-flow="diagnose">
+        <span class="led"></span>
+        <strong>Install Hardware Test</strong>
+        <span>Temporarily replaces your MX5's firmware with a test system that reports whether Flex Prime will work on it. Afterwards you go back to the original firmware, or install Flex Prime.</span>
+      </button>
     </div>
-    <button class="card wide" data-flow="diagnose">
-      <span class="led"></span>
-      <strong>Check my MX5 first</strong>
-      <span>Will Flex Prime work on this MX5, and if not, why? Runs a temporary check, shows the result, then lets you install or go back. Use this if an install stayed on the MX5 logo.</span>
-    </button>
     <p class="needs">You'll need two downloads from
       <a class="link" href="#" data-url="https://www.headrushfx.com/downloads">headrushfx.com/downloads</a>:
       <b>Flex Prime 5.2.0 Firmware Updater</b> and <b>MX5 2.7 Firmware Updater</b> (Mac or Windows).</p>
@@ -37,7 +37,7 @@
     </div>
     <p class="fineprint">Trouble at the install step, or a new cable?
       <button class="link" data-flow="usb-test">Run the USB test</button>: about a minute, builds nothing, writes nothing.</p>
-    <p class="risk">Unofficial, and at your own risk. Nothing on your MX5 changes until you type FLASH.</p>
+    <p class="risk">Unofficial, and at your own risk. Nothing on your MX5 changes until you type FLASH (TEST for the hardware test).</p>
   </main>
 
   <main id="run" class="screen" hidden>

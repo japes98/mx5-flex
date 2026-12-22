@@ -79,8 +79,14 @@ switch placed *after* the allow-list in `recon._fb_run` (default: Google's fastb
   Windows) and never needs one from the computer. It only unpacks the updater; nothing in it
   is run.
 - **Windows signing:** unsigned for the first builds.
-- **Check my MX5 first** (the CLI's `diagnose`) is on the start screen, on macOS and Windows. The
-  check image hands its report over as a 1 MiB read-only USB disk holding a FAT volume
+- **Install Hardware Test** (the CLI's `diagnose`) is on the start screen with Upgrade and
+  Revert, on macOS and Windows. It is not a harmless check, and the app says so before the write:
+  "Install Hardware Test: this temporarily replaces your MX5's firmware with a test system. For
+  about 10 minutes your MX5 can't be used as a pedal and stays on its loading screen; that's
+  expected. When the test finishes, you choose: go back to the original firmware (about a minute),
+  or install Flex Prime if every part passed. Your rigs, presets and settings are not changed."
+  The confirmation word is TEST. The
+  test image hands its report over as a 1 MiB read-only USB disk holding a FAT volume
   (`MX5REPORT`, one file `REPORT.TXT`, made by `hrpatch/fatimg.py`), which both systems mount by
   themselves: no administrator rights and no "format this disk?" message. Only if the volume is
   not mounted does the app fall back to one raw read of that disk, through the system's own

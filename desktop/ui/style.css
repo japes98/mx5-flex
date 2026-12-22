@@ -20,7 +20,7 @@ button:disabled { cursor: default; }
 .wordmark { width: min(520px, 70vw); filter: drop-shadow(0 0 28px rgba(232, 32, 42, .45)); }
 .wordmark.small { width: 150px; filter: drop-shadow(0 0 10px rgba(232, 32, 42, .35)); }
 .tagline { margin: 0 0 10px; color: var(--dim); letter-spacing: .14em; text-transform: uppercase; font-size: 12px; }
-.cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; width: min(700px, 100%); }
+.cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; width: min(860px, 100%); }
 .card {
   position: relative; text-align: left; padding: 22px 18px 18px; border-radius: 14px; min-height: 150px;
   background: linear-gradient(180deg, var(--panel-2), var(--panel)); border: 1px solid var(--line);
@@ -32,9 +32,6 @@ button:disabled { cursor: default; }
 .card:hover:not(:disabled) { transform: translateY(-2px); border-color: var(--red); box-shadow: 0 0 0 1px var(--red), 0 14px 36px rgba(232, 32, 42, .18); }
 .card:disabled { opacity: .45; }
 .card.primary { border-color: var(--red-dim); }
-.card.wide { width: min(700px, 100%); min-height: 0; padding: 14px 18px 14px; }
-.card.wide strong { font-size: 18px; }
-.card.wide .led { margin-bottom: 4px; }
 .led { width: 10px; height: 10px; border-radius: 50%; background: #3a3a44; box-shadow: inset 0 1px 2px rgba(0, 0, 0, .6); margin-bottom: 8px; }
 .card.primary .led, .card:hover:not(:disabled) .led { background: var(--red); box-shadow: 0 0 10px var(--red); }
 .backup-row { color: var(--dim); font-size: 13px; display: flex; gap: 10px; align-items: center; }

@@ -1,7 +1,7 @@
 """
-MX5-flex — the check flow ("Check my MX5 first" in the app, `./mx5-flex diagnose` in a terminal).
+MX5-flex — the hardware test flow ("Install Hardware Test" in the app, `./mx5-flex diagnose` in a terminal).
 
-It flashes a TEMPORARY check image (the Flex system with the Flex app held), which runs a
+It flashes a TEMPORARY test image (the Flex system with the Flex app held), which runs a
 read-only probe and hands its report over on a small USB disk. We find that disk, read the report
 ONCE, and tell the user in plain words whether Flex Prime will see the MX5's screen, graphics,
 sound and controls, and which main board the MX5 has. Then we offer to install Flex Prime (only
@@ -9,7 +9,7 @@ if every part passed) or to go back to the original firmware (always).
 
 Everything heavy (build, gate, flash) is the unchanged engine, called through hrpatch.app, with
 the same rules as an install: only the 500 MiB rootfs is written, the bootloader and the data
-are never touched, the user types FLASH first, the image is built from the user's own HeadRush
+are never touched, the user types TEST first (FLASH for the install or the way back afterwards), the image is built from the user's own HeadRush
 updaters and its file tree is pinned (hrpatch/knowngood.py).
 
 THE REPORT DISK is exactly 1 MiB and holds a FAT volume labelled MX5REPORT with one file,
@@ -49,7 +49,7 @@ NO_REPORT_LINES = (
     "Your MX5 didn't start the Flex Prime system far enough to report: this points at the",
     "start-up core (kernel) or the hardware description, not the app.",
 )
-BOARD_WORDS = {"az01": "az01 (original)", "az01b": "az01b (revised)"}
+BOARD_WORDS = {"az01": "az01 (original)", "az01b": "az01b (revised)"}      # board_name in the U-Boot environment
 EMMC_DT_NODE = "/dwmmc@ff0f0000"
 PARTS = (("screen", "Screen"), ("graphics", "Graphics"), ("sound", "Sound"), ("controls", "Controls"))
 
@@ -184,7 +184,7 @@ class MacDisks:
         try:
             script = (f'do shell script "/bin/dd if={raw} of=" & quoted form of "{tmp}" & " bs=1m count=1 && '
                       f'/bin/chmod 644 " & quoted form of "{tmp}" with prompt '
-                      f'"MX5-flex needs to read the check report from your MX5 (one read; nothing is written)." '
+                      f'"MX5-flex needs to read the hardware test report from your MX5 (one read; nothing is written)." '
                       f'with administrator privileges')
             self._run(["osascript", "-e", script], timeout=300)
             return _read_file(tmp) or b""
@@ -528,7 +528,11 @@ class Report:
             self.sound = card                                   # HG04 sound card
             self.controls = seq                                 # "HG04 Control Surface MIDI 1" port
             self.has_results = bool(re.search(r"card=(yes|no)\s+seq=(yes|no)", text))
-        self.board = r.get("board") if r.get("board") in BOARD_WORDS else None
+        # board_name as the MX5's boot script sees it (the probe reads it from the eMMC's "env"
+        # partition). The device tree cannot tell the boards apart, so nothing is inferred from it.
+        bn = r.get("board_name")
+        self.board_name = bn if bn and re.match(r"^[A-Za-z0-9._-]{1,32}$", bn) and bn != "unreadable" else None
+        self.board = self.board_name if self.board_name in BOARD_WORDS else None
         # the board revision as HeadRush's own script words it: "AZ05<suffix> rev <rev>"
         self.pcb = r.get("pcb") if re.match(r"^AZ0[15][A-Za-z0-9._-]* rev [A-Za-z0-9._-]+$", r.get("pcb") or "") else None
         self.hs200 = {"yes": True, "no": False}.get(r.get("emmc_hs200_1_8v"))
@@ -551,19 +555,23 @@ class Report:
         return "pass" if self.all_ok() else "partial"
 
     def board_words(self):
-        return BOARD_WORDS.get(self.board, "unknown")
+        """"az01 (original)", "az01b (revised)", "<other value> (unknown board)" or "unreadable"."""
+        if self.board_name is None:
+            return "unreadable"
+        return BOARD_WORDS.get(self.board_name, f"{self.board_name} (unknown board)")
 
     def pcb_words(self):
         return self.pcb or "AZ05 rev unknown"
 
-    def overlay_words(self):
-        """The az01b overlay check in words: is mmc-hs200-1_8v on the eMMC node?"""
-        if self.hs200 is None:
-            return "overlay check: unknown"
-        return f"overlay check: mmc-hs200-1_8v {'present' if self.hs200 else 'absent'} on {EMMC_DT_NODE}"
-
     def board_lines(self):
-        return [f"board: {self.pcb_words()}", f"board: {self.board_words()} - {self.overlay_words()}"]
+        return [f"board_name: {self.board_words()}", f"board: {self.pcb_words()}"]
+
+    def raw_lines(self):
+        """Raw device-tree info for the saved report. It does not identify the board."""
+        if self.hs200 is None:
+            return []
+        return [f"raw info: mmc-hs200-1_8v {'present' if self.hs200 else 'absent'} on {EMMC_DT_NODE} "
+                "(in the base device tree of every MX5; it does not identify the board)"]
 
 
 def _node_present(text, path):
@@ -622,23 +630,31 @@ def read_and_parse(disks, disk_id, *, elevate=None, wait=0.0, now=time.time, sle
 
 
 # --------------------------------------------------------------------------- flow
-DIAGNOSE_INTRO = """Checks that Flex Prime will see your MX5's screen, graphics, sound
-and controls, without changing your firmware for good. It flashes a
-temporary diagnostic image, reads one small report, then offers to
-install Flex Prime or restore the original.
+# What the user must know BEFORE the write (JP's wording). Shown in the intro's place of honour and
+# again right above the TEST prompt, in the app and in a terminal; the README, desktop/README and
+# docs/INSTALL.md carry the same sentences.
+TEST_WORD = "TEST"
+HARDWARE_TEST_NOTICE = (
+    "Install Hardware Test: this temporarily replaces your MX5's firmware",
+    "with a test system. For about 10 minutes your MX5 can't be used as a pedal and",
+    "stays on its loading screen; that's expected. When the test finishes, you",
+    "choose: go back to the original firmware (about a minute), or install Flex",
+    "Prime if every part passed. Your rigs, presets and settings are not changed.",
+)
 
-While this runs, your MX5 stays on its loading screen the whole time.
-That's expected.
+DIAGNOSE_INTRO = "\n".join(HARDWARE_TEST_NOTICE) + """
 
-Nothing on your MX5 changes until you type FLASH."""
+The test tells you whether Flex Prime will see your MX5's screen, graphics,
+sound and controls, and which main board it has. It reads one small report
+from the MX5 over USB.
 
-APP_DIAGNOSE_INTRO = """Will Flex Prime work on this MX5? This check finds out, and if not, why.
+Nothing on your MX5 changes until you type TEST."""
 
-It puts a temporary check system on your MX5 (the Flex Prime system with
-the Flex Prime app held back), reads one small report from it over USB,
-and tells you in plain words whether the screen, graphics, sound and
-controls are seen. Then you choose: install Flex Prime, or go back to the
-original firmware. It takes about 15 minutes.
+APP_DIAGNOSE_INTRO = "\n".join(HARDWARE_TEST_NOTICE) + """
+
+The test tells you in plain words whether Flex Prime will see your MX5's
+screen, graphics, sound and controls, and if not, why. It reads one small
+report from the MX5 over USB.
 
 You'll need:
   - your MX5, its power supply and a USB cable
@@ -646,11 +662,9 @@ You'll need:
   - "MX5 2.7 Firmware Updater" (Mac or Windows)
 Download both from headrushfx.com/downloads.
 
-During the check your MX5 stays on its loading screen. That's expected.
-
 Only the MX5's system is written, exactly as in an install; its start-up
-program and your rigs and settings are never touched.
-Nothing on your MX5 changes until you type FLASH."""
+program is never touched.
+Nothing on your MX5 changes until you type TEST."""
 
 
 def _popup_line(ui):
@@ -668,7 +682,7 @@ def run(args):
     ui, logger = A._start("diagnose", args)
     state = {"on_check_image": False}
     try:
-        A._intro(ui, ui.t("Diagnose your HeadRush MX5", "Check your HeadRush MX5"),
+        A._intro(ui, "Install Hardware Test",
                  ui.t(DIAGNOSE_INTRO, APP_DIAGNOSE_INTRO))
         if _popup_line(ui):
             ui.say(_popup_line(ui))
@@ -679,14 +693,14 @@ def run(args):
         flex, mx5 = A._get_both_installers(ui)
 
         ui.say("")
-        ui.say(ui.bold(ui.t("2 of 3 - Building the diagnostic image", "2 of 3 - Building the check system")))
+        ui.say(ui.bold("2 of 3 - Building the test system"))
         ui.say("  This takes a few minutes. You don't need to do anything.")
         bdir = A._build_dir(args)
         A._check_free_space(ui, bdir)
         diag_img, ref_sha, exp_size = A._build_or_reuse(ui, flex, mx5, bdir, "diag")
 
         ui.say("")
-        ui.say(ui.bold("3 of 3 - Run the check"))
+        ui.say(ui.bold("3 of 3 - Install the hardware test"))
         ui.say("  1. Unplug USB and turn the MX5 off.")
         ui.say("  2. Hold footswitches 1 and 2 while you turn it back on, until you")
         ui.say("     see the update screen.")
@@ -694,10 +708,13 @@ def run(args):
         A._wait_for_mx5(ui)
         A._load_unlock(ui, mx5)
         ui.say("")
+        for line in HARDWARE_TEST_NOTICE:
+            ui.say("  " + line)
+        ui.say("")
         ui.say("  " + ui.bold("Don't unplug or turn off the MX5 until this says it's finished."))
-        if not ui.ask_exact(f"  Type {ui.bold('FLASH')} to run the check: ", "FLASH"):
-            ui.say("\n  That wasn't FLASH, so nothing was changed. " +
-                   ui.t("Run this again", "Choose Check my MX5 first again") + " when you're ready.")
+        if not ui.ask_exact(f"  Type {ui.bold(TEST_WORD)} to install the hardware test: ", TEST_WORD):
+            ui.say(f"\n  That wasn't {TEST_WORD}, so nothing was changed. " +
+                   ui.t("Run this again", "Choose Install Hardware Test again") + " when you're ready.")
             return 1
 
         disks = _default_disks(gui=ui.in_app)
@@ -711,8 +728,8 @@ def run(args):
         ui._flashing_started = False          # the write is over: Stop and Quit work again
 
         ui.say("")
-        ui.say("  The MX5 is running the check and will stay on its loading screen.")
-        ui.say("  This can take up to five minutes. Keep it plugged in.")
+        ui.say("  The MX5 is running the hardware test and will stay on its loading screen.")
+        ui.say("  The report can take up to five minutes. Keep it plugged in.")
         if _popup_line(ui):
             ui.say(_popup_line(ui))
         report = None
@@ -736,7 +753,7 @@ def run(args):
     except Exception as e:  # noqa: BLE001
         if not state["on_check_image"] or getattr(ui, "_flashing_started", False):
             return A._on_unexpected(ui, logger, e, flow="diagnose")
-        # after the check system was written and outside any write: say what is true
+        # after the test system was written and outside any write: say what is true
         import traceback
         logger.write("".join(traceback.format_exception(type(e), e, e.__traceback__)))
         ui.say("")
@@ -752,8 +769,8 @@ def run(args):
 
 def _say_still_on_check(ui):
     ui.say("")
-    ui.say("  " + ui.bold("Your MX5 is still on the temporary check system."))
-    ui.say("  It is safe, but it is not for playing. " +
+    ui.say("  " + ui.bold("Your MX5 is still on the temporary test system."))
+    ui.say("  It can't be used as a pedal until you leave it. " +
            ui.t("Run ./mx5-flex restore to go back to the original firmware,",
                 "Choose Revert to go back to the original firmware,"))
     ui.say("  " + ui.t("or ./mx5-flex to install Flex Prime.", "or Upgrade to install Flex Prime."))
@@ -816,18 +833,18 @@ def _say_unreadable(ui, logger, e: ReportUnreadable):
     ui.say("  A report disk appeared, but I couldn't read the report from it.")
     ui.say(f"  ({e})")
     logger.write(f"report unreadable: {e}")
-    ui.say("  Your MX5 is on the temporary check system and is safe.")
+    ui.say("  Your MX5 is on the temporary test system and is safe.")
 
 
 def _show_report(ui, report):
     # The probe's disk holds a placeholder until the real results overwrite it. If we read the
     # placeholder (the probe never finished), the four checks would ALL read "not found", which is
-    # misleading. Say the check didn't finish instead (item 6).
+    # misleading. Say the test didn't finish instead (item 6).
     if report.timed_out or not report.collected or report.state == "garbage":
         ui.say("")
-        ui.say("  The check didn't finish in time, so I can't tell you the results yet.")
-        ui.say("  Your MX5 is safe. " + ui.t("You can run the check again, or just install and try it.",
-                                             "You can run the check again."))
+        ui.say("  The test didn't finish in time, so I can't tell you the results yet.")
+        ui.say("  Your MX5 is safe. " + ui.t("You can run the test again, or just install and try it.",
+                                             "You can run the test again."))
         return
 
     def mark(ok):
@@ -863,7 +880,7 @@ INSTALL_WORD, RESTORE_WORD, SAVE_WORD = "Install Flex Prime", "Go back to the or
 def _offer_next(ui, logger, args, flex, mx5, report=None, checked=False):
     """The end of the flow, always: install Flex Prime (only when every part passed), go back to
     the original firmware (always), or save the report to share. It never ends with the MX5 on
-    the check system without saying how to leave it."""
+    the test system without saying how to leave it."""
     from . import app as A
     # A check that ran and did not pass everything (or gave no report) never offers the install.
     can_install = (report is not None and report.state == "pass") if checked else True
@@ -882,7 +899,7 @@ def _offer_next(ui, logger, args, flex, mx5, report=None, checked=False):
         save_report(ui, logger, args, report)
         saved = True
     if choice == "quit":
-        ui.say("\n  Done. Your MX5 is on the temporary diagnostic image. To use it, run")
+        ui.say("\n  Done. Your MX5 is on the temporary test system and can't be used as a pedal. Run")
         ui.say("  ./mx5-flex (to install Flex Prime) or ./mx5-flex restore (to go back to stock).")
         return 0
     bdir = A._build_dir(args)
@@ -946,7 +963,7 @@ def _report_dir(args):
 def shareable_text(logger, report, log_text):
     """The file "Save report to share" writes: a summary, the report and the log, ALL through the
     sanitizer (the log already was when it was written; it costs nothing to do it again)."""
-    out = ["MX5-flex check report", "=====================", ""]
+    out = ["MX5-flex hardware test report", "=============================", ""]
     if report is None:
         out += ["Result: NO REPORT came back from the MX5.", *NO_REPORT_LINES, ""]
     else:
@@ -954,7 +971,7 @@ def shareable_text(logger, report, log_text):
         if report.state in ("pass", "partial"):
             for key, label in PARTS:
                 out.append(f"  {label:<9} {'OK' if getattr(report, key) else 'not found'}")
-            out += [f"  {line}" for line in report.board_lines()]
+            out += [f"  {line}" for line in report.board_lines() + report.raw_lines()]
             if report.emmc_timing:
                 out.append(f"  internal storage running as: {report.emmc_timing}")
         out.append("")
@@ -974,7 +991,7 @@ def save_report(ui, logger, args, report):
     except OSError:
         log_text = "(the log could not be read)"
     text = shareable_text(logger, report, log_text)
-    path = os.path.join(_report_dir(args), f"MX5-flex check report {time.strftime('%Y-%m-%d %H%M%S')}.txt")
+    path = os.path.join(_report_dir(args), f"MX5-flex hardware test report {time.strftime('%Y-%m-%d %H%M%S')}.txt")
     try:
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
