@@ -57,6 +57,16 @@ the toolkit — you do those steps yourself.
     the flash step. Never the serial number or the unlock code.
   - No change to how a transfer that works is made: the same commands, the same 1 MiB pieces
     (HeadRush's own Windows updater also sends 1 MiB per transfer, with libusb 1.0.24).
+- **The restart after a written image no longer waits 10 minutes for an answer.** An MX5 that
+  restarts at once may never confirm the `reboot` command; the tool then sat on "Don't unplug"
+  although the MX5 had already restarted. Now `reboot` waits 15 seconds; with no answer, a
+  device that is gone from update mode counts as restarted and the install ends normally, and
+  only one that is still there gets "written, but the MX5 didn't confirm its restart". Once the
+  image is written the screen says "Written. Restarting your MX5 ...", not "don't unplug".
+- Desktop app (not released): libusb's debug level is set with the fixed-argument
+  `libusb_set_debug`, not the variadic `libusb_set_option` (unreliable from Python on Apple
+  silicon), and the log says which call was made. A reused firmware's SHA-256 is taken before
+  and after its content check, and that value is what the pre-write check compares against.
 - Desktop app (not released): **a USB test that needs no build** ("Run the USB test" on the start
   screen, `hrpatch usb-test --json`). It reads the same values from the MX5 as an install, then
   only sends 448 MiB of made-up data into the MX5's memory (as much as the real firmware, same

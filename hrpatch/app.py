@@ -763,6 +763,9 @@ def _flash_sent(transcript):
     return any(str(label).startswith("flash") for label, _out in (transcript or []))
 
 
+WRITTEN_RESTARTING = "Written. Restarting your MX5 ..."
+
+
 def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
     """Run the (unchanged) recon.flash_rootfs with a single live timer, then report Sending/Writing
     from fastboot's own OKAY lines in the transcript. Returns the transcript. Raises AppError on
@@ -806,6 +809,19 @@ def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
         ui._flashing_started = True
     def progress(sent, size, attempt):
         sending["pct"], sending["try"] = (sent * 100 // size if size else 100), attempt
+    # ... and once flash:rootfs has returned OKAY the image IS written: from then on the only
+    # thing left is asking the MX5 to restart, and nothing says "don't unplug" any more.
+    # (Called on the flashing thread: the line is shown there and then, under a lock shared with
+    # the loop below, so a "don't unplug" can never come after it.)
+    written = {"yes": False}
+    screen = threading.Lock()
+    def now_written():
+        with screen:
+            written["yes"] = True
+            if not ui.out_tty:
+                ui.status("  " + WRITTEN_RESTARTING)
+    saved_written = R.on_written
+    R.on_written = now_written
     saved_hooks = (fastboot_usb.on_write_begins, fastboot_usb.on_progress)
     if over_libusb:
         fastboot_usb.on_write_begins, fastboot_usb.on_progress = write_begins, progress
@@ -819,7 +835,10 @@ def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
     def draw_region(el):
         if not ui.out_tty:
             return
-        sys.stdout.write(f"\r\x1b[J{header} {_mmss(el)} {usual}")
+        if written["yes"]:
+            sys.stdout.write(f"\r\x1b[J  {WRITTEN_RESTARTING}")
+        else:
+            sys.stdout.write(f"\r\x1b[J{header} {_mmss(el)} {usual}")
         sys.stdout.flush()
         region["drawn"] = True
     def lift_region():
@@ -839,19 +858,21 @@ def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
     try:
         while t.is_alive():
             el = time.time() - start
-            if sigint["hit"] and not sigint["reminded"]:
+            if sigint["hit"] and not sigint["reminded"] and not written["yes"]:
                 sigint["reminded"] = True
                 lift_region()
                 ui.say(f"\n  The {verb_lc} is under way — please wait. Do NOT unplug the MX5; stopping now"
                        "\n  could leave it unable to start. I'll tell you the moment it's finished.")
             elif ui.out_tty:
                 draw_region(el)
-            if el > 120 and not slow_warned:
+            if el > 120 and not slow_warned and not written["yes"]:
                 slow_warned = True
                 lift_region()
                 ui.say("  " + ui.bold("Taking longer than usual, but still working. Don't unplug."))
-            if not ui.out_tty and over_libusb:
-                if getattr(ui, "_flashing_started", False):
+            with screen:
+                if written["yes"] or ui.out_tty or not over_libusb:
+                    pass
+                elif getattr(ui, "_flashing_started", False):
                     if sending["shown"] != "writing":
                         sending["shown"] = "writing"
                         ui.status("  Writing to your MX5 ... don't unplug it")
@@ -862,6 +883,7 @@ def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
         t.join()
     finally:
         fastboot_usb.on_write_begins, fastboot_usb.on_progress = saved_hooks
+        R.on_written = saved_written
         if on_main and prev_handler is not None:
             try:
                 signal.signal(signal.SIGINT, prev_handler)
@@ -1251,15 +1273,22 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
         # anything else is rebuilt and gated as usual. Stop here still means stop.
         from . import knowngood as KG
         if mode in KG.KNOWN_GOOD:
+            # The hash is taken BEFORE the check and again after it: only if both are the same
+            # is the file that was checked provably the file whose hash goes to the flash (which
+            # compares the file with that hash once more right before it writes).
             with Stage(ui, "Checking the firmware you already built"):
+                sha_before = R.sha256_file(img)
                 same, why = KG.check(img, mode)
+                sha_after = R.sha256_file(img)
+                if same and sha_after != sha_before:
+                    same, why = False, "the image file changed while it was being checked"
             if same:
                 a = ui.ask_word("  The firmware you already built is identical to the known-good firmware"
                                 " (checked). " + ui.t("Use it? [use/rebuild] ", "Use it, or rebuild? "),
                                 ["use", "rebuild"])
                 if a == "use":
                     ui.say("  Using the firmware you already built (checked: identical to the known-good firmware).")
-                    return img, R.sha256_file(img), os.path.getsize(img)
+                    return img, sha_before, KG.KNOWN_GOOD[mode]["size"]
             else:
                 ui.say("  The firmware already here can't be reused, so it will be built again.")
                 if ui.logger:

@@ -9,7 +9,7 @@ exposed over fastboot on this device, so the size question is answered by the
 revertible recon-rootfs step documented in docs/RECON.md.
 """
 from __future__ import annotations
-import subprocess, shutil, re, os, json, hashlib
+import subprocess, shutil, re, os, json, hashlib, time
 
 class FlashError(RuntimeError):
     """A flash was refused or a step failed. Carries the transcript gathered so far
@@ -530,6 +530,15 @@ def _validate_rootfs_image(rootfs_img, reference_sha256, expected_size, run_e2fs
                          f"{reference_sha256} — this is not the image you verified.")
     return size, sha
 
+# `reboot` is answered at once or not at all (a device that restarts may never send its OKAY):
+# a long wait here only keeps "don't unplug" on the screen after the device has already left.
+REBOOT_TIMEOUT = 15        # seconds for the reboot command itself
+REBOOT_GONE_WAIT = 5       # then up to this long for the device to drop out of `devices`
+
+# Set by a front-end: called once, when flash rootfs has returned OKAY (the image IS written),
+# before `reboot` is sent.
+on_written = None
+
 def flash_rootfs(rootfs_img, serial=None, do_reboot=True, *,
                  reference_sha256=None, expected_size=None, run_e2fsck=True,
                  require_bootloader="0.4", require_power="ac"):
@@ -652,9 +661,23 @@ def flash_rootfs(rootfs_img, serial=None, do_reboot=True, *,
             "unit in update mode; the rootfs may be partially written, so re-run the flash "
             "before you power-cycle.", transcript)
 
+    # The image is written. From here nothing can harm the device: tell the front-end, so it can
+    # stop saying "don't unplug" while the restart is asked for.
+    if on_written is not None:
+        try:
+            on_written()
+        except Exception:
+            pass
     if do_reboot:
-        rc, out = step("reboot", "reboot", timeout=600)   # only reached after a clean flash
+        rc, out = step("reboot", "reboot", timeout=REBOOT_TIMEOUT)   # only reached after a clean flash
         if _step_failed(rc, out):
+            # No (clean) answer to `reboot`. A device that restarts may never send its OKAY, so
+            # look whether it is still in update mode: gone means it restarted, and that is a
+            # normal end. Only a device that is still there did not restart.
+            gone, seen = _left_update_mode(serial)
+            transcript.append(("reboot: is the device still in update mode?", seen))
+            if gone:
+                return transcript
             # The rootfs IS written — don't call this a failed flash. But the reboot
             # command didn't confirm, so the caller must not print "flash complete".
             raise FlashError(
@@ -662,6 +685,27 @@ def flash_rootfs(rootfs_img, serial=None, do_reboot=True, *,
                 "did not confirm. Power-cycle the unit manually (unplug and replug its power); "
                 "do NOT re-flash.", transcript, flashed_ok=True)
     return transcript
+
+
+def _left_update_mode(serial, wait=None):
+    """After a `reboot` that got no clean answer: is the device `serial` gone from `devices`?
+    Looks for up to `wait` seconds, because a restarting device takes a moment to drop off USB.
+    Returns (gone, what was seen). Gone only if a `devices` listing WORKED and does not show it;
+    if the listing itself fails, nothing is known and the answer is no."""
+    end = time.time() + (REBOOT_GONE_WAIT if wait is None else wait)
+    seen = "no listing"
+    while True:
+        rc, out = _fb_run("devices", timeout=5)
+        if rc == 0 and "<error" not in out:
+            here = [l.split()[0] for l in out.splitlines() if l.strip() and "\t" in l]
+            if serial not in here:
+                return True, f"no: `devices` no longer shows it ({len(here)} other device(s)), so it restarted"
+            seen = "yes: `devices` still shows it"
+        else:
+            seen = f"unknown: `devices` could not be read (exit code {rc})"
+        if time.time() >= end:
+            return False, seen
+        time.sleep(0.5)
 
 def _never_sent(part, out):
     """True only if the libusb transport put its own "never sent" line in the output."""

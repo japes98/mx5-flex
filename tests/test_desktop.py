@@ -4,7 +4,7 @@ fastboot transport (against a simulated device — no hardware, no libusb needed
 
 Run:  python3 tests/test_desktop.py
 """
-import io, json, os, shutil, sys, tempfile
+import io, json, os, shutil, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hrpatch import app as A, jsonui as J, hostos as H, fastboot_usb as F, recon as R
 
@@ -196,6 +196,9 @@ class FakeMX5:
         self.stall, self.stall_always, self.die_on_flash_reply = {}, False, False
         self.reset_works, self.n_data, self.halted, self.recover_calls = False, 0, False, []
         self.downloads = 0
+        # the restart: silent_reboot = no answer to `reboot` (a device that restarts at once may
+        # never send its OKAY); leaves_on_reboot = it then drops off USB, as a restarting MX5 does.
+        self.silent_reboot, self.leaves_on_reboot, self.read_waits = False, False, []
     def close(self):
         pass
     def clear_halt(self):
@@ -261,10 +264,14 @@ class FakeMX5:
             else:
                 self.replies += [b"INFO" + i.encode() for i in self.info] + [b"OKAY"]
         elif cmd == "reboot":
-            self.replies.append(b"FAILunknown command" if self.fail_reboot else b"OKAY")
+            if self.leaves_on_reboot and self in _FakeUsb.plugged:
+                _FakeUsb.plugged.remove(self)
+            if not self.silent_reboot:
+                self.replies.append(b"FAILunknown command" if self.fail_reboot else b"OKAY")
         else:
             self.replies.append(b"FAILunrecognized command")
     def read(self, n, timeout):
+        self.read_waits.append((self.cmds[-1].split(":")[0].split(" ")[0] if self.cmds else "", timeout))
         if not self.replies:                            # a real device: nothing to read is a timeout
             raise F.UsbError("USB read failed", -7, "LIBUSB_ERROR_TIMEOUT")
         return self.replies.pop(0)
@@ -1709,6 +1716,218 @@ def test_finished_build_is_reused_only_if_identical_to_the_known_good_firmware()
     conf = json.load(open(os.path.join(root, "desktop", "src-tauri", "tauri.conf.json"), encoding="utf-8"))
     ok("licenseFile" not in conf["bundle"] and conf["bundle"]["resources"].get("../../LICENSE") == "LICENSE",
        "the installer has no licence page to accept, and LICENSE is still shipped in the app")
+
+
+# --------------------------------------------------------------------------- the restart after a written image
+def test_restart_without_an_answer_is_fine_if_the_mx5_left_update_mode():
+    ok(R.REBOOT_TIMEOUT == 15 and R.REBOOT_GONE_WAIT <= 5, "reboot waits 15 s for its answer, not 10 minutes")
+    with _LibusbRoute() as work:
+        img = os.path.join(work, "live.img.rootfs.img"); _small_ext4(img, "4096")
+        sha = R.sha256_file(img); size = os.path.getsize(img)
+        mx5file = os.path.join(work, "mx5.bin"); open(mx5file, "wb").write(b"pad" + _TEST_UNLOCK + b"pad")
+        names = ("_get_both_installers", "_build_or_reuse", "_check_free_space")
+        saved = {k: getattr(A, k) for k in names}
+        real_status = J.JsonUI.status
+        try:
+            A._check_free_space = lambda *a, **k: None
+            A._get_both_installers = lambda ui: (mx5file, mx5file)
+            A._build_or_reuse = lambda ui, flex, mx5, bd, mode: (img, sha, size)
+            def run(dev):
+                _FakeUsb.plugged = [dev]
+                seen = []
+                def status(self, msg):
+                    seen.append((msg.strip(), dev.verbs()[-1] if dev.cmds else ""))
+                    return real_status(self, msg)
+                J.JsonUI.status = status
+                t0 = time.time()
+                try:
+                    rc, ev = _run_app_flow(A.install, ["--build-dir", work], ["yes", "skip", "FLASH"])
+                finally:
+                    J.JsonUI.status = real_status
+                took = time.time() - t0
+                log = open(sorted(os.path.join(work, "logs", f) for f in os.listdir(os.path.join(work, "logs")))[-1], encoding="utf-8").read()
+                return rc, ev, "\n".join(e.get("text", "") for e in ev), seen, took, log
+            # 1. no answer to reboot, and the MX5 is gone from USB: it restarted. A normal end.
+            dev = FakeMX5(); dev.silent_reboot = dev.leaves_on_reboot = True
+            rc, ev, text, seen, took, log = run(dev)
+            ok(rc == 0 and "Finished! Your MX5 is restarting into Flex Prime." in text and "didn't confirm" not in text and "Sorry" not in text,
+               "no answer + gone from update mode: finished normally:\n" + text[-500:])
+            ok(dev.flashed == ("rootfs", open(img, "rb").read()) and dev.verbs().count("reboot") == 1 and dev.verbs().count("flash") == 1,
+               "one write, one reboot, nothing sent twice")
+            ok(("reboot", 15) in dev.read_waits and max(t for c, t in dev.read_waits if c == "reboot") == 15,
+               f"the reboot answer is waited for 15 s at most: {[w for w in dev.read_waits if w[0] == 'reboot']}")
+            ok(took < 10, f"and with a device that is gone it ends at once: {took:.1f}s for the whole install")
+            ok("reboot: is the device still in update mode?" in log and "no longer shows it" in log, "the log says how it was decided")
+            # 2. what the screen says and when: "don't unplug" only while writing, then "Written. Restarting"
+            ok(("Written. Restarting your MX5 ...", "flash") in seen, f"after flash returned OKAY and before reboot is sent: {seen}")
+            i_w = [m for m, _c in seen].index("Written. Restarting your MX5 ...")
+            ok(not any("unplug" in m for m, _c in seen[i_w:]), f"no 'don't unplug' once it is written: {seen}")
+            # 3. no answer, and the MX5 is STILL in update mode: written, restart not confirmed
+            saved_wait = R.REBOOT_GONE_WAIT; R.REBOOT_GONE_WAIT = 2
+            try:
+                dev = FakeMX5(); dev.silent_reboot = True
+                rc, ev, text, seen, took, log = run(dev)
+            finally:
+                R.REBOOT_GONE_WAIT = saved_wait
+            ok(rc == 1 and "the firmware was written, but the MX5 didn't confirm its restart." in text and "Do NOT re-install" in text,
+               "no answer + still in update mode: the written-but-not-restarted message:\n" + text[-500:])
+            ok("MAY have been changed" not in text or "was written" in text, "and it is not called a failed install")
+            ok(dev.verbs().count("flash") == 1 and dev.verbs().count("reboot") == 1 and "still shows it" in log, "one write, one reboot, and the log says it was still there")
+            ok(2 <= took < 12, f"it looks for the wait (2 s here, {saved_wait} s in the app), then says so: {took:.1f}s")
+            ok(("Written. Restarting your MX5 ...", "flash") in seen, "the restart line is shown here too")
+            # 4. the MX5 answers FAIL and stays: as before
+            R.REBOOT_GONE_WAIT = 1
+            try:
+                dev = FakeMX5(fail_reboot=True)
+                rc, ev, text, seen, took, log = run(dev)
+            finally:
+                R.REBOOT_GONE_WAIT = saved_wait
+            ok(rc == 1 and "didn't confirm its restart" in text, "a FAIL answer from a device that stays: not confirmed")
+            # 5. an answer and a normal restart: unchanged, and no extra look at the devices
+            dev = FakeMX5(); dev.leaves_on_reboot = True
+            rc, ev, text, seen, took, log = run(dev)
+            ok(rc == 0 and "is the device still in update mode" not in log, "a confirmed reboot needs no second look")
+        finally:
+            for k, v in saved.items(): setattr(A, k, v)
+    # the look itself: gone only if a listing WORKED and does not show the device
+    saved_run, saved_wait = R._fb_run, R.REBOOT_GONE_WAIT
+    try:
+        R.REBOOT_GONE_WAIT = 1
+        for reply, want in (((0, ""), True), ((0, "OTHER9\tfastboot"), True), ((0, "SER0001\tfastboot"), False),
+                            ((255, "<error: no libusb>"), False), ((1, "fastboot: error"), False), ((0, "<error: x>"), False)):
+            R._fb_run = lambda *a, _r=reply, **k: _r
+            ok(R._left_update_mode("SER0001")[0] is want, f"devices -> {reply}: {'gone' if want else 'not known to be gone'}")
+        calls = []
+        def later(*a, **k):
+            calls.append(a); return (0, "SER0001\tfastboot") if len(calls) < 2 else (0, "")
+        R._fb_run = later
+        ok(R._left_update_mode("SER0001")[0] is True and len(calls) == 2 and all(c == ("devices",) for c in calls),
+           "a device that drops off a moment later is seen as gone; only `devices` is asked")
+    finally:
+        R._fb_run, R.REBOOT_GONE_WAIT = saved_run, saved_wait
+    # with Google's fastboot program (the terminal tool): the same rule
+    import inspect
+    src = inspect.getsource(R.flash_rootfs)
+    ok('step("reboot", "reboot", timeout=REBOOT_TIMEOUT)' in src and "timeout=600)   # only" not in src, "flash_rootfs uses the short reboot wait")
+
+
+def test_reused_firmware_goes_to_the_flash_with_the_hash_of_the_file_that_was_checked():
+    from hrpatch import knowngood as KG, stage1 as S1, build as B, receipt as RC
+    work = tempfile.mkdtemp(prefix="hr checked hash ")
+    saved_pins, saved_parity, saved_check = dict(KG.KNOWN_GOOD), S1.assert_ext4_feature_parity, KG.check
+    saved_b = (B.build_one, B.assert_stage1_matches_reference); saved_rc = (RC.check_receipt, RC.save_receipt)
+    try:
+        good = os.path.join(work, "good.img"); _small_ext4(good, "4096")
+        S1.assert_ext4_feature_parity = lambda img: None
+        KG.KNOWN_GOOD["live"] = KG.describe(good)
+        good_sha = R.sha256_file(good)
+        calls = []
+        def build_one(flex, mx5, out_base, mode, **k):
+            calls.append("build"); shutil.copyfile(good, out_base + ".rootfs.img")
+        B.build_one = build_one
+        B.assert_stage1_matches_reference = lambda *a, **k: calls.append("gate")
+        RC.check_receipt = lambda *a, **k: (False, "no receipt for this version", None, None)
+        RC.save_receipt = lambda *a, **k: calls.append("receipt")
+        def flip(p, at=3000):
+            with open(p, "r+b") as f:
+                f.seek(at); b = f.read(1); f.seek(at); f.write(bytes([b[0] ^ 1]))
+        def attempt(during_check=None, at_prompt=None):
+            bd = tempfile.mkdtemp(prefix="hr bd ", dir=work); del calls[:]
+            img = os.path.join(bd, "live.img.rootfs.img"); shutil.copyfile(good, img)
+            hashed = []
+            real_sha = R.sha256_file
+            def sha(p):
+                hashed.append(os.path.basename(p)); return real_sha(p)
+            def check(p, mode):
+                calls.append(f"check after {len(hashed)} hash")
+                r = saved_check(p, mode)
+                if during_check: during_check(p)
+                return r
+            KG.check = check; R.sha256_file = sha
+            ui, out = _ui([{"id": 1, "answer": "use"}])
+            real_ask = ui.ask_word
+            def ask(*a, **k):
+                if at_prompt: at_prompt(img)
+                return real_ask(*a, **k)
+            ui.ask_word = ask
+            try:
+                got = A._build_or_reuse(ui, "flex", "mx5", bd, "live")
+            finally:
+                KG.check = saved_check; R.sha256_file = real_sha
+            return got, _events(out), list(calls), img, hashed
+        got, ev, did, img, hashed = attempt()
+        ok(did == ["check after 1 hash"] and len(hashed) == 2 and got == (img, good_sha, os.path.getsize(good)),
+           f"hashed, checked, hashed again; the hash handed on is the checked file's: {did}, {len(hashed)} hashes")
+        # the file changes WHILE it is being checked (after the check read it): not reused
+        got, ev, did, img, hashed = attempt(during_check=flip)
+        text = " ".join(e.get("text", "") for e in ev)
+        ok(did[0] == "check after 1 hash" and did[1:] == ["build", "gate", "receipt"] and not any(e.get("event") == "prompt" for e in ev) and "built again" in text,
+           f"changed during the check: no offer, a normal build and gate: {did}")
+        # the file changes AFTER the check, while the question is on the screen: the hash handed
+        # to the flash is still the checked one, so the flash's own pre-write check refuses the file
+        got, ev, did, img, hashed = attempt(at_prompt=flip)
+        ok(did == ["check after 1 hash"] and got[1] == good_sha and R.sha256_file(img) != good_sha,
+           "changed after the check: the flash gets the hash of what was checked, not of the changed file")
+        try:
+            R._validate_rootfs_image(img, got[1], got[2], True)
+            ok(False, "the changed file passed the pre-write check")
+        except Exception as e:
+            ok("sha" in str(e).lower() or "match" in str(e).lower(), f"and the pre-write check refuses it: {str(e)[:120]}")
+    finally:
+        KG.KNOWN_GOOD.clear(); KG.KNOWN_GOOD.update(saved_pins); S1.assert_ext4_feature_parity = saved_parity; KG.check = saved_check
+        B.build_one, B.assert_stage1_matches_reference = saved_b
+        RC.check_receipt, RC.save_receipt = saved_rc
+        shutil.rmtree(work, ignore_errors=True)
+
+def test_libusb_debug_level_is_set_without_the_variadic_call_and_never_gets_in_the_way():
+    import types, platform
+    def usb(lib):
+        u = F._Usb.__new__(F._Usb); u.lib, u.ctx = lib, F.c_void_p(); return u
+    class Fn:
+        """Stands in for a libusb function: records how it was called."""
+        def __init__(self, ret=None, boom=None): self.calls, self.ret, self.boom = [], ret, boom
+        def __call__(self, *a):
+            if self.boom: raise self.boom
+            self.calls.append(tuple(getattr(x, "value", x) for x in a[1:])); return self.ret
+    # 1. libusb_set_debug exists (every libusb 1.0): it is used, the variadic one is not touched
+    lib = types.SimpleNamespace(libusb_set_debug=Fn(), libusb_set_option=Fn(0))
+    said = usb(lib)._set_log_level(4)
+    ok(lib.libusb_set_debug.calls == [(4,)] and lib.libusb_set_option.calls == [] and lib.libusb_set_debug.argtypes == [F.c_void_p, F.c_int],
+       f"fixed-argument call with (ctx, 4): {said}")
+    ok("libusb_set_debug(4)" in said, "and the log says which call was made")
+    # 2. without it: on an arm64 Mac nothing variadic is called; elsewhere it is, and the result is logged
+    saved = (sys.platform, platform.machine)
+    try:
+        sys.platform, platform.machine = "darwin", (lambda: "arm64")
+        lib = types.SimpleNamespace(libusb_set_option=Fn(0))
+        said = usb(lib)._set_log_level(4)
+        ok(lib.libusb_set_option.calls == [] and said.startswith("not set"), f"arm64 Mac without libusb_set_debug: left alone: {said}")
+        sys.platform, platform.machine = "win32", (lambda: "AMD64")
+        lib = types.SimpleNamespace(libusb_set_option=Fn(0))
+        said = usb(lib)._set_log_level(4)
+        ok(lib.libusb_set_option.calls == [(0, 4)] and said == "libusb_set_option(LOG_LEVEL, 4) returned 0", f"elsewhere: {said}")
+        lib = types.SimpleNamespace(libusb_set_option=Fn(-5), libusb_error_name=lambda rc: b"LIBUSB_ERROR_NOT_FOUND")
+        said = usb(lib)._set_log_level(4)
+        ok(said == "libusb_set_option(LOG_LEVEL, 4) returned -5, LIBUSB_ERROR_NOT_FOUND", f"what libusb returned is logged: {said}")
+    finally:
+        sys.platform, platform.machine = saved
+    # 3. best effort: nothing it does can raise
+    for lib in (types.SimpleNamespace(), types.SimpleNamespace(libusb_set_debug=Fn(boom=OSError("nope"))),
+                types.SimpleNamespace(libusb_set_option=Fn(boom=ValueError("bad")))):
+        said = usb(lib)._set_log_level(4)
+        ok(said.startswith("not set"), f"a failure is only a line in the log: {said}")
+    del F.last_details[:]
+    u = usb(types.SimpleNamespace(libusb_set_debug=Fn()))            # no libusb_set_log_cb at all
+    u.capture_debug(); u.end_debug()
+    ok(any("debug output not available" in l for l in F.last_details), "no log callback in this libusb: noted, nothing raised")
+    del F.last_details[:]
+    lib = types.SimpleNamespace(libusb_set_debug=Fn(), libusb_set_log_cb=Fn())
+    u = usb(lib); u.capture_debug(); u.end_debug()
+    ok(lib.libusb_set_debug.calls == [(4,), (0,)] and any(l == "libusb debug level 4: libusb_set_debug(4) called (it returns nothing)" for l in F.last_details),
+       f"switched on for the step and off again after it: {lib.libusb_set_debug.calls}; {F.last_details}")
+    import inspect
+    src = inspect.getsource(F._Usb.capture_debug) + inspect.getsource(F._Usb.end_debug)
+    ok("libusb_set_option" not in src, "capture_debug and end_debug no longer call libusb_set_option themselves")
 
 
 if __name__ == "__main__":

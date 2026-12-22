@@ -725,11 +725,41 @@ class _Usb:
             self.lib.libusb_set_log_cb.argtypes = [c_void_p, _LOG_CB, c_int]
             self.lib.libusb_set_log_cb.restype = None
             self.lib.libusb_set_log_cb(self.ctx, d["cb"], 3)             # global + this context: nothing to stderr
-            self.lib.libusb_set_option.argtypes = [c_void_p, c_int]      # the level is the variadic part
-            self.lib.libusb_set_option(self.ctx, 0, c_int(4))            # LIBUSB_OPTION_LOG_LEVEL = DEBUG
         except Exception as e:
             _note(f"libusb debug output not available: {e}")
             d["cb"] = None
+            return
+        _note("libusb debug level 4: " + self._set_log_level(4))
+
+    def _set_log_level(self, level):
+        """Set libusb's log level for this context; returns what was done, in words, for the log.
+        Best effort: it never raises, and a level that could not be set only means less in the log.
+
+        libusb_set_option(ctx, LOG_LEVEL, level) is a VARIADIC C function: the level is passed
+        the way variadic arguments are, which on macOS arm64 is the stack, while a plain ctypes
+        call puts it in a register, so libusb would read garbage there. The older
+        libusb_set_debug(ctx, level) does the same job with fixed arguments (deprecated, but
+        still exported by every libusb 1.0), so that is used wherever it exists. Without it the
+        variadic call is made only where a variadic int travels like a fixed one (not on arm64
+        macOS), and its return value is logged."""
+        try:
+            fixed = getattr(self.lib, "libusb_set_debug", None)
+        except Exception:
+            fixed = None
+        try:
+            if fixed is not None:
+                fixed.argtypes, fixed.restype = [c_void_p, c_int], None
+                fixed(self.ctx, level)
+                return f"libusb_set_debug({level}) called (it returns nothing)"
+            import platform, sys
+            if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+                return "not set (this libusb has no libusb_set_debug, and its variadic libusb_set_option cannot be called safely here)"
+            opt = self.lib.libusb_set_option
+            opt.argtypes, opt.restype = [c_void_p, c_int], c_int        # the fixed part; the level follows
+            rc = opt(self.ctx, 0, c_int(level))                         # LIBUSB_OPTION_LOG_LEVEL = 0
+            return f"libusb_set_option(LOG_LEVEL, {level}) returned {rc}{_error_name(self.lib, rc) if rc else ''}"
+        except Exception as e:
+            return f"not set ({type(e).__name__}: {e})"
 
     def end_debug(self):
         d = getattr(self, "_dbg", None)
@@ -737,7 +767,7 @@ class _Usb:
             return
         try:
             if d["cb"] is not None:
-                self.lib.libusb_set_option(self.ctx, 0, c_int(0))
+                self._set_log_level(0)
                 self.lib.libusb_set_log_cb(self.ctx, ctypes.cast(None, _LOG_CB), 3)
         except Exception:
             pass
