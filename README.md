@@ -5,7 +5,7 @@ Run Flex Prime firmware on your HeadRush MX5.
 > ### 🆕 Desktop installer app for Mac and Windows (test build)
 >
 > No command line needed. **[Download the app](https://github.com/japes98/mx5-flex/releases)**
-> and follow the **[step-by-step install guide with screenshots](https://github.com/japes98/mx5-flex/blob/desktop-app/docs/INSTALL.md)**.
+> and follow the **[step-by-step install guide with screenshots](https://github.com/japes98/mx5-flex/blob/main/docs/INSTALL.md)**.
 > Please read the warning below first.
 
 > ### ⚠️ Unofficial. Not affiliated with HeadRush. At your own risk.
@@ -135,7 +135,7 @@ pedal's bootloader and power. If anything differs, it stops with a specific reas
   one to use there. `./setup.sh` installs 7-Zip if it can. The MX5 one downloads as
   `Win.exe.zip` and the Flex Prime one as `Win.exe`; both are accepted. Without
   7-Zip, MX5-flex will say "Use the Mac .zip versions instead".
-- The **desktop app** (see `desktop/README.md`) accepts either version, Mac or
+- The **desktop installer app** (see the [install guide](docs/INSTALL.md)) accepts either version, Mac or
   Windows, with nothing extra to install: it carries its own 7-Zip.
 
 MX5-flex ships **no HeadRush firmware** — you provide the two updaters and it
