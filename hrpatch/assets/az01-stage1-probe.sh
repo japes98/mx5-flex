@@ -57,6 +57,9 @@ DEV="${AZ01_DEV:-/dev}"
 DT="$PROC/device-tree"
 EMMC_NODE="${AZ01_EMMC_NODE:-dwmmc@ff0f0000}"
 
+# One Qt line the app repeats hundreds of times says nothing: left out wherever the journal is shown.
+PREV_NOISE="QCoreApplication::postEvent: Unexpected null receiver"
+
 mkdir -p "$PROBE_DIR" 2>/dev/null || true
 
 # Materialise the report disk FIRST (the template, placeholder included), so even if collection
@@ -148,18 +151,28 @@ board_name_words="$env_board_name (unknown board)"
 hs200=no; [ -e "$DT/$EMMC_NODE/mmc-hs200-1_8v" ] && hs200=yes
 overlay_file=no; [ -f /boot/rk3288-az01b.dtbo ] && overlay_file=yes
 
-# ---- board revision, read the way HeadRush's own stock script reads it: two device-tree
-# properties, each of which may be absent. Shown as "AZ05<suffix> rev <rev>". Only letters, digits
-# and . _ - are kept (a property ends in a NUL byte).
+# ---- board revision: device-tree properties, each of which may be absent. Two families exist:
+#   inmusic,az01-pcb-rev    what the Flex Prime app and the MX5's own info screen show, as
+#                           "BRev. <rev>": the one users know, so it leads
+#   inmusic,az05-pcb-rev    (+ -pcb-suffix) what HeadRush's stock script reads, "AZ05<suffix> rev <rev>"
+# Both are reported, never one in the other's place. Only letters, digits and . _ - are kept (a
+# property ends in a NUL byte).
 FDT="$SYS/firmware/devicetree/base"
-pcb_board=AZ05; [ -f "$FDT/inmusic,az01-pcb-rev" ] && pcb_board=AZ01
-pcb_key=az05;   [ "$pcb_board" = AZ01 ] && pcb_key=az01
+brev=absent; brev_suffix=absent
+[ -e "$FDT/inmusic,az01-pcb-rev" ] && brev=$(tr -cd 'A-Za-z0-9._-' < "$FDT/inmusic,az01-pcb-rev" 2>/dev/null)
+[ -e "$FDT/inmusic,az01-pcb-suffix" ] && brev_suffix=$(tr -cd 'A-Za-z0-9._-' < "$FDT/inmusic,az01-pcb-suffix" 2>/dev/null)
+[ -n "$brev" ] || brev=empty
+[ -n "$brev_suffix" ] || brev_suffix=empty
+brev_words="BRev. $brev"
+[ "$brev" = absent ] && brev_words="BRev. not reported"
+pcb_board=AZ05
+pcb_key=az05
 pcb_rev=absent; pcb_suffix=absent; rev_word=unknown; suffix_word=
-if [ -f "$FDT/inmusic,$pcb_key-pcb-rev" ]; then
+if [ -e "$FDT/inmusic,$pcb_key-pcb-rev" ]; then
     pcb_rev=$(tr -cd 'A-Za-z0-9._-' < "$FDT/inmusic,$pcb_key-pcb-rev" 2>/dev/null)
     rev_word="$pcb_rev"
 fi
-if [ -f "$FDT/inmusic,$pcb_key-pcb-suffix" ]; then
+if [ -e "$FDT/inmusic,$pcb_key-pcb-suffix" ]; then
     pcb_suffix=$(tr -cd 'A-Za-z0-9._-' < "$FDT/inmusic,$pcb_key-pcb-suffix" 2>/dev/null)
     suffix_word="$pcb_suffix"
 fi
@@ -233,6 +246,8 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo "result usb_img=$usb_img"
     echo "result usb_flag=$usb_flag"
     echo "result usb_img_kb=$usb_img_kb"
+    echo "result brev=$brev"
+    echo "result brev_suffix=$brev_suffix"
     echo "result pcb=$pcb_board$suffix_word rev $rev_word"
     echo "result pcb_rev=$pcb_rev"
     echo "result pcb_suffix=$pcb_suffix"
@@ -244,7 +259,8 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo
     echo "=== BOARD: device-tree model + compatible ==="
     echo "board_name: $board_name_words   (from the U-Boot environment, as the boot script sees it; board=$env_board)"
-    echo "board: $pcb_board$suffix_word rev $rev_word   (inmusic,$pcb_key-pcb-rev: $pcb_rev; inmusic,$pcb_key-pcb-suffix: $pcb_suffix)"
+    echo "board: $brev_words   (inmusic,az01-pcb-rev: $brev; inmusic,az01-pcb-suffix: $brev_suffix; this is what the MX5's info screen shows)"
+    echo "board, as HeadRush's stock script reads it: $pcb_board$suffix_word rev $rev_word   (inmusic,$pcb_key-pcb-rev: $pcb_rev; inmusic,$pcb_key-pcb-suffix: $pcb_suffix)"
     echo "model: $(tr '\0' ' ' < "$DT/model" 2>/dev/null)"
     echo "compatible:"
     tr '\0' '\n' < "$DT/compatible" 2>&1
@@ -338,7 +354,7 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo "=== evil.service status (held on this diagnostic boot: enable link dropped) ==="
     systemctl status evil.service --no-pager 2>&1 | head -n 20
     echo "=== evil.service journal (empty unless the app ran) ==="
-    journalctl -u evil.service --no-pager 2>&1 | tail -n 120
+    journalctl -u evil.service --no-pager 2>&1 | grep -v -F "$PREV_NOISE" | tail -n 120
     echo
 } > "$PROBE_HEAD" 2>&1 || true
 
@@ -375,7 +391,9 @@ publish "$PROBE_HEAD" "$PROBE_TAIL"
 PREV_JOURNAL="${AZ01_PREV_JOURNAL:-$DATA_MP/system/prev-journal}"
 PREV_BYTES="${AZ01_PREV_BYTES:-240000}"
 PREV_BOOT_BYTES="${AZ01_PREV_BOOT_BYTES:-120000}"
-prev_boots=0; prev_app=none; prev_reason=; prev_last=; prev_ids=; prev_newest=
+prev_boots=0; prev_app=none; prev_loaded=no; prev_end=none; prev_reason=; prev_last=; prev_ids=; prev_newest=
+# The lines that tell what a start did, looked for in the WHOLE start (first occurrences first).
+PREV_KEY="Got versions|DFU|FW ver|Finish App Load|Requested|reboot|loader|exitCode|Close app requested|usb-guard|refusing|Failed|error"
 : > "$PROBE_PREV.boots" 2>/dev/null || true
 if [ -d "$PREV_JOURNAL" ]; then
     journalctl -D "$PREV_JOURNAL" --list-boots --no-pager > "$PROBE_PREV.boots" 2>/dev/null || true
@@ -388,14 +406,19 @@ if [ -d "$PREV_JOURNAL" ]; then
     prev_newest=$(printf '%s\n' "$prev_ids" | head -n 1)
 fi
 if [ -n "$prev_newest" ]; then
-    # The one-line answer, from the newest start: did the app start at all, and did it stop?
-    # (systemd's own lines about the unit: "Starting", "Started", "Main process exited",
-    # "Failed with result"; the usb guard says why it refused.)
-    journalctl -D "$PREV_JOURNAL" -b "$prev_newest" -u evil.service -o cat --no-pager 2>/dev/null | tail -n 400 > "$PROBE_PREV.evil" || true
+    # The one-line answer, from the newest start, taken from the WHOLE of that start's lines for
+    # the app's unit (never a tail: the app logs tens of thousands of lines, and "Starting" is
+    # the first of them). The same test as the per-start line below: systemd's own "Starting" /
+    # "Started" for evil.service. Then how the start ended, in runevil's own words, and whether
+    # the app said it had finished loading. The usb guard says why it refused.
+    journalctl -D "$PREV_JOURNAL" -b "$prev_newest" -u evil.service -o cat --no-pager 2>/dev/null | grep -v -F "$PREV_NOISE" > "$PROBE_PREV.evil" || true
     journalctl -D "$PREV_JOURNAL" -b "$prev_newest" -u az01-hybrid-usb-guard.service -o cat --no-pager 2>/dev/null | tail -n 50 > "$PROBE_PREV.guard" || true
     prev_app=never
-    grep -q -E "^(Starting|Started) " "$PROBE_PREV.evil" 2>/dev/null && prev_app=running
-    [ "$prev_app" = running ] && grep -q -E "Main process exited|Failed with result|Deactivated successfully|^Stopped " "$PROBE_PREV.evil" 2>/dev/null && prev_app=exited
+    n=$(grep -c -E "^(Starting|Started) " "$PROBE_PREV.evil" 2>/dev/null)
+    [ "${n:-0}" -gt 0 ] 2>/dev/null && prev_app=started
+    grep -q -F "Finish App Load" "$PROBE_PREV.evil" 2>/dev/null && prev_loaded=yes
+    v=$(grep -o -E "Requested reboot to loader|Requested Power Off|Requested reboot" "$PROBE_PREV.evil" 2>/dev/null | tail -n 1)
+    [ -n "$v" ] && prev_end="$v"
     prev_last=$(grep . "$PROBE_PREV.evil" 2>/dev/null | tail -n 2 | cut -c 1-160 | tr '\n' '|' | sed -e 's/|$//' -e 's/|/ | /g')
     if [ "$prev_app" = never ]; then
         v=$(sed -n -e 's/.*only \([0-9][0-9]*\) MiB effective free.*refusing.*/\1/p' "$PROBE_PREV.guard" 2>/dev/null | tail -n 1)
@@ -410,6 +433,8 @@ fi
     echo "=== previous Flex starts (the journal the live system kept; newest first, at most 3) ==="
     echo "result prev_boots=$prev_boots"
     echo "result prev_app=$prev_app"
+    echo "result prev_loaded=$prev_loaded"
+    echo "result prev_end=$prev_end"
     echo "result prev_reason=$prev_reason"
     echo "result prev_last=$prev_last"
     if [ ! -d "$PREV_JOURNAL" ]; then
@@ -426,14 +451,16 @@ fi
             grep -- "$b" "$PROBE_PREV.boots" 2>/dev/null | head -n 1
             n=$(journalctl -D "$PREV_JOURNAL" -b "$b" -u evil.service -o cat --no-pager 2>/dev/null | grep -c -E "^(Starting|Started) " 2>/dev/null)
             if [ "${n:-0}" -gt 0 ] 2>/dev/null; then echo "reached the start of evil.service (the app): yes"; else echo "reached the start of evil.service (the app): no"; fi
-            echo "--- evil.service and az01-hybrid-usb-guard.service ---"
-            journalctl -D "$PREV_JOURNAL" -b "$b" -u evil.service -u az01-hybrid-usb-guard.service --no-pager --no-hostname 2>&1 | tail -n 150
+            echo "--- key lines of the whole start (at most 120, the first ones first) ---"
+            journalctl -D "$PREV_JOURNAL" -b "$b" --no-pager --no-hostname 2>&1 | grep -v -F "$PREV_NOISE" | grep -E "$PREV_KEY" | head -n 120
+            echo "--- evil.service and az01-hybrid-usb-guard.service (the last lines) ---"
+            journalctl -D "$PREV_JOURNAL" -b "$b" -u evil.service -u az01-hybrid-usb-guard.service --no-pager --no-hostname 2>&1 | grep -v -F "$PREV_NOISE" | tail -n 150
             echo "--- az01-hybrid-data.service and az01-hybrid-overlay-fresh.service ---"
-            journalctl -D "$PREV_JOURNAL" -b "$b" -u az01-hybrid-data.service -u az01-hybrid-overlay-fresh.service --no-pager --no-hostname 2>&1 | tail -n 60
+            journalctl -D "$PREV_JOURNAL" -b "$b" -u az01-hybrid-data.service -u az01-hybrid-overlay-fresh.service --no-pager --no-hostname 2>&1 | grep -v -F "$PREV_NOISE" | tail -n 60
             echo "--- failed units (systemd's own warnings and errors that say so) ---"
-            journalctl -D "$PREV_JOURNAL" -b "$b" -p 4 _PID=1 --no-pager --no-hostname 2>&1 | grep -i "fail" | tail -n 40
+            journalctl -D "$PREV_JOURNAL" -b "$b" -p 4 _PID=1 --no-pager --no-hostname 2>&1 | grep -v -F "$PREV_NOISE" | grep -i "fail" | tail -n 40
             echo "--- kernel warnings and errors (priority 4 and worse) ---"
-            journalctl -D "$PREV_JOURNAL" -b "$b" -p 4 _TRANSPORT=kernel --no-pager --no-hostname 2>&1 | tail -n 200
+            journalctl -D "$PREV_JOURNAL" -b "$b" -p 4 _TRANSPORT=kernel --no-pager --no-hostname 2>&1 | grep -v -F "$PREV_NOISE" | tail -n 200
         } 2>&1 | head -c "$PREV_BOOT_BYTES"
     done
     echo

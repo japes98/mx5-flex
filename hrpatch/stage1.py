@@ -36,6 +36,7 @@ partition). See docs.
 """
 from __future__ import annotations
 import os, re, subprocess, hashlib, tempfile
+from . import hostos
 from . import ipath
 from . import slim, hybrid, neutralize, backup, stage0
 
@@ -104,6 +105,14 @@ _JOURNALD_DROPIN_BODY = (
     f"SystemMaxUse={JOURNAL_MAX_MIB}M\n"
     "RuntimeMaxUse=16M\n"
     "MaxRetentionSec=0\n"
+    # The app logs thousands of lines while it starts, and journald's default rate limit then
+    # drops them ("Suppressed 21814 messages from evil.service"): exactly the lines that say what
+    # the start did. No rate limit; the size cap above still bounds the journal.
+    "RateLimitIntervalSec=0\n"
+    "RateLimitBurst=0\n"
+    # Write to the disk every 5 s (the default is 5 minutes), so a hard freeze or a pulled plug
+    # still leaves the last lines.
+    "SyncIntervalSec=5s\n"
 )
 
 # ext4 features stock/0b carried; anything beyond this (Flex adds metadata_csum_seed) is stripped
@@ -272,11 +281,11 @@ def match_stock_ext4_features(img: str, report: dict):
     extra = sorted(cur - STOCK_EXT4_FEATURES)
     # the author's check 1: remove via tune2fs (NOT by editing the flag) so checksums stay valid.
     for feat in extra:
-        r = subprocess.run(["tune2fs", "-O", f"^{feat}", img], capture_output=True, text=True)
+        r = subprocess.run(["tune2fs", "-O", f"^{feat}", img], capture_output=True, text=True, env=hostos.c_env())
         if r.returncode != 0:
             raise RuntimeError(f"ext4 feature parity: could not strip {feat!r}:\n{r.stdout}\n{r.stderr}")
     # then require a CLEAN read-only check (e2fsck -fn, rc 0) ...
-    rc = subprocess.run(["e2fsck", "-fn", img], capture_output=True, text=True)
+    rc = subprocess.run(["e2fsck", "-fn", img], capture_output=True, text=True, env=hostos.c_env())
     if rc.returncode != 0:
         raise RuntimeError(f"ext4 feature parity: e2fsck -fn not clean after stripping {extra} "
                            f"(rc={rc.returncode}):\n{rc.stdout[-400:]}")
@@ -313,7 +322,7 @@ def assert_controller_flash_blocked(img: str):
     for stem in ("az01-update", "az01-data-mkfs", "az01config"):
         for p in [p for p in meta if ipath.basename(p) == stem and (meta[p][2] & 0o170000) == 0o100000]:
             data = subprocess.run(["debugfs", "-R", f'cat "{p}"', img],
-                                  capture_output=True, text=True).stdout
+                                  capture_output=True, text=True, env=hostos.c_env()).stdout
             if "neutralised by hrpatch" not in data:
                 raise RuntimeError(f"Stage 1 controller block: {p} is not stubbed (expected the hrpatch no-op).")
 
@@ -331,6 +340,10 @@ _STAGE1_PROBE_SERVICE_BODY = (
     "TimeoutStartSec=180\n"
     "TimeoutStopSec=5\n"
 )
+GADGET_PRODUCT = "HeadRush MX5 hardware test report"       # the USB product string
+GADGET_CONFIG = "hardware test"
+GADGET_INQ = "HeadRushMX5 internal RO"                      # internal storage, read-only: "MX5 internal RO"
+REPORT_LUN_INQ = "HeadRushMX5 test report"                  # the report disk: "MX5 test report"
 _STAGE1_PROBE_DROPIN_BODY = (
     "[Unit]\n"
     f"Wants={STAGE1_PROBE_SERVICE}\n"
@@ -339,6 +352,13 @@ _STAGE1_PROBE_DROPIN_BODY = (
     f"Environment=AZ01_EXTRA_LUN_FILE={PROBE_LUN_FILE}\n"
     # the Flex data partition is LEFT MOUNTED (nothing is unmounted); report DATA-LIVE honestly.
     "Environment=AZ01_FORCE_DATA_LIVE=1\n"
+    # What the user SEES of this gadget is named for the hardware test, not for a backup: macOS
+    # shows the USB product string in "Allow accessory to connect?", and the inquiry strings are
+    # the disks' names in Disk Utility (8 characters of vendor, then at most 16 of product).
+    f'Environment="AZ01_GADGET_PRODUCT={GADGET_PRODUCT}"\n'
+    f'Environment="AZ01_GADGET_CONFIG={GADGET_CONFIG}"\n'
+    f'Environment="AZ01_GADGET_INQ={GADGET_INQ}"\n'
+    f'Environment="AZ01_EXTRA_LUN_INQ={REPORT_LUN_INQ}"\n'
 )
 
 
@@ -401,7 +421,7 @@ def assert_report_template(img: str):
     os.close(fd)
     try:
         subprocess.run(["debugfs", "-R", f'dump "{REPORT_TEMPLATE_PATH}" {slim.dq(tmp)}', img],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env=hostos.c_env())
         got = open(tmp, "rb").read()
     finally:
         os.unlink(tmp)
@@ -477,6 +497,10 @@ def assert_diagnostic(img: str):
        or "AZ01_FORCE_DATA_LIVE=1" not in drop:
         raise RuntimeError("Stage 1 diagnostic: the backup-service drop-in must expose the probe LUN "
                            "AND force DATA-LIVE.")
+    if f'"AZ01_GADGET_PRODUCT={GADGET_PRODUCT}"' not in drop or "backup" in GADGET_PRODUCT.lower() \
+       or any(len(q) > 24 or not q.startswith("HeadRush") for q in (GADGET_INQ, REPORT_LUN_INQ)):
+        raise RuntimeError("Stage 1 diagnostic: the USB names the user sees must be the hardware test's "
+                           "(product string set, inquiry strings 8 + at most 16 characters).")
 
 
 # ---------------------------------------------------------------- live image
@@ -506,8 +530,10 @@ def assert_live(img: str):
     if JOURNALD_DROPIN not in paths:
         raise RuntimeError(f"Stage 1 live: missing the persistent-journal drop-in {JOURNALD_DROPIN}.")
     jd = hybrid._cat(img, JOURNALD_DROPIN)
-    if "Storage=persistent" not in jd or "SystemMaxUse=" not in jd:
+    if "Storage=persistent" not in jd or f"SystemMaxUse={JOURNAL_MAX_MIB}M" not in jd:
         raise RuntimeError("Stage 1 live: the journal is not persistent + size-capped.")
+    if "RateLimitIntervalSec=0" not in jd or "SyncIntervalSec=5s" not in jd:
+        raise RuntimeError("Stage 1 live: the journal would drop the app's start-up lines (rate limit) or sync too rarely.")
     for dst, _a, _m in backup.ADDED_FILES:
         if dst in paths:
             raise RuntimeError(f"Stage 1 live: the backup gadget ({dst}) must NOT be present — the app owns the USB.")
@@ -581,7 +607,7 @@ def swap_lockscreen_logo(img: str, report: dict, logo_png: str | None = None):
     if not os.path.isfile(src):
         raise RuntimeError(f"logo swap: replacement PNG not found: {src!r}")
     stat = subprocess.run(["debugfs", "-R", f'stat "{LOGO_PATH}"', img],
-                          capture_output=True, text=True).stdout
+                          capture_output=True, text=True, env=hostos.c_env()).stdout
     if "File not found" in stat or not stat.strip():
         raise RuntimeError(f"logo swap: {LOGO_PATH} not present in the Flex rootfs — refusing.")
     slim._run_debugfs_script(img, [

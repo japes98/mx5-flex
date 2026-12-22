@@ -31,6 +31,7 @@ proves the image is EXACTLY the backup image plus this enumerated Stage 0 change
 """
 from __future__ import annotations
 import os, re, shutil, subprocess, tempfile, lzma, hashlib
+from . import hostos
 from . import ipath
 from . import slim, neutralize, recon, backup as BK, hybrid, installer, containers as C
 from .tmpdirs import owned_work
@@ -569,7 +570,7 @@ def _dump_bytes(src_img, path):
     fd, tmp = tempfile.mkstemp(prefix="hrcopy-"); os.close(fd)
     try:
         subprocess.run(["debugfs", "-R", f'dump "{path}" {slim.dq(tmp)}', src_img],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env=hostos.c_env())
         with open(tmp, "rb") as f:
             return f.read()
     finally:
@@ -743,7 +744,7 @@ def build_stage0(backup_img: str, out_img: str, mode: str = "0a", work=None,
         _apply_stage0b(out_img, flex_rootfs, report)
 
     # final integrity + proofs
-    rc = subprocess.run(["e2fsck", "-fy", out_img], capture_output=True, text=True).returncode
+    rc = subprocess.run(["e2fsck", "-fy", out_img], capture_output=True, text=True, env=hostos.c_env()).returncode
     if rc != 0:
         raise RuntimeError(f"e2fsck not clean after Stage 0 edits (rc={rc})")
     assert_data_unmounted(out_img, mp, ipath.basename(unit))

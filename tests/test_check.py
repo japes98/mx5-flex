@@ -107,7 +107,7 @@ def test_check_image_carries_the_template_and_the_probe_agrees_with_it():
     ok("mkfs" not in probe.replace("no mkfs", "") and "timeout " not in re.sub(r"(?m)^\s*#.*$", "", probe).replace("timeout|timed out", ""),
        "no mkfs and no timeout command (stock BusyBox has neither)")
     ok("serial-number" not in probe, "the device tree's serial-number is never read")
-    for path in ("inmusic,$pcb_key-pcb-rev", "inmusic,$pcb_key-pcb-suffix", "$SYS/firmware/devicetree/base",
+    for path in ("inmusic,az01-pcb-rev", "inmusic,az01-pcb-suffix", "inmusic,$pcb_key-pcb-rev", "inmusic,$pcb_key-pcb-suffix", "$SYS/firmware/devicetree/base",
                  "$DT/$EMMC_NODE/mmc-hs200-1_8v", '"$SYS"/kernel/debug/mmc*/ios', "$DT/model", "$DT/compatible",
                  "^PARTNAME=env$", "$DEV/disk/by-partlabel/env"):
         ok(path in probe, f"the probe reads {path}")
@@ -209,6 +209,7 @@ if [ "$list" = yes ]; then cat "$dir/BOOTS"; exit 0; fi
 files=
 for u in $units; do files="$files $dir/$boot.$u"; done
 [ -n "$match" ] && files="$dir/$boot.$match"
+[ -z "$units" ] && [ -z "$match" ] && files=$(ls "$dir/$boot".* 2>/dev/null)      # the whole start
 for f in $files; do [ -f "$f" ] && cat "$f"; done | if [ "$onlymsg" = yes ]; then sed -e 's/^[^|]*|[^|]*|//'
     elif [ "$host" = yes ]; then sed -e 's/|/ PRIVATEHOSTNAME /' -e 's/|/: /'
     else sed -e 's/|/ /' -e 's/|/: /'; fi
@@ -230,7 +231,7 @@ def _prev_journal(folder, boots):
 
 
 def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, env=b"default", env_by="sysfs", data=True, bound=True,
-               prev=None, probe_env=None):
+               prev=None, probe_env=None, brev=None, brev_suffix=None):
     """Run the real probe script with sh against a made-up /proc, /sys and /dev."""
     proc, sysd, dev, out = (os.path.join(work, n) for n in ("proc", "sys", "dev", "out"))
     shutil.rmtree(work, ignore_errors=True)
@@ -258,6 +259,10 @@ def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, 
         put(os.path.join(sysd, "firmware/devicetree/base/inmusic,az05-pcb-rev"), rev)
     if suffix is not None:
         put(os.path.join(sysd, "firmware/devicetree/base/inmusic,az05-pcb-suffix"), suffix)
+    if brev is not None:                                    # what the app and the MX5's info screen show as "BRev."
+        put(os.path.join(sysd, "firmware/devicetree/base/inmusic,az01-pcb-rev"), brev)
+    if brev_suffix is not None:
+        put(os.path.join(sysd, "firmware/devicetree/base/inmusic,az01-pcb-suffix"), brev_suffix)
     put(os.path.join(dev, "fb0"), b""); put(os.path.join(dev, "mali0"), b"")
     # the eMMC's partitions as sysfs names them; "env" is not the first, and has no fixed place
     for n, name in ((1, "uboot_spl"), (2, "env"), (3, "uboot"), (7, "rootfs")):
@@ -324,7 +329,9 @@ def test_probe_writes_a_report_the_app_can_read():
         ok(rep.emmc_timing == "9 (mmc HS200)", f"eMMC timing from debugfs: {rep.emmc_timing!r}")
         t = rep.text
         ok("model: inMusic AZ05 HG04" in t and "inmusic,hg04\ninmusic,az05\nrockchip,rk3288" in t, "model and compatible are recorded")
-        ok("board: AZ05B rev 2" in t and "board_name: az01 (original)" in t, "the board lines are in the report")
+        ok("board, as HeadRush's stock script reads it: AZ05B rev 2" in t and "board_name: az01 (original)" in t, "the board lines are in the report")
+        ok(rep.results["brev"] == "absent" and "board: BRev. not reported" in t and rep.board_lines()[1] == "board: BRev. not reported (AZ05B rev 2 from az05-pcb-rev)",
+           f"no inmusic,az01-pcb-rev: said so, and the az05 one is not put in its place: {rep.board_lines()[1]}")
         for other in ("ethaddr=", "00:11:22", "bootdelay=", "decoy", "xboard=", "myboard_name=", "=wrong", "HR0123456789"):
             ok(other not in t, f"no other value of the U-Boot environment is in the report: {other}")
         ok("HR0123456789" not in t and "androidboot.serialno=<masked>" in t, "the serial on the kernel command line is masked")
@@ -344,6 +351,21 @@ def test_probe_writes_a_report_the_app_can_read():
         ok(rep.pcb == "AZ05B rev unknown" and rep.results["pcb_rev"] == "absent", f"no revision property: {rep.results.get('pcb')!r}")
         r, disk = _run_probe(os.path.join(work, "d"), rev=None, suffix=None)
         ok(D.Report(D.report_bytes(disk)).pcb == "AZ05 rev unknown", "neither property: still a line, saying unknown")
+        # JP's MX5: the info screen and the Flex app say "B" (inmusic,az01-pcb-rev), the stock script's property says A
+        r, disk = _run_probe(os.path.join(work, "brev"), rev=b"A\x00", suffix=None, brev=b"B\x00")
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.brev == "B" and rep.results["brev"] == "B" and rep.results["brev_suffix"] == "absent" and rep.pcb == "AZ05 rev A" and rep.results["pcb_rev"] == "A",
+           f"both revisions are read, each from its own property: {rep.results.get('brev')!r} {rep.pcb!r}")
+        ok(rep.board_lines()[1] == "board: BRev. B (AZ05 rev A from az05-pcb-rev)", f"the summary leads with what users see: {rep.board_lines()[1]}")
+        ok("board: BRev. B   (inmusic,az01-pcb-rev: B; inmusic,az01-pcb-suffix: absent; this is what the MX5's info screen shows)" in rep.text
+           and "board, as HeadRush's stock script reads it: AZ05 rev A   (inmusic,az05-pcb-rev: A; inmusic,az05-pcb-suffix: absent)" in rep.text, "and the report has both lines")
+        ok(rep.text.index("board: BRev. B") < rep.text.index("board, as HeadRush's stock script"), "BRev. first")
+        r, disk = _run_probe(os.path.join(work, "brev2"), rev=None, suffix=None, brev=b"C\x00", brev_suffix=b"x\x00")
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.board_lines()[1] == "board: BRev. C (AZ05 rev unknown from az05-pcb-rev)" and rep.results["brev_suffix"] == "x", f"only the az01 one: {rep.board_lines()[1]}")
+        for bad in ("absent", "empty", "", "B; rm -rf /", "x" * 17):
+            ok(D.Report(_report(extra=f"result brev={bad}\n")).board_lines()[1] == "board: BRev. not reported (AZ05B rev 2 from az05-pcb-rev)", f"not a revision: {bad!r}")
+        ok(D.Report(_report()).board_lines()[1] == "board: AZ05B rev 2", "a report from before BRev. was read keeps its line")
         # ---- board_name from the U-Boot environment: az01b, another value, missing, garbage
         def board(tag, **k):
             r, disk = _run_probe(os.path.join(work, tag), **k)
@@ -579,8 +601,8 @@ def test_probe_reports_the_previous_flex_starts_from_the_kept_journal():
         r, disk = _run_probe(w, prev=[(B1, _boot(evil=[dep], guard=[GUARD_REFUSED])), (B2, _boot(evil=exited))])
         pj = os.path.join(w, "mnt", "az01-data", "hybrid", "system", "prev-journal")
         rep = D.Report(D.report_bytes(disk))
-        ok(rep.prev_words() == "previous Flex starts: 2 found, app started then exited: evil.service: Main process exited, code=exited, status=1/FAILURE | "
-           "evil.service: Failed with result 'exit-code'.", f"started then exited, with its last lines: {rep.prev_words()}")
+        ok(rep.prev_words() == "previous Flex starts: 2 found, app started, did not finish loading, end reason: none (the start never ended cleanly); last lines: "
+           "evil.service: Main process exited, code=exited, status=1/FAILURE | evil.service: Failed with result 'exit-code'.", f"started, no clean end, with its last lines: {rep.prev_words()}")
         ok("could not open the display" in rep.text and "reached the start of evil.service (the app): yes" in rep.text, "and the app's own lines are in the section")
 
         # ---- the app started and was still running (the MX5 was switched off on its logo)
@@ -589,10 +611,50 @@ def test_probe_reports_the_previous_flex_starts_from_the_kept_journal():
         pj = os.path.join(w, "mnt", "az01-data", "hybrid", "system", "prev-journal")
         before = _tree_sum(pj)
         rep = D.Report(D.report_bytes(disk))
-        ok(rep.prev_words() == "previous Flex starts: 1 found, app started and was still running at the last line: Started evil.service - HeadRush app. | "
-           "Evil: waiting for the control surface", f"still running: {rep.prev_words()}")
+        ok(rep.prev_words() == "previous Flex starts: 1 found, app started, did not finish loading, end reason: none (the start never ended cleanly); last lines: "
+           "Started evil.service - HeadRush app. | Evil: waiting for the control surface", f"still running at the last line: {rep.prev_words()}")
         r2, disk2 = None, None
         ok(_tree_sum(pj) == before, "the kept journal is not changed by a read")
+
+        # ---- JP's MX5 with test16: the app logs tens of thousands of lines. "Starting" is the very
+        # first, the lines that matter sit in the middle, and one Qt line repeats hundreds of times.
+        noise = ("Evil[500]", "QCoreApplication::postEvent: Unexpected null receiver")
+        chatter = lambda n, tag: [("Evil[500]", f"{tag} chatter line {i}") for i in range(n)]
+        busy = ([starting, started] + chatter(300, "early") + [("Evil[500]", "Got versions: from json: 1.2.3 from device: 1.2.0"), ("Evil[500]", "Set for DFU update")]
+                + [noise] * 300 + chatter(300, "mid") + [("Evil[500]", "EvilGUI: _checkDFUUpdates() FW ver 1.2.0"), ("Evil[500]", "DFU Update is not required"),
+                                                           ("Evil[500]", "Finish App Load!")]
+                + chatter(600, "late") + [noise] * 50 + [("runevil[499]", "Close app requested, exitCode 3"), ("runevil[499]", "Requested reboot to loader")] + [noise] * 20)
+        w = os.path.join(work, "busy")
+        r, disk = _run_probe(w, prev=[(B1, _boot(evil=[dep])), (B2, _boot(evil=busy, kernel=[("kernel", "mmc1: error -110 whilst initialising"), ("kernel", "plain kernel warning")],
+                                                                        pid1=[("systemd[1]", "Failed to start something.service.")]))])
+        rep = D.Report(D.report_bytes(disk)); t = rep.text
+        ok(rep.results["prev_app"] == "started" and rep.results["prev_loaded"] == "yes" and rep.results["prev_end"] == "Requested reboot to loader",
+           f"the summary is taken from the whole start, not its tail: {rep.results.get('prev_app')} {rep.results.get('prev_loaded')} {rep.results.get('prev_end')}")
+        ok(rep.prev_words() == "previous Flex starts: 2 found, app started, finished loading, ended with: Requested reboot to loader", f"the line: {rep.prev_words()}")
+        sec = t[t.index(f"=== previous Flex start, boot {B2} ==="):t.index(f"=== previous Flex start, boot {B1} ===")]
+        ok("reached the start of evil.service (the app): yes" in sec, "the per-start line and the summary agree (same test)")
+        key = sec.split("--- key lines of the whole start")[1].split("--- evil.service and az01-hybrid-usb-guard.service")[0].splitlines()[1:]
+        want = ["Got versions: from json: 1.2.3 from device: 1.2.0", "Set for DFU update", "EvilGUI: _checkDFUUpdates() FW ver 1.2.0", "DFU Update is not required", "Finish App Load!",
+                "Close app requested, exitCode 3", "Requested reboot to loader", "mmc1: error -110 whilst initialising", "Failed to start something.service."]
+        ok(all(any(x in l for l in key) for x in want), f"the key lines are found wherever they are in the start: {[x for x in want if not any(x in l for l in key)]}")
+        ok(len(key) <= 120 and not any("chatter" in l or "plain kernel warning" in l for l in key), f"only key lines, at most 120: {len(key)}")
+        ok("QCoreApplication" not in t and "Unexpected null receiver" not in t, "the repeated Qt line is nowhere in the report")
+        tail = sec.split("--- evil.service and az01-hybrid-usb-guard.service (the last lines) ---")[1].split("--- az01-hybrid-data.service")[0]
+        ok(len(tail.strip().splitlines()) == 150 and "Requested reboot to loader" in tail and "late chatter line 599" in tail, "and the last lines are real lines, not the Qt one")
+        # the cap on key lines: the first occurrences are kept
+        many = [starting, started] + [("Evil[500]", f"error number {i}") for i in range(400)] + [("runevil[499]", "Requested Power Off")]
+        r, disk = _run_probe(os.path.join(work, "many"), prev=[(B1, _boot(evil=many))])
+        rep = D.Report(D.report_bytes(disk))
+        key = rep.text.split("--- key lines of the whole start")[1].split("--- evil.service and az01-hybrid-usb-guard.service")[0].splitlines()[1:]
+        ok(len(key) == 120 and "error number 0" in key[0] + key[1] + key[2] and not any("error number 399" in l for l in key), f"capped at 120, first occurrences first: {len(key)}")
+        ok(rep.prev_words() == "previous Flex starts: 1 found, app started, did not finish loading, ended with: Requested Power Off", f"another end reason: {rep.prev_words()}")
+        code0 = open(os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh")).read()
+        ok('PREV_KEY="Got versions|DFU|FW ver|Finish App Load|Requested|reboot|loader|exitCode|Close app requested|usb-guard|refusing|Failed|error"' in code0
+           and 'grep -E "$PREV_KEY" | head -n 120' in code0, "the key-line pattern is JP's, and the cap is 120")
+        ok(code0.index('PREV_NOISE="QCoreApplication::postEvent: Unexpected null receiver"') < code0.index('grep -v -F "$PREV_NOISE"')
+           and code0.count('grep -v -F "$PREV_NOISE"') >= 6, "the Qt line is dropped from every journal listing")
+        ok("tail -n 400" not in code0 and re.search(r'-u evil\.service -o cat --no-pager 2>/dev/null \| grep -v -F "\$PREV_NOISE" > "\$PROBE_PREV\.evil"', code0),
+           "the summary reads the whole start")
 
         # ---- a start whose journal says nothing about the app
         w = os.path.join(work, "d")
@@ -637,6 +699,14 @@ def test_previous_flex_starts_line_in_words():
     ok(words(prev_boots="3", prev_app="never", prev_reason="usb guard refused (612 MiB free)") ==
        "previous Flex starts: 3 found, app never started: usb guard refused (612 MiB free)", "JP's example")
     ok(words(prev_boots="3", prev_app="never", prev_reason="") == "previous Flex starts: 3 found, app never started", "no reason given")
+    ok(words(prev_boots="2", prev_app="started", prev_loaded="yes", prev_end="Requested reboot to loader", prev_last="x") ==
+       "previous Flex starts: 2 found, app started, finished loading, ended with: Requested reboot to loader", "started, loaded, and how it ended")
+    ok(words(prev_boots="2", prev_app="started", prev_loaded="no", prev_end="Requested reboot", prev_last="x") ==
+       "previous Flex starts: 2 found, app started, did not finish loading, ended with: Requested reboot", "started, not loaded")
+    ok(words(prev_boots="2", prev_app="started", prev_loaded="yes", prev_end="none", prev_last="a | b") ==
+       "previous Flex starts: 2 found, app started, finished loading, end reason: none (the start never ended cleanly); last lines: a | b", "no end reason: none, with the last lines")
+    ok("$(reboot)" not in words(prev_boots="2", prev_app="started", prev_loaded="yes", prev_end="$(reboot)", prev_last=""), "an end reason that is not one of runevil's three is not shown")
+    ok(D.PREV_ENDS == ("Requested reboot to loader", "Requested Power Off", "Requested reboot"), "runevil's three end reasons")
     ok(words(prev_boots="1", prev_app="exited", prev_last="a | b") == "previous Flex starts: 1 found, app started then exited: a | b", "exited, with the last lines")
     ok(words(prev_boots="1", prev_app="running", prev_last="") == "previous Flex starts: 1 found, app started and was still running at the last line", "still running")
     class Ui:
@@ -788,10 +858,27 @@ def test_report_parsing_pass_partial_garbage_and_timed_out():
 def test_only_one_new_usb_removable_disk_of_the_exact_size_and_label_qualifies():
     ok(D._qualifies(_disk()), "the report disk qualifies")
     ok(D._qualifies(_disk(volumes=[])), "also before the system has read its label (the header is checked on the read)")
-    for over, why in (({"usb": False}, "not on USB"), ({"removable": False}, "not removable"), ({"external": False}, "internal"),
-                      ({"size": D.REPORT_SIZE + 512}, "one sector too large"), ({"size": None}, "size unknown"), ({"size": "1048576"}, "size not a number"),
+    for over, why in (({"size": D.REPORT_SIZE + 512}, "one sector too large"), ({"size": None}, "size unknown"), ({"size": "1048576"}, "size not a number"),
                       ({"volumes": [{"label": "NO NAME", "mount": None, "dev": "x"}]}, "another label")):
         ok(not D._qualifies(_disk(**over)), f"refused: {why}")
+    # no label known yet: the flags decide, and each one that is missing refuses it, with the rule named
+    for over, why, rule in (({"usb": False}, "not on USB", "it is not reported as on USB"), ({"external": False}, "internal", "it is not reported as external"),
+                            ({"removable": False}, "not removable", "it is reported neither as removable nor as read-only, and has no MX5REPORT label (yet)")):
+        c = _disk(volumes=[], **over)
+        ok(not D._qualifies(c) and D._verdict(c) == (False, rule) and D.describe_disk(c).endswith("not the report disk: " + rule), f"no label yet, refused: {why}")
+    # the label decides: 1 MiB and MX5REPORT is the report disk even when the system reports no
+    # removable / read-only flag at all (a real Mac does not), or nothing useful about the bus
+    for over in ({"removable": False}, {"removable": False, "readonly": None}, {"removable": None, "readonly": False}, {"usb": False}, {"external": False},
+                 {"removable": False, "usb": False, "external": False}):
+        c = _disk(**over)
+        ok(D._qualifies(c) and D._verdict(c) == (True, "1 MiB and labelled MX5REPORT"), f"1 MiB and labelled MX5REPORT qualifies whatever the flags: {over}")
+    ok(not D._qualifies(_disk(size=2 * D.REPORT_SIZE)) and D._verdict(_disk(size=2 * D.REPORT_SIZE))[1] == "its size is not exactly 1 MiB", "but never another size")
+    d = D.describe_disk(_disk(removable=False, readonly=True))
+    ok(d == "USB disk, VID:PID 0763:5017, 1048576 bytes; external yes, usb yes, removable no, read-only yes, labels: MX5REPORT; taken as the report disk (1 MiB and labelled MX5REPORT)",
+       f"the log line has every flag and the rule: {d}")
+    d = D.describe_disk(_disk("/dev/disk4", size=32 * 10**9, removable=True, volumes=[{"label": "Some One's Stick", "mount": "/Volumes/x", "dev": "/dev/disk4s1"}]))
+    ok(d.endswith("external yes, usb yes, removable yes, read-only unknown, labels: other; not the report disk: its size is not exactly 1 MiB") and "Some One" not in d,
+       f"another disk's label is only \"other\": {d}")
 
     class Seq:
         def __init__(self, steps): self.steps, self.n = steps, 0
@@ -818,7 +905,7 @@ def test_only_one_new_usb_removable_disk_of_the_exact_size_and_label_qualifies()
         D.poll_for_report(Seq([[_disk("/dev/disk8"), _disk("/dev/disk9")]]), set(), deadline=5, now=now, sleep=sleep)
         ok(False, "two qualifying disks must not be accepted")
     except D.NoReport as e:
-        ok(e.waited >= 5, "two candidates: waits, then gives up without reading either")
+        ok(e.waited >= 5 and e.seen, "two candidates: waits, then gives up without reading either (and says the report disk was seen)")
     # nothing ever qualifies: NoReport with how long, and what came and went
     clock["t"] = 0.0; events = []; ticks = []
     try:
@@ -828,6 +915,23 @@ def test_only_one_new_usb_removable_disk_of_the_exact_size_and_label_qualifies()
         ok(isinstance(e, D.ReportUnreadable) and 300 <= e.waited <= 301 and len(ticks) >= 299, f"waited the whole deadline: {e.waited}")
         ok([(int(t), w) for t, w, _ in e.events] == [(1, "appeared"), (3, "disappeared")] and e.events == events,
            f"what appeared and disappeared: {e.events}")
+        ok(e.seen is False and "not the report disk: its size is not exactly 1 MiB" in e.events[0][2], "no disk that looks like the report disk was seen, and the log says why the one that came was not it")
+    # JP's Mac with test16: the 1 MiB disk appears with no flag and no label that this program
+    # accepts -> it is never taken, but the timeout knows the report disk WAS there
+    bare = _disk(removable=False, readonly=None, volumes=[])
+    clock["t"] = 0.0; events = []
+    try:
+        D.poll_for_report(Seq([[], [emmc, bare]]), set(), deadline=300, now=now, sleep=sleep, events=events)
+        ok(False, "must time out")
+    except D.NoReport as e:
+        ok(e.seen is True, "a 1 MiB disk appeared and was not taken: seen, not recognised")
+        ok(any("1048576 bytes" in d and "removable no, read-only unknown, labels: none; not the report disk: it is reported neither as removable nor as read-only" in d for _, _, d in events),
+           f"and the log has its flags and the rule that rejected it: {events}")
+    # the same disk, once its label arrives (the Mac mounted it): taken, and the change is logged
+    clock["t"] = 0.0; events = []
+    got = D.poll_for_report(Seq([[], [bare], [bare], [_disk(removable=False, readonly=None)]]), set(), deadline=300, now=now, sleep=sleep, events=events)
+    ok(got == "/dev/disk9" and [(int(t), w) for t, w, _ in events] == [(1, "appeared"), (3, "changed")] and "taken as the report disk (1 MiB and labelled MX5REPORT)" in events[-1][2],
+       f"the label arriving later is enough: {events}")
     ok(D.POLL_DEADLINE_S == 300.0, "the deadline is five minutes")
 
 
@@ -958,6 +1062,45 @@ def test_macos_disks():
         for bad in ("/dev/disk9; rm -rf /", "/dev/disk9s1", "disk9", "/dev/sda", ""):
             run = _Runner([])
             ok(D.MacDisks(gui=True, run=run).read_report_elevated(bad) == b"" and run.calls == [], f"an odd disk name is never run elevated: {bad!r}")
+
+        # ---- what a real Mac says (JP's MacBook Air, macOS 26, test16): the report disk has no
+        # partition table, so the volume IS the whole disk; Internal is false, the bus is USB, the
+        # media cannot be written, and NOT ONE of the Removable* keys is true.
+        real_info = {"BusProtocol": "USB", "Internal": False, "Ejectable": True, "Removable": False, "RemovableMedia": False, "RemovableMediaOrExternal": False,
+                     "Writable": False, "WritableMedia": False, "WritableVolume": False, "WholeDisk": True, "Size": 1048576, "TotalSize": 1048576,
+                     "DeviceIdentifier": "disk9", "DeviceNode": "/dev/disk9", "Content": "", "FilesystemName": "MS-DOS FAT12", "FilesystemType": "msdos",
+                     "MediaName": "HeadRush MX5", "VolumeName": "MX5REPORT", "MountPoint": vol}
+        def real_run(mounted=True, labelled=True, info=real_info):
+            whole = {"DeviceIdentifier": "disk9", "Size": 1048576, "Content": ""}
+            if labelled:
+                whole["VolumeName"] = "MX5REPORT"
+            if mounted:
+                whole["MountPoint"] = vol
+            return _Runner([(("diskutil", "list"), lambda a: plistlib.dumps({"WholeDisks": ["disk9"], "AllDisksAndPartitions": [whole]})),
+                            (("diskutil", "info"), lambda a: plistlib.dumps(info if a[-1].replace("/dev/", "") == "disk9" else {})),
+                            (("ioreg",), ioreg)])
+        run = real_run()
+        m = D.MacDisks(run=run)
+        c = m.candidates()[0]
+        ok(c["external"] and c["usb"] and c["readonly"] is True and c["removable"] is True, f"read-only media counts as removable on a Mac too: {c}")
+        ok(D._qualifies(c) and c["volumes"] == [{"label": "MX5REPORT", "mount": vol, "dev": "/dev/disk9"}], "the real shape qualifies, and its volume is the whole disk")
+        ok(D.poll_for_report(m, set(), deadline=5, now=lambda: 0.0, sleep=lambda s: None) == "/dev/disk9", "so the wait finds it")
+        ok(D.Report(D.report_bytes(m.read_report("/dev/disk9"))).state == "pass" and not any(a[0] in ("sudo", "osascript") for a in run.calls),
+           "and REPORT.TXT is read from where Finder mounted it, with no prompt")
+        d = D.describe_disk(c)
+        ok("external yes, usb yes, removable yes, read-only yes, labels: MX5REPORT; taken as the report disk" in d and "HeadRush" not in d and vol not in d, f"the log line: {d}")
+        # before the label is known: read-only alone is enough
+        c = D.MacDisks(run=real_run(mounted=False, labelled=False)).candidates()[0]
+        ok(c["volumes"] == [] and D._verdict(c) == (True, "1 MiB, external, on USB, removable or read-only, no label yet"), "read-only, no label yet: qualifies")
+        # each way of saying read-only, and none at all
+        for over, want in (({"Writable": False, "WritableMedia": True}, True), ({"Writable": True, "WritableMedia": False}, True), ({"Writable": True, "WritableMedia": True}, False)):
+            c = D.MacDisks(run=real_run(labelled=False, mounted=False, info=dict(real_info, **over))).candidates()[0]
+            ok(c["readonly"] is want and D._qualifies(c) is want, f"{over}: read-only {want}")
+        bare = {k: v for k, v in real_info.items() if k not in ("Writable", "WritableMedia", "WritableVolume")}
+        c = D.MacDisks(run=real_run(labelled=False, mounted=False, info=bare)).candidates()[0]
+        ok(c["readonly"] is False and not D._qualifies(c), "no read-only key at all and no label: not taken on flags alone ...")
+        c = D.MacDisks(run=real_run(info=bare)).candidates()[0]
+        ok(D._verdict(c) == (True, "1 MiB and labelled MX5REPORT"), "... but with the MX5REPORT label it is, whatever the flags")
         ok(D.MacDisks(run=_Runner([])).candidates() == [], "diskutil says nothing: no disks, no error")
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -1403,6 +1546,31 @@ def test_no_report_is_a_result_and_goes_straight_to_revert():
         # no disks at all during the wait
         rc, ev, text = f.run(["TEST", D.RESTORE_WORD, "FLASH"], report=None, deadline=0.0)
         ok(rc == 0 and "(no disk appeared or disappeared)" in f.log, "nothing appeared: the log says that")
+
+
+def test_report_disk_seen_but_not_recognised_does_not_blame_the_mx5():
+    """JP's Mac with test16: the report disk came, this program did not take it. The timeout must
+    then not say the MX5 failed to start; it says the disk was seen, and how to get REPORT.TXT."""
+    with _Flow() as f:
+        emmc = _disk("/dev/disk5", size=7818182656, volumes=[])
+        bare = _disk("/dev/disk7", removable=False, readonly=False, volumes=[])     # 1 MiB, but nothing this program accepts
+        rc, ev, text = f.run(["TEST", D.SAVE_WORD, D.RESTORE_WORD, "FLASH"], report=None, deadline=0.0, extra=[emmc, bare])
+        flat = " ".join(text.split())
+        ok(rc == 0, "the flow still ends with the original firmware back:\n" + text[-1500:])
+        ok("No report came back." in text and "The MX5 did put its report disk on USB, but this program didn't recognise it." in flat, "it says the disk was seen but not recognised")
+        ok("open the drive named MX5REPORT and copy the file REPORT.TXT from it" in flat, "and tells the user to copy REPORT.TXT from the MX5REPORT drive")
+        ok("kernel" not in text and "didn't start the Flex Prime system" not in flat and "hardware description" not in flat, "it does not blame the MX5's start-up")
+        ok("put the original firmware back" in text and "Your MX5 is not damaged" in text, "the next step is still to go back")
+        ok(_sequence(ev)[:5] == [("hello",), ("prompt", "exact", "TEST"), ("critical", True), ("critical", False), ("prompt", "word", (D.RESTORE_WORD, D.SAVE_WORD))],
+           f"no install is offered, Go back and Save are: {_sequence(ev)}")
+        ok(re.search(r"appeared: USB disk, VID:PID 0763:5017, 1048576 bytes; external yes, usb yes, removable no, read-only no, labels: none; "
+                     r"not the report disk: it is reported neither as removable nor as read-only", f.log), "the log has the disk's flags and the rule that rejected it:\n" + f.log[-700:])
+        ok("no report: a disk that looks like the report disk appeared but was not taken" in f.log and "/dev/disk7" not in f.log, "and says so in one line, without a disk name")
+        saved = open(f.saved_reports()[0], encoding="utf-8").read()
+        ok("Result: the report disk was SEEN BUT NOT RECOGNISED by this program." in saved and "copy the" in saved and "NO REPORT came back" not in saved
+           and "kernel" not in saved.split("=== the log of this run ===")[0], "the saved file says the same")
+    ok("kernel" not in " ".join(D.SEEN_NOT_RECOGNISED_LINES) and "REPORT.TXT" in " ".join(D.SEEN_NOT_RECOGNISED_LINES) and "MX5REPORT" in " ".join(D.SEEN_NOT_RECOGNISED_LINES),
+       "the words name the drive and the file")
 
 
 def test_stopping_after_the_check_was_written_says_to_revert():

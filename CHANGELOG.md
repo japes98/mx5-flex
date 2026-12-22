@@ -35,6 +35,32 @@ the toolkit — you do those steps yourself.
   free space is below the 756 MB that Flex Prime's first start needs (its 256 MB USB transfer
   image plus the 500 MB its own script keeps in reserve; below that the firmware's guard holds
   the app back and the MX5 stays on its logo).
+- **A Mac now recognises the hardware test's report disk.** A real Mac reports none of the
+  "removable" flags for it, so the app waited five minutes and said no report came back,
+  although Finder had mounted `MX5REPORT`. Read-only media now counts as removable on a Mac
+  (as on Windows and Linux), and on every system a new 1 MiB disk whose volume is labelled
+  `MX5REPORT` is the report disk whatever its flags. The log lists each new disk's flags
+  (external, usb, removable, read-only, labels; no names or serials) and the rule that accepted
+  or rejected it. If a disk that looks like the report disk appeared and was still not taken,
+  the app no longer blames the MX5's start-up: it says the report disk was seen but not
+  recognised, and to copy `REPORT.TXT` from the `MX5REPORT` drive.
+- **Flex Prime's journal no longer drops the app's start-up lines.** journald's rate limit
+  suppressed tens of thousands of lines from the app. The firmware's journald settings now have
+  no rate limit and sync every 5 seconds; the 32 MiB cap stays. (This changes the firmware's pin.)
+- Hardware test report, "previous Flex starts": a "key lines" part for each start, taken from
+  the whole start (versions, DFU, "Finish App Load", requests to reboot or power off, failures);
+  the repeated Qt line "QCoreApplication::postEvent: Unexpected null receiver" is left out; and
+  the summary is taken from the whole start too, with how it ended in the app's own words, for
+  example "app started, finished loading, ended with: Requested reboot to loader".
+- Hardware test report: the board revision leads with what the MX5's info screen shows,
+  "BRev. B" (`inmusic,az01-pcb-rev`), followed by what HeadRush's stock script reads
+  (`inmusic,az05-pcb-rev`).
+- The hardware test's USB names are its own: macOS's "Allow accessory to connect?" shows
+  "HeadRush MX5 hardware test report", and its two disks are "MX5 internal RO" and
+  "MX5 test report". The backup image keeps its names.
+- **Builds no longer fail on a computer set to another language** (issue #2: Portuguese). Every
+  system tool whose output is read (e2fsprogs, diskutil, lsblk, ioreg) runs with
+  `LC_ALL=C LANG=C`.
 - **The journal of the earlier Flex Prime starts is kept for the hardware test.** Flex Prime
   keeps a journal on the data partition, in its `/var` overlay, and the step that wipes the
   overlays when another image starts (`az01-hybrid-overlay-fresh`) used to delete it just before

@@ -24,6 +24,7 @@ Tools: debugfs, e2fsck, resize2fs (brew install e2fsprogs). Mac-native, non-root
 """
 from __future__ import annotations
 import os, glob, subprocess, shutil, stat, tempfile
+from . import hostos
 
 # ---- trim manifest: paths removed so the OS fits. Drums handled separately so
 # ---- that Styles/ is preserved (do NOT list the whole Drums dir here).
@@ -105,7 +106,7 @@ def _need(tool):
 def ext4_features(img: str) -> set:
     """The set of ext4 feature flags on an image (from dumpe2fs -h)."""
     _need("dumpe2fs")
-    p = subprocess.run(["dumpe2fs", "-h", img], capture_output=True, text=True)
+    p = subprocess.run(["dumpe2fs", "-h", img], capture_output=True, text=True, env=hostos.c_env())
     for line in p.stdout.splitlines():
         if line.lower().startswith("filesystem features:"):
             return set(line.split(":", 1)[1].split())
@@ -114,7 +115,7 @@ def ext4_features(img: str) -> set:
 def ext4_inode_size(img: str) -> int | None:
     """The inode size of an image (from dumpe2fs -h), or None if unreadable."""
     _need("dumpe2fs")
-    p = subprocess.run(["dumpe2fs", "-h", img], capture_output=True, text=True)
+    p = subprocess.run(["dumpe2fs", "-h", img], capture_output=True, text=True, env=hostos.c_env())
     for line in p.stdout.splitlines():
         if line.lower().startswith("inode size:"):
             try: return int(line.split(":", 1)[1].strip())
@@ -131,7 +132,7 @@ def projected_savings_mib():
 # ---------- metadata manifest (ownership/mode) from the source image ----------
 
 def _dbg(img, cmd):
-    p = subprocess.run(["debugfs","-R",cmd,img], capture_output=True, text=True)
+    p = subprocess.run(["debugfs","-R",cmd,img], capture_output=True, text=True, env=hostos.c_env())
     return p.stdout
 
 def capture_metadata(src_img: str) -> dict:
@@ -237,7 +238,7 @@ def debugfs_script(img: str, script: str, *, write: bool = False):
         with os.fdopen(fd, "wb") as f:
             f.write(script.encode("utf-8"))
         return subprocess.run(["debugfs"] + (["-w"] if write else []) + ["-f", path, img],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, env=hostos.c_env())
     finally:
         try: os.unlink(path)
         except OSError: pass
@@ -258,7 +259,7 @@ def _run_debugfs_script(img: str, lines: list):
 def _resize_min_blocks(img: str) -> int:
     """resize2fs -P: the minimum size (in this fs's block size) the image can
     shrink to."""
-    p = subprocess.run(["resize2fs", "-P", img], capture_output=True, text=True)
+    p = subprocess.run(["resize2fs", "-P", img], capture_output=True, text=True, env=hostos.c_env())
     for line in (p.stdout + p.stderr).splitlines():
         if "minimum size" in line.lower():
             return int(line.rsplit(":", 1)[1].strip().split()[0])
@@ -293,7 +294,7 @@ def trim_in_place(src_img: str, out_img: str, include_optional=False,
 
     # fsck #1: raw debugfs deletes leave bitmaps/link-counts to be reconciled;
     # "errors corrected" (rc 1) is expected and fine here. rc >= 2 is fatal.
-    r1 = subprocess.run(["e2fsck", "-fy", out_img], capture_output=True, text=True)
+    r1 = subprocess.run(["e2fsck", "-fy", out_img], capture_output=True, text=True, env=hostos.c_env())
     if r1.returncode >= 2:
         raise RuntimeError(f"e2fsck failed after trim (rc={r1.returncode}):\n{r1.stdout[-400:]}")
 
@@ -309,14 +310,14 @@ def trim_in_place(src_img: str, out_img: str, include_optional=False,
     min_blocks = _resize_min_blocks(out_img)
     forced = min_blocks > target_blocks_1k
     cmd = ["resize2fs"] + (["-f"] if forced else []) + [out_img, str(target_blocks_1k)]
-    rr = subprocess.run(cmd, capture_output=True, text=True)
+    rr = subprocess.run(cmd, capture_output=True, text=True, env=hostos.c_env())
     if rr.returncode != 0:
         raise RuntimeError(f"resize2fs to {target_blocks_1k} 1K-blocks "
                            f"({target_blocks_1k/1024:.1f} MiB) failed — the trimmed rootfs "
                            f"does not fit. Trim more or grow the slot.\n{rr.stdout}\n{rr.stderr}")
 
     # fsck #2: after resize the image MUST be clean on first pass (rc 0).
-    r2 = subprocess.run(["e2fsck", "-fy", out_img], capture_output=True, text=True)
+    r2 = subprocess.run(["e2fsck", "-fy", out_img], capture_output=True, text=True, env=hostos.c_env())
     if r2.returncode != 0:
         raise RuntimeError(f"e2fsck not clean after resize (rc={r2.returncode}) — refusing a "
                            f"forced resize that corrupted the fs:\n{r2.stdout[-400:]}")

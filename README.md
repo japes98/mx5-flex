@@ -278,7 +278,8 @@ computer opens by itself, so no password is needed. If no report comes back with
 five minutes, that is a result too: the MX5 didn't start the Flex Prime system far
 enough to report, which points at the start-up core (kernel) or the hardware
 description, not the app. The tool says so and takes you straight to restoring the
-original. In the desktop app this is the link **Install the hardware test** on the start
+original. If the report disk did appear but the tool didn't recognise it, it says
+that instead, and you can copy `REPORT.TXT` from the `MX5REPORT` drive yourself. In the desktop app this is the link **Install the hardware test** on the start
 screen, below Upgrade and Revert.
 
 ## Will it work on my MX5?

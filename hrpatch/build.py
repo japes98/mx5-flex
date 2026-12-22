@@ -17,6 +17,7 @@ rootfs plus ONLY the enumerated changes.
 """
 from __future__ import annotations
 import os, tempfile, lzma, hashlib, subprocess, shutil, time, json
+from . import hostos
 from . import ipath
 from . import installer, containers as C, slim, neutralize, recon, hybrid, stage1 as _stage1, backup
 from .tmpdirs import owned_work
@@ -64,7 +65,7 @@ class _TimerCtx:
 
 def _dbg_exists(img, path):
     out = subprocess.run(["debugfs", "-R", f'stat "{path}"', img],
-                         capture_output=True, text=True).stdout
+                         capture_output=True, text=True, env=hostos.c_env()).stdout
     return "File not found" not in out and out.strip() != ""
 
 def _inject_mx5_boot(slim_img, mx5_rootfs_img, work, report):
@@ -79,7 +80,7 @@ def _inject_mx5_boot(slim_img, mx5_rootfs_img, work, report):
         found = _dbg_exists(mx5_rootfs_img, src)
         if found:
             subprocess.run(["debugfs", "-R", f'dump "{src}" {slim.dq(tmp)}', mx5_rootfs_img],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=hostos.c_env())
             found = os.path.exists(tmp) and os.path.getsize(tmp) > 0
         if not found:
             if name == MX5_BOARD_OVERLAY:
@@ -108,7 +109,7 @@ def _dump_sha256(img, path, work):
     fd, tmp = tempfile.mkstemp(prefix="hrbootsha-", dir=work)
     os.close(fd)
     try:
-        subprocess.run(["debugfs", "-R", f'dump "{path}" {slim.dq(tmp)}', img], capture_output=True, text=True)
+        subprocess.run(["debugfs", "-R", f'dump "{path}" {slim.dq(tmp)}', img], capture_output=True, text=True, env=hostos.c_env())
         return hashlib.sha256(open(tmp, "rb").read()).hexdigest()
     finally:
         try: os.unlink(tmp)
@@ -229,7 +230,7 @@ def _build_base(flex_installer, mx5_installer, work, *, include_optional=False,
         with timer.step("ext4 feature parity (tune2fs)"):
             _stage1.match_stock_ext4_features(base_img, neutral)
     with timer.step("e2fsck base"):
-        rc = subprocess.run(["e2fsck", "-fy", base_img], capture_output=True, text=True).returncode
+        rc = subprocess.run(["e2fsck", "-fy", base_img], capture_output=True, text=True, env=hostos.c_env()).returncode
         if rc != 0:
             raise RuntimeError(f"e2fsck not clean after base edits (rc={rc})")
     # shared gates
@@ -270,7 +271,7 @@ def _finish_mode(base_img, out_img, ctx, mode, *, make_update_img=True, timer=No
         _stage1.apply_stage1(mode_img, data_mp, mode, ctx["flex_sha"], report,
                              swap_logo=swap_logo, logo_png=logo_png)
     with timer.step(f"e2fsck ({mode})"):
-        rc = subprocess.run(["e2fsck", "-fy", mode_img], capture_output=True, text=True).returncode
+        rc = subprocess.run(["e2fsck", "-fy", mode_img], capture_output=True, text=True, env=hostos.c_env()).returncode
         if rc != 0:
             raise RuntimeError(f"e2fsck not clean after Stage 1 {mode} edits (rc={rc})")
     with timer.step(f"assert gates ({mode})"):
@@ -391,7 +392,7 @@ def _hardlink_groups(img):
     ino_paths = collections.defaultdict(list)
     def walk(p):
         out = subprocess.run(["debugfs", "-R", f'ls -p "{p or "/"}"', img],
-                             capture_output=True, text=True).stdout
+                             capture_output=True, text=True, env=hostos.c_env()).stdout
         for line in out.splitlines():
             f = line.split("/")
             if len(f) < 7 or not f[1].isdigit() or f[1] == "0" or not f[5]:
@@ -450,7 +451,7 @@ def assert_stage1_matches_reference(candidate_rootfs_img, flex_installer, mx5_in
     shutil.copyfile(base_img, ref_rootfs)
     _stage1.apply_stage1(ref_rootfs, ctx.get("data_mp", "/data"), mode, ctx["flex_sha"], {},
                          swap_logo=swap_logo, logo_png=logo_png)
-    subprocess.run(["e2fsck", "-fy", ref_rootfs], capture_output=True, text=True)
+    subprocess.run(["e2fsck", "-fy", ref_rootfs], capture_output=True, text=True, env=hostos.c_env())
     _stage1.assert_stage1(ref_rootfs, mode, swap_logo=swap_logo, logo_png=logo_png)
 
     # 2b. the candidate's ext4 FEATURE SET must itself match stock exactly (v7.1.2 review finding 2):
@@ -502,7 +503,7 @@ def _assert_stage1_tree_matches(candidate_rootfs_img, ref_rootfs, flex_rootfs_im
         m = {}
         def walk(p):
             out = subprocess.run(["debugfs", "-R", f'ls -p "{p or "/"}"', img],
-                                 capture_output=True, text=True).stdout
+                                 capture_output=True, text=True, env=hostos.c_env()).stdout
             for line in out.splitlines():
                 f = line.split("/")
                 if len(f) < 7 or not f[1].isdigit() or f[1] == "0" or not f[5]:

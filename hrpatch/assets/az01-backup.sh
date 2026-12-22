@@ -211,6 +211,17 @@ setup_gadget() {
         PRODUCT='HeadRush MX5 (read-only backup, data quiesced)'
         INQ='HeadRushMX5 RO backup'       # vendor[8]="HeadRush", product[16]="MX5 RO backup"
     fi
+    # The names above are for someone making a backup. Another use of this gadget (the
+    # hardware test) shows them to a user who never asked for a backup: macOS puts the USB
+    # product string in its "Allow accessory to connect?" prompt, and the inquiry strings are
+    # the disks' names in Disk Utility. GUARDED: unset, nothing changes.
+    #   AZ01_GADGET_PRODUCT   the USB product string
+    #   AZ01_GADGET_CONFIG    the USB configuration's name
+    #   AZ01_GADGET_INQ       the internal storage's SCSI inquiry string (vendor[8]product[16])
+    #   AZ01_EXTRA_LUN_INQ    the same for the extra LUN (without it: the kernel's own name)
+    [ -n "${AZ01_GADGET_PRODUCT:-}" ] && PRODUCT="$AZ01_GADGET_PRODUCT"
+    [ -n "${AZ01_GADGET_INQ:-}" ] && INQ="$AZ01_GADGET_INQ"
+    CONFIG_NAME="${AZ01_GADGET_CONFIG:-ro-backup}"
     ( cd "$GDIR" || exit 1
       echo 0x0763 > idVendor 2>/dev/null
       echo 0x5017 > idProduct 2>/dev/null            # 0x5017: distinct from the stock 0x5016
@@ -219,7 +230,7 @@ setup_gadget() {
       echo 'HeadRush' > strings/0x409/manufacturer 2>/dev/null
       echo "$PRODUCT" > strings/0x409/product 2>/dev/null
       mkdir -p configs/c.1/strings/0x409
-      echo 'ro-backup' > configs/c.1/strings/0x409/configuration 2>/dev/null
+      echo "$CONFIG_NAME" > configs/c.1/strings/0x409/configuration 2>/dev/null
       echo 100 > configs/c.1/MaxPower 2>/dev/null
       mkdir -p functions/mass_storage.0
       echo 1 > functions/mass_storage.0/stall 2>/dev/null
@@ -237,6 +248,7 @@ setup_gadget() {
         fi
         # surface DATA_LIVE in the SCSI inquiry name of the main eMMC LUN (best-effort)
         [ "$ok" = "1" ] && [ "$dev" = "$EMMC_DEV" ] && echo "$INQ" > "$lun/inquiry_string" 2>/dev/null
+        [ "$ok" = "1" ] && [ -n "${AZ01_EXTRA_LUN_INQ:-}" ] && [ "$dev" = "${AZ01_EXTRA_LUN_FILE:-}" ] && echo "$AZ01_EXTRA_LUN_INQ" > "$lun/inquiry_string" 2>/dev/null
         if [ "$ok" != "1" ]; then
           if [ "$dev" = "$EMMC_DEV" ]; then
             log "FATAL: could not expose the internal eMMC $dev read-only"; exit 1

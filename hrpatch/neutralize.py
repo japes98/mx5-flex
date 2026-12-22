@@ -23,6 +23,7 @@ assert the rbin condition. All of it runs non-root via debugfs (brew e2fsprogs).
 """
 from __future__ import annotations
 import os, subprocess, tempfile
+from . import hostos
 from . import ipath
 from . import slim
 
@@ -96,7 +97,7 @@ def _strip_qml_sysex(img, report):
         return
     uid, gid, mode = meta[QML_ASSIGNMENT]
     cat = subprocess.run(["debugfs", "-R", f'cat "{QML_ASSIGNMENT}"', img],
-                         capture_output=True, text=True).stdout
+                         capture_output=True, text=True, env=hostos.c_env()).stdout
     lines = cat.splitlines(keepends=True)
     kept = [l for l in lines if DFU_SYSEX_MARK not in l]
     if len(kept) == len(lines):

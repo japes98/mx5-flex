@@ -10,6 +10,7 @@ revertible recon-rootfs step documented in docs/RECON.md.
 """
 from __future__ import annotations
 import subprocess, shutil, re, os, json, hashlib, time
+from . import hostos
 
 class FlashError(RuntimeError):
     """A flash was refused or a step failed. Carries the transcript gathered so far
@@ -385,7 +386,7 @@ def assert_backup_image_content(rootfs_img):
         fd, tmp = tempfile.mkstemp(prefix="hrflash-ck-"); os.close(fd)
         try:
             subprocess.run(["debugfs", "-R", f'dump "{dst}" {slim.dq(tmp)}', rootfs_img],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=hostos.c_env())
             try:
                 with open(tmp, "rb") as f:
                     got = f.read()
@@ -405,7 +406,7 @@ def assert_backup_image_content(rootfs_img):
                              f"is not the real backup image.")
     lrel, ltarget = BK.ADDED_SYMLINK
     out = subprocess.run(["debugfs", "-R", f'stat "{lrel}"', rootfs_img],
-                         capture_output=True, text=True).stdout
+                         capture_output=True, text=True, env=hostos.c_env()).stdout
     if "File not found" in out or "stat:" in out or not out.strip():
         raise FlashError(f"refusing to flash: the backup enable symlink {lrel} is missing — this "
                          f"is not a valid recon/backup rootfs.")
@@ -514,7 +515,7 @@ def _validate_rootfs_image(rootfs_img, reference_sha256, expected_size, run_e2fs
         if not shutil.which("e2fsck"):
             raise FlashError("e2fsck not found — install e2fsprogs so the image can be "
                              "integrity-checked before flashing (brew install e2fsprogs).")
-        r = subprocess.run(["e2fsck", "-fn", rootfs_img], capture_output=True, text=True)
+        r = subprocess.run(["e2fsck", "-fn", rootfs_img], capture_output=True, text=True, env=hostos.c_env())
         if r.returncode != 0:
             raise FlashError(f"refusing to flash: e2fsck is not clean (rc={r.returncode}) — the "
                              f"image filesystem is damaged:\n{(r.stdout or r.stderr)[-400:]}")

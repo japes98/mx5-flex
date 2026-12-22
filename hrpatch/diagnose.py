@@ -50,6 +50,14 @@ NO_REPORT_LINES = (
     "Your MX5 didn't start the Flex Prime system far enough to report: this points at the",
     "start-up core (kernel) or the hardware description, not the app.",
 )
+# ... but when a disk that looks like the report disk DID appear and this program didn't take it,
+# the MX5 is fine and the fault is here: say so, and say how to get the report by hand.
+SEEN_NOT_RECOGNISED_LINES = (
+    "The MX5 did put its report disk on USB, but this program didn't recognise it.",
+    "The test itself ran. On your computer, open the drive named MX5REPORT and copy the",
+    "file REPORT.TXT from it: that file is the report. Please share it together with",
+    "the saved report below, which says what this computer reported about the disk.",
+)
 BOARD_WORDS = {"az01": "az01 (original)", "az01b": "az01b (revised)"}      # board_name in the U-Boot environment
 EMMC_DT_NODE = "/dwmmc@ff0f0000"
 # What Flex Prime's first start needs free on the data drive, in MiB. Not measured on a device:
@@ -75,6 +83,7 @@ stderr stdin stdout vendor""".split())
 # neither "extra" when present nor "missing" when absent.
 OPTIONAL_ENV_KEYS = frozenset(("fastboot.partition-type:data", "fastboot.partition-type:rootfs"))
 ENV_KEY_RE = r"^[A-Za-z0-9_.:#+-]{1,64}$"              # names may hold '.', ':' and '#'
+PREV_ENDS = ("Requested reboot to loader", "Requested Power Off", "Requested reboot")    # runevil's own words
 PARTS = (("screen", "Screen"), ("graphics", "Graphics"), ("sound", "Sound"), ("controls", "Controls"))
 
 
@@ -85,9 +94,13 @@ class ReportUnreadable(Exception):
 class NoReport(ReportUnreadable):
     """No report disk appeared within the deadline. Carries how long we waited and what came and
     went on USB meanwhile (already free of names and serials: VID/PID and sizes only)."""
-    def __init__(self, waited, events=()):
+    def __init__(self, waited, events=(), seen=False):
         super().__init__("the diagnostic report disk didn't appear")
         self.waited, self.events = waited, list(events)
+        self.seen = bool(seen)          # a disk that looks like the report disk appeared but was not taken
+
+
+C_LOCALE_TOOLS = ("diskutil", "lsblk", "ioreg")
 
 
 def _run(argv, timeout=30, text=False):
@@ -96,6 +109,9 @@ def _run(argv, timeout=30, text=False):
     kw = {}
     if os.name == "nt":
         kw["creationflags"] = 0x08000000          # CREATE_NO_WINDOW
+    if str(argv[0]).replace("\\", "/").rsplit("/", 1)[-1] in C_LOCALE_TOOLS:   # their output is parsed: never translated
+        from . import hostos
+        kw["env"] = hostos.c_env()
     try:
         p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, **kw)
         out = p.stdout or b""
@@ -157,6 +173,7 @@ class MacDisks:
             if not p:
                 continue
             whole = parts.get(d, {})
+            readonly = (p.get("WritableMedia") is False) or (p.get("Writable") is False)
             vols = []
             for v in ([whole] if whole.get("VolumeName") or whole.get("MountPoint") else []) + list(whole.get("Partitions", []) or []):
                 vols.append({"label": v.get("VolumeName") or "", "mount": v.get("MountPoint") or None,
@@ -166,8 +183,12 @@ class MacDisks:
                 "size": p.get("Size") or p.get("TotalSize"),
                 "external": not p.get("Internal", True),
                 "usb": (p.get("BusProtocol") == "USB"),
+                # A real Mac reports NONE of the Removable* keys as true for the MX5's report disk;
+                # what it does say is that the media cannot be written. Read-only counts as
+                # removable media, as on Windows and Linux.
                 "removable": bool(p.get("RemovableMediaOrExternal") or p.get("Removable")
-                                  or p.get("RemovableMedia") or p.get("MediaRemovable")),
+                                  or p.get("RemovableMedia") or p.get("MediaRemovable") or readonly),
+                "readonly": readonly,
                 "vidpid": self.vidpid("/dev/" + d),
                 "volumes": vols,
             })
@@ -265,6 +286,7 @@ class LinuxDisks:
                 "external": True,                       # lsblk has no notion; TRAN=usb is the real tell
                 "usb": (d.get("tran") == "usb"),
                 "removable": bool(d.get("rm") in (1, "1", True) or d.get("ro") in (1, "1", True)),
+                "readonly": d.get("ro") in (1, "1", True),
                 "vidpid": self.vidpid("/dev/" + d.get("name", "")),
                 "volumes": vols,
             })
@@ -414,6 +436,7 @@ class WindowsDisks:
                 "external": external,
                 "usb": usb,
                 "removable": bool(external or d.get("readonly")),
+                "readonly": bool(d.get("readonly")),
                 "vidpid": (d.get("vidpid") or None),
                 "partitions": d.get("partitions") if isinstance(d.get("partitions"), int) else None,
                 "volumes": volumes,
@@ -563,22 +586,51 @@ def _default_disks(gui=False):
 
 
 # --------------------------------------------------------------------------- pure detection
-def _qualifies(c):
-    """A candidate disk is a possible report disk only if it is external, on USB, on removable/RO
-    media, and EXACTLY 1 MiB. Where the system already tells us the volume's label, it must be
-    MX5REPORT. (The header is checked later, on the single real read.)"""
-    if not (c.get("external") and c.get("usb") and c.get("removable") and c.get("size") == REPORT_SIZE):
-        return False
+def _verdict(c):
+    """(qualifies, the rule that decided) for a disk that is new since the flash. Two ways in:
+      - EXACTLY 1 MiB and a volume labelled MX5REPORT: that is the report disk, whatever the
+        system says (or fails to say) about external, removable or read-only;
+      - EXACTLY 1 MiB, external, on USB and on removable or read-only media, while the system
+        has not told us any label yet.
+    A 1 MiB disk whose volumes are labelled something else is not it. (The report's header is
+    checked later, on the single real read.)"""
+    if c.get("size") != REPORT_SIZE:
+        return False, "its size is not exactly 1 MiB"
     labels = [v.get("label") for v in (c.get("volumes") or []) if v.get("label")]
-    return not labels or REPORT_LABEL in labels
+    if REPORT_LABEL in labels:
+        return True, f"1 MiB and labelled {REPORT_LABEL}"
+    if labels:
+        return False, f"its volume label is not {REPORT_LABEL}"
+    for key, words in (("external", "it is not reported as external"), ("usb", "it is not reported as on USB"),
+                       ("removable", f"it is reported neither as removable nor as read-only, and has no {REPORT_LABEL} label (yet)")):
+        if not c.get(key):
+            return False, words
+    return True, "1 MiB, external, on USB, removable or read-only, no label yet"
+
+
+def _qualifies(c):
+    return _verdict(c)[0]
+
+
+def _looks_like_report(c):
+    """A new disk that should have been the report disk: 1 MiB, or labelled MX5REPORT."""
+    return c.get("size") == REPORT_SIZE or any(v.get("label") == REPORT_LABEL for v in (c.get("volumes") or []))
 
 
 def describe_disk(c):
-    """One disk for the log, with nothing that names a person or a device: VID:PID, size, bus."""
+    """One disk for the log, with nothing that names a person or a device: VID:PID, size, bus,
+    the flags the system reported, its volume labels (the report's own label, or "other"), and
+    whether it counts as the report disk and by which rule."""
     size = c.get("size")
     words = f"{size} bytes" if isinstance(size, int) else "size unknown"
+    def yn(key):
+        return "unknown" if c.get(key) is None else ("yes" if c.get(key) else "no")
+    labels = ", ".join(_label_words(v.get("label")) for v in (c.get("volumes") or [])) or "none"
+    ok, rule = _verdict(c)
     return (f"{'USB' if c.get('usb') else 'non-USB'} disk, VID:PID {c.get('vidpid') or 'unknown'}, {words}"
-            + (", read-only/removable" if c.get("removable") else ""))
+            + (", read-only/removable" if c.get("removable") else "")
+            + f"; external {yn('external')}, usb {yn('usb')}, removable {yn('removable')}, read-only {yn('readonly')}, labels: {labels}; "
+            + (f"taken as the report disk ({rule})" if ok else f"not the report disk: {rule}"))
 
 
 def poll_for_report(disks, before_ids, *, deadline, now=time.time, sleep=time.sleep, status=None, events=None):
@@ -589,6 +641,7 @@ def poll_for_report(disks, before_ids, *, deadline, now=time.time, sleep=time.sl
     before = set(before_ids)
     start = now()
     known = {}                       # id -> description, of the disks that are new since the flash
+    seen = False                     # did a disk that looks like the report disk show up at all?
     while True:
         cands = [c for c in disks.candidates() if c.get("id") not in before]
         here = {c.get("id"): describe_disk(c) for c in cands}
@@ -596,6 +649,8 @@ def poll_for_report(disks, before_ids, *, deadline, now=time.time, sleep=time.sl
             for i in here:
                 if i not in known:
                     events.append((now() - start, "appeared", here[i]))
+                elif known[i] != here[i]:               # e.g. its label arrived once it was mounted
+                    events.append((now() - start, "changed", here[i]))
             for i in known:
                 if i not in here:
                     events.append((now() - start, "disappeared", known[i]))
@@ -603,8 +658,11 @@ def poll_for_report(disks, before_ids, *, deadline, now=time.time, sleep=time.sl
         qualifying = [c["id"] for c in cands if _qualifies(c)]
         if len(qualifying) == 1:
             return qualifying[0]
+        seen = seen or any(_looks_like_report(c) for c in cands)
         if now() >= deadline:
-            raise NoReport(now() - start, events or [])
+            if events is not None and len(qualifying) > 1:
+                events.append((now() - start, "undecided", f"{len(qualifying)} new disks count as the report disk; exactly one must"))
+            raise NoReport(now() - start, events or [], seen=seen)
         if status:
             status()
         sleep(1.0)
@@ -649,6 +707,8 @@ class Report:
         self.usb_ready = r.get("usb_img") == "yes" and r.get("usb_flag") == "yes"
         # the board revision as HeadRush's own script words it: "AZ05<suffix> rev <rev>"
         self.pcb = r.get("pcb") if re.match(r"^AZ0[15][A-Za-z0-9._-]* rev [A-Za-z0-9._-]+$", r.get("pcb") or "") else None
+        bv = r.get("brev") or ""
+        self.brev = bv if re.match(r"^[A-Za-z0-9._-]{1,16}$", bv) and bv not in ("absent", "empty") else None
         self.hs200 = {"yes": True, "no": False}.get(r.get("emmc_hs200_1_8v"))
         self.emmc_timing = r.get("emmc_timing") or None
         self.failed_units = r.get("failed_units") or None
@@ -675,7 +735,15 @@ class Report:
         return BOARD_WORDS.get(self.board_name, f"{self.board_name} (unknown board)")
 
     def pcb_words(self):
-        return self.pcb or "AZ05 rev unknown"
+        """The board revision. Leads with what users see on the MX5's info screen and in the Flex
+        Prime app, "BRev. B" (inmusic,az01-pcb-rev), then what HeadRush's stock script reads
+        (inmusic,az05-pcb-rev). A report from before both were read has the second only."""
+        az05 = self.pcb or "AZ05 rev unknown"
+        if "brev" not in self.results:
+            return az05
+        if self.brev is None:
+            return f"BRev. not reported ({az05} from az05-pcb-rev)"
+        return f"BRev. {self.brev} ({az05} from az05-pcb-rev)"
 
     def env_keys_words(self):
         """"env keys: same as the tested unit", or which names are extra / missing, or unreadable."""
@@ -710,6 +778,13 @@ class Report:
         reason, last = clean(r.get("prev_reason")), clean(r.get("prev_last"))
         if app == "never":
             words = "app never started" + (f": {reason}" if reason else "")
+        elif app == "started":
+            # how the start ended, in the words of the app's own start script (runevil)
+            end = clean(r.get("prev_end"))
+            end = end if end in PREV_ENDS else ""
+            words = ("app started" + (", finished loading" if r.get("prev_loaded") == "yes" else ", did not finish loading")
+                     + (f", ended with: {end}" if end else ", end reason: none (the start never ended cleanly)")
+                     + (f"; last lines: {last}" if last and not end else ""))
         elif app == "exited":
             words = "app started then exited" + (f": {last}" if last else "")
         else:
@@ -910,15 +985,16 @@ def run(args):
         ui.say("  The report can take up to five minutes. Keep it plugged in.")
         if _popup_line(ui):
             ui.say(_popup_line(ui))
-        report = None
+        report, seen = None, False
         try:
             report = _collect_report(ui, logger, disks, before)
             _show_report(ui, report)
         except NoReport as e:
             _say_no_report(ui, logger, e)
+            seen = e.seen
         except ReportUnreadable as e:
             _say_unreadable(ui, logger, e)
-        return _offer_next(ui, logger, args, flex, mx5, report=report, checked=True)
+        return _offer_next(ui, logger, args, flex, mx5, report=report, checked=True, seen=seen)
     except (A.AppAbort, KeyboardInterrupt):
         if state["on_check_image"]:
             return _on_abort_after_flash(ui)
@@ -1011,8 +1087,15 @@ def _log_wait(logger, waited, events):
 def _say_no_report(ui, logger, e: NoReport):
     ui.say("")
     ui.say("  " + ui.red("No report came back.") + f" I waited {int(e.waited // 60)} minutes.")
-    for line in NO_REPORT_LINES:
+    for line in (SEEN_NOT_RECOGNISED_LINES if e.seen else NO_REPORT_LINES):
         ui.say("  " + line)
+    if e.seen:
+        logger.write("no report: a disk that looks like the report disk appeared but was not taken (see the disk changes above)")
+        ui.say("  Then use " + ui.t("\"save\"", "Save report to share") + " below.")
+        ui.say("")
+        ui.say("  After that, put the original firmware back. Your MX5 is not damaged:")
+        ui.say("  update mode (footswitches 1 and 2) still works.")
+        return
     ui.say("  That is a result too, and it is worth sharing: use " +
            ui.t("\"save\"", "Save report to share") + " below.")
     ui.say("")
@@ -1077,7 +1160,7 @@ def _and(words):
 INSTALL_WORD, RESTORE_WORD, SAVE_WORD = "Install Flex Prime", "Go back to the original firmware", "Save report to share"
 
 
-def _offer_next(ui, logger, args, flex, mx5, report=None, checked=False):
+def _offer_next(ui, logger, args, flex, mx5, report=None, checked=False, seen=False):
     """The end of the flow, always: install Flex Prime (only when every part passed), go back to
     the original firmware (always), or save the report to share. It never ends with the MX5 on
     the test system without saying how to leave it."""
@@ -1096,7 +1179,7 @@ def _offer_next(ui, logger, args, flex, mx5, report=None, checked=False):
             choice = ui.ask_word(f"  What next? [{'/'.join(accept)}] ", accept)
         if choice != "save":
             break
-        save_report(ui, logger, args, report)
+        save_report(ui, logger, args, report, seen=seen)
         saved = True
     if choice == "quit":
         ui.say("\n  Done. Your MX5 is on the temporary test system and can't be used as a pedal. Run")
@@ -1160,12 +1243,15 @@ def _report_dir(args):
     return desktop if os.path.isdir(desktop) else home
 
 
-def shareable_text(logger, report, log_text):
+def shareable_text(logger, report, log_text, seen=False):
     """The file "Save report to share" writes: a summary, the report and the log, ALL through the
     sanitizer (the log already was when it was written; it costs nothing to do it again)."""
     out = ["MX5-flex hardware test report", "=============================", ""]
     if report is None:
-        out += ["Result: NO REPORT came back from the MX5.", *NO_REPORT_LINES, ""]
+        if seen:
+            out += ["Result: the report disk was SEEN BUT NOT RECOGNISED by this program.", *SEEN_NOT_RECOGNISED_LINES, ""]
+        else:
+            out += ["Result: NO REPORT came back from the MX5.", *NO_REPORT_LINES, ""]
     else:
         out.append(f"Result: {report.state}")
         if report.state in ("pass", "partial"):
@@ -1183,7 +1269,7 @@ def shareable_text(logger, report, log_text):
     return logger.scrub("\n".join(out))
 
 
-def save_report(ui, logger, args, report):
+def save_report(ui, logger, args, report, seen=False):
     """Write the sanitized report plus the log of this run to one file, and say where it is."""
     try:
         logger._fh.flush()
@@ -1193,7 +1279,7 @@ def save_report(ui, logger, args, report):
         log_text = open(logger.path, encoding="utf-8", errors="replace").read()
     except OSError:
         log_text = "(the log could not be read)"
-    text = shareable_text(logger, report, log_text)
+    text = shareable_text(logger, report, log_text, seen=seen)
     path = os.path.join(_report_dir(args), f"MX5-flex hardware test report {time.strftime('%Y-%m-%d %H%M%S')}.txt")
     try:
         with open(path, "w", encoding="utf-8", newline="\n") as f:

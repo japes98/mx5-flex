@@ -24,6 +24,7 @@ Mac/Linux-native: pure stdlib + e2fsprogs. Works as a non-root user.
 """
 from __future__ import annotations
 import os, re, tempfile, lzma, hashlib, shutil, subprocess
+from . import hostos
 from . import ipath
 from . import installer, containers as C, slim, recon
 from .tmpdirs import owned_work
@@ -40,7 +41,7 @@ ADDED_SYMLINK = ("/etc/systemd/system/multi-user.target.wants/az01-backup.servic
 MAYBE_DIRS = ["/usr/local", "/usr/local/sbin"]   # created only if missing
 
 def _dbg(img, cmd):
-    return subprocess.run(["debugfs", "-R", cmd, img], capture_output=True, text=True).stdout
+    return subprocess.run(["debugfs", "-R", cmd, img], capture_output=True, text=True, env=hostos.c_env()).stdout
 
 def _exists(img, path):
     out = _dbg(img, f'stat "{path}"')
@@ -99,7 +100,7 @@ def _dump_bytes(img, path) -> bytes:
     """Raw contents of a regular file inside an ext4 image (via debugfs dump)."""
     fd, tmp = tempfile.mkstemp(prefix="hrwalk-"); os.close(fd)
     try:
-        subprocess.run(["debugfs", "-R", f'dump "{path}" {slim.dq(tmp)}', img], capture_output=True, text=True)
+        subprocess.run(["debugfs", "-R", f'dump "{path}" {slim.dq(tmp)}', img], capture_output=True, text=True, env=hostos.c_env())
         with open(tmp, "rb") as f:
             return f.read()
     finally:
@@ -111,7 +112,7 @@ def _dump_sha256(img, path):
     """SHA-256 of a regular file's contents inside an ext4 image (via debugfs dump)."""
     fd, tmp = tempfile.mkstemp(prefix="hrwalk-"); os.close(fd)
     try:
-        subprocess.run(["debugfs", "-R", f'dump "{path}" {slim.dq(tmp)}', img], capture_output=True, text=True)
+        subprocess.run(["debugfs", "-R", f'dump "{path}" {slim.dq(tmp)}', img], capture_output=True, text=True, env=hostos.c_env())
         h = hashlib.sha256()
         with open(tmp, "rb") as f:
             for c in iter(lambda: f.read(1 << 20), b""):
@@ -130,7 +131,7 @@ def _link_target(img, path):
     # redirected long symlink can't slip past the comparison (T-2).
     fd, tmp = tempfile.mkstemp(prefix="hrlink-"); os.close(fd)
     try:
-        subprocess.run(["debugfs", "-R", f'dump "{path}" {slim.dq(tmp)}', img], capture_output=True, text=True)
+        subprocess.run(["debugfs", "-R", f'dump "{path}" {slim.dq(tmp)}', img], capture_output=True, text=True, env=hostos.c_env())
         with open(tmp, "rb") as f:
             return "slow:" + f.read().decode("utf-8", "replace")
     except OSError:
@@ -210,7 +211,7 @@ def _walk_ext4_fast(img):
     root = os.path.join(work, "r"); os.makedirs(root)
     try:
         # 1. whole-tree content + symlinks, one process
-        subprocess.run(["debugfs", "-R", f"rdump / {slim.dq(root)}", img], capture_output=True, text=True)
+        subprocess.run(["debugfs", "-R", f"rdump / {slim.dq(root)}", img], capture_output=True, text=True, env=hostos.c_env())
         # the rdump tree gives the authoritative DIRECTORY list (dirs always extract)
         fs_dirs = ["/"]
         for dp, dns, _fn in os.walk(root):
@@ -441,7 +442,7 @@ def build_recon_backup(mx5_installer: str, out_img: str, work=None):
         raise RuntimeError("debugfs injection reported errors:\n" + "\n".join(bad[:20]))
 
     # 3. fail-closed fsck (features are unchanged from stock, so this must be clean)
-    r = subprocess.run(["e2fsck", "-fy", recon_img], capture_output=True, text=True)
+    r = subprocess.run(["e2fsck", "-fy", recon_img], capture_output=True, text=True, env=hostos.c_env())
     if r.returncode != 0:
         raise RuntimeError(f"e2fsck not clean (rc={r.returncode}):\n{r.stdout[-400:]}")
 

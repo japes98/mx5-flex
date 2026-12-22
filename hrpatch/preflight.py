@@ -14,6 +14,7 @@ Optional:
 """
 from __future__ import annotations
 import sys, os, re, shutil, subprocess, platform
+from . import hostos
 
 _VER_RE = re.compile(r"\b\d+\.\d+(?:\.\d+)?\b")
 
@@ -32,7 +33,7 @@ def _version(tool: str) -> str:
     first = ""
     for args in ((tool, "-V"), (tool, "--version"), (tool, "version")):
         try:
-            p = subprocess.run(args, capture_output=True, text=True, timeout=5)
+            p = subprocess.run(args, capture_output=True, text=True, timeout=5, env=hostos.c_env())
         except Exception:
             continue
         for line in (p.stdout + "\n" + p.stderr).splitlines():

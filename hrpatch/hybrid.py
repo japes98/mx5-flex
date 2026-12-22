@@ -24,6 +24,7 @@ Data-sharing facts (v5.6 hybrid review — the overlay-remap approach FAILED):
 """
 from __future__ import annotations
 import os, re, subprocess, tempfile
+from . import hostos
 from . import ipath
 from . import slim
 
@@ -49,11 +50,11 @@ _DEP_KEYS = ("Requires", "Requisite", "Wants", "BindsTo", "PartOf",
 # ---------------------------------------------------------------- debugfs helpers
 def _cat(img, path):
     return subprocess.run(["debugfs", "-R", f'cat "{path}"', img],
-                          capture_output=True, text=True).stdout
+                          capture_output=True, text=True, env=hostos.c_env()).stdout
 
 def _exists(img, path):
     out = subprocess.run(["debugfs", "-R", f'stat "{path}"', img],
-                         capture_output=True, text=True).stdout
+                         capture_output=True, text=True, env=hostos.c_env()).stdout
     return "File not found" not in out and out.strip() != ""
 
 def _write_file(img, path, text, mode=0o100644, uid=0, gid=0):
@@ -405,7 +406,7 @@ def assert_data_isolated(img: str, data_mp: str | None = None, data_unit_base: s
 
 def _readlink(img, path):
     out = subprocess.run(["debugfs", "-R", f'stat "{path}"', img],
-                         capture_output=True, text=True).stdout
+                         capture_output=True, text=True, env=hostos.c_env()).stdout
     m = re.search(r"Fast link dest:\s*\"([^\"]+)\"", out)
     if m:
         return m.group(1)

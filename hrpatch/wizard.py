@@ -9,6 +9,7 @@ Run:  python3 -m hrpatch wizard            # build + verify + guided flash
 """
 from __future__ import annotations
 import os, re, sys, shutil, subprocess
+from . import hostos
 from . import DISPLAY_NAME
 
 # Plain 7-bit ASCII, within 80 columns, so it renders in any terminal. Heavy,
@@ -142,9 +143,9 @@ def _disk_raw():
     """Raw disk listing text for this platform, or '' on failure."""
     try:
         if sys.platform == "darwin":
-            return subprocess.run(["diskutil", "list"], capture_output=True, text=True, timeout=10).stdout
+            return subprocess.run(["diskutil", "list"], capture_output=True, text=True, timeout=10, env=hostos.c_env()).stdout
         return subprocess.run(["lsblk", "-o", "NAME,SIZE,MODEL,TRAN"],
-                              capture_output=True, text=True, timeout=10).stdout
+                              capture_output=True, text=True, timeout=10, env=hostos.c_env()).stdout
     except Exception:
         return ""
 

@@ -20,6 +20,18 @@ IS_MAC = sys.platform == "darwin"
 FASTBOOT_BACKENDS = ("exe", "libusb")
 
 
+def c_env():
+    """The environment for a system tool whose OUTPUT WE PARSE (e2fsprogs, diskutil, lsblk,
+    ioreg): this process's own, with the messages' language fixed to the tools' built-in English.
+    On a computer set to another language resize2fs, e2fsck and the rest translate what they
+    print ("Estimated minimum size of the filesystem" becomes Portuguese), and a parser that
+    looks for the English words then finds nothing. Only for those tools: programs that handle
+    file NAMES by the locale (the 7-Zip console program) keep the user's own."""
+    env = dict(os.environ)
+    env.update(LC_ALL="C", LANG="C", LANGUAGE="C")
+    return env
+
+
 def tools_dir():
     """Directory of bundled tools (fastboot, e2fsprogs, libusb), or None for 'use the system's'."""
     d = os.environ.get("HRPATCH_TOOLS_DIR", "").strip()

@@ -25,12 +25,13 @@ checks its SHA-256 immediately before the write, as always.
 """
 from __future__ import annotations
 import hashlib, json, os, shutil, subprocess
+from . import hostos
 
 KNOWN_GOOD = {
     "live": {
         "size": 469762048,                         # 448 MiB
         "entries": 7952,                           # 7951 + /boot/rk3288-az01b.dtbo
-        "tree_sha256": "22aedc5a46a67bb6325a162031a4330c2f1c08d629633d41f097035ac35e1cef",
+        "tree_sha256": "074476aeaf73c4c6ae8461d026ebe74eaf1976761fd3f73a72274b2659b147a4",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
     # The TEST image of "Install Hardware Test" (stage1-diag-rootfs): the same base with the Flex
@@ -39,7 +40,7 @@ KNOWN_GOOD = {
     "diag": {
         "size": 469762048,                         # 448 MiB
         "entries": 7957,
-        "tree_sha256": "553e0751de8c0d649379e39fdd65212d95fae1ec3a2c5d4819b28c89d8a391f8",
+        "tree_sha256": "06b9adbb0c0f83cb5f713390bf22aa8100c7b7ecc743aab76c368696d7b095cf",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
 }
@@ -84,7 +85,7 @@ def check(img, mode):
         slim._ensure_tools_path()
         if not shutil.which("e2fsck"):
             return False, "e2fsck is not available"
-        r = subprocess.run(["e2fsck", "-fn", img], capture_output=True, text=True)
+        r = subprocess.run(["e2fsck", "-fn", img], capture_output=True, text=True, env=hostos.c_env())
         if r.returncode != 0:
             return False, f"e2fsck is not clean (rc={r.returncode})"
         stage1.assert_ext4_feature_parity(img)

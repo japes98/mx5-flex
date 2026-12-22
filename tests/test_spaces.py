@@ -14,7 +14,7 @@ Three checks, no MX5 and no HeadRush files needed:
   3. The existing suite (tests/test_roundtrip.py — the synthetic firmware builds and every gate)
      passes again from a copy of the toolkit that lives in a folder with spaces, with the temp
      folder in a folder with spaces too. That covers the toolkit's own files (assets), the
-     build/work folders and every temp file at once. Two tests of on-device scripts are left out
+     build/work folders and every temp file at once. Three tests of on-device scripts are left out
      (see DEVICE_SCRIPT_TESTS).
 
     python3 tests/test_spaces.py
@@ -114,11 +114,12 @@ def test_no_unquoted_local_path_in_engine():
     print(f"OK no_unquoted_local_path_in_engine: all {seen} debugfs dump/write/rdump commands use slim.dq")
 
 
-# Two tests in the suite hand the test's own temp paths to shell scripts that run ON THE MX5 (the
+# Three tests in the suite hand the test's own temp paths to shell scripts that run ON THE MX5 (the
 # backup gadget script takes a space-separated list of files; the other reads a mount table). On
 # the MX5 those paths are fixed and have no spaces, and the scripts are firmware content that must
-# not change, so these two are left out of the spaced run. Everything else must pass.
-DEVICE_SCRIPT_TESTS = ("test_stage0b_probe_cannot_block_disk", "test_az01_backup_data_unmounted")
+# not change, so these three are left out of the spaced run. Everything else must pass.
+DEVICE_SCRIPT_TESTS = ("test_stage0b_probe_cannot_block_disk", "test_az01_backup_data_unmounted",
+                       "test_gadget_names_for_the_hardware_test")
 
 _INNER = r"""
 import sys

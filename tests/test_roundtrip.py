@@ -507,6 +507,48 @@ def test_backup_gadget_readonly_and_ready():
     for d in (sb, udc, cfg): shutil.rmtree(d, ignore_errors=True)
     print("OK backup_gadget_ready: READY with read-only LUN on the internal eMMC")
 
+def test_gadget_names_for_the_hardware_test():
+    """The USB names a user SEES. Unset, the backup gadget keeps its own names; the hardware
+    test's drop-in sets a friendly USB product string (macOS shows it in "Allow accessory to
+    connect?") and names both disks, and nothing in them says "backup" or "DATA LIVE"."""
+    import re, shutil as _sh
+    from hrpatch import stage1
+    if not _sh.which("sh"):
+        print("SKIP gadget_names_for_the_hardware_test: no POSIX sh"); return
+    def names(cfg):
+        g = os.path.join(cfg, "usb_gadget", "az01backup")
+        rd = lambda *p: open(os.path.join(g, *p)).read().strip() if os.path.exists(os.path.join(g, *p)) else None
+        msd = os.path.join(g, "functions", "mass_storage.0")
+        luns = sorted(d for d in os.listdir(msd) if d.startswith("lun."))
+        return (rd("strings", "0x409", "product"), rd("strings", "0x409", "manufacturer"), rd("configs", "c.1", "strings", "0x409", "configuration"),
+                {rd("functions", "mass_storage.0", l, "file"): rd("functions", "mass_storage.0", l, "inquiry_string") for l in luns})
+    # the backup gadget, as before
+    sb, udc = _fake_sysblock(True), _fake_udc(True)
+    tok, cfg = _run_expose(sb, udc)
+    product, maker, config, luns = names(cfg)
+    assert tok.startswith("READY") and product == "HeadRush MX5 (read-only backup, data quiesced)" and maker == "HeadRush" and config == "ro-backup", (tok, product, config)
+    assert list(luns.values()) == ["HeadRushMX5 RO backup"], luns
+    shutil.rmtree(cfg, ignore_errors=True)
+    # the hardware test: exactly the environment its drop-in sets
+    drop = stage1._STAGE1_PROBE_DROPIN_BODY
+    env = dict(re.findall(r'(?m)^Environment="?(AZ01_[A-Z_]+)=([^"\n]*)"?$', drop))
+    assert set(env) == {"AZ01_EXTRA_LUN_FILE", "AZ01_FORCE_DATA_LIVE", "AZ01_GADGET_PRODUCT", "AZ01_GADGET_CONFIG", "AZ01_GADGET_INQ", "AZ01_EXTRA_LUN_INQ"}, env
+    assert all(('"' in l) == (" " in l.split("=", 2)[2]) for l in drop.splitlines() if l.startswith("Environment=")), "a value with spaces must be quoted for systemd"
+    lunfile = os.path.join(_scratch("lun-"), "probe.img"); open(lunfile, "wb").write(b"x" * 512)
+    setup = "\n".join(f"export {k}='{v}'" for k, v in dict(env, AZ01_EXTRA_LUN_FILE=lunfile).items())
+    tok, cfg = _run_expose(sb, udc, extra_setup=setup)
+    product, maker, config, luns = names(cfg)
+    assert tok.startswith("READY") and "luns=2" in tok, tok
+    assert product == "HeadRush MX5 hardware test report" == stage1.GADGET_PRODUCT and maker == "HeadRush" and config == "hardware test", (product, config)
+    assert luns == {"/dev/mmcblk0": "HeadRushMX5 internal RO", lunfile: "HeadRushMX5 test report"}, luns
+    for seen in [product, config] + list(luns.values()):
+        assert "backup" not in seen.lower() and "live" not in seen.lower() and "inconsistent" not in seen.lower(), seen
+    for inq in luns.values():                                  # SCSI INQUIRY: vendor[8] + product[16]
+        assert inq[:8] == "HeadRush" and 0 < len(inq[8:]) <= 16, inq
+    for d in (sb, udc, cfg, os.path.dirname(lunfile)): shutil.rmtree(d, ignore_errors=True)
+    print("OK gadget_names_for_the_hardware_test: the backup gadget keeps its names; the hardware test shows "
+          "'HeadRush MX5 hardware test report', 'MX5 internal RO' and 'MX5 test report'")
+
 def test_backup_gadget_boot_luns():
     """When mmcblkNboot0/boot1 exist, they are exposed as extra LUNs, each ro=1."""
     import shutil as _sh
@@ -2056,6 +2098,76 @@ def test_flash_backup_matches_stock():
         recon.KNOWN_STOCK_ROOTFS_SHA256.clear(); recon.KNOWN_STOCK_ROOTFS_SHA256.update(saved_pins)
         shutil.rmtree(work, ignore_errors=True)
 
+def test_parsed_tools_run_in_the_c_locale():
+    """Issue #2: on a Mac set to Portuguese the build failed, because resize2fs translated the
+    line the build reads. Every system tool whose output is parsed (e2fsprogs, diskutil, lsblk,
+    ioreg) must be started with LC_ALL=C LANG=C. Checked three ways: every such call in the
+    source passes that environment; a stand-in resize2fs that answers in Portuguese unless the
+    locale is C is understood; and the real tools are still found (PATH is kept)."""
+    import ast, glob, subprocess
+    from hrpatch import hostos, slim, diagnose
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    saved = {k: os.environ.get(k) for k in ("LC_ALL", "LANG", "LANGUAGE", "PATH")}
+    try:
+        os.environ.update(LC_ALL="pt_BR.UTF-8", LANG="pt_BR.UTF-8", LANGUAGE="pt_BR:pt")
+        env = hostos.c_env()
+        assert env["LC_ALL"] == "C" and env["LANG"] == "C" and env["LANGUAGE"] == "C" and env["PATH"] == os.environ["PATH"], env
+        assert os.environ["LC_ALL"] == "pt_BR.UTF-8", "this program's own environment must not change"
+
+        # 1. the source: no call of a parsed tool without it
+        tools = {"debugfs", "e2fsck", "dumpe2fs", "resize2fs", "tune2fs", "mke2fs", "diskutil", "lsblk", "ioreg"}
+        found, missing = 0, []
+        for path in sorted(glob.glob(os.path.join(root, "hrpatch", "*.py"))):
+            for n in ast.walk(ast.parse(open(path, encoding="utf-8").read())):
+                if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("run", "Popen", "check_output", "check_call", "call")
+                        and isinstance(n.func.value, ast.Name) and n.func.value.id == "subprocess" and n.args):
+                    continue
+                a = n.args[0]
+                while isinstance(a, ast.BinOp):
+                    a = a.left
+                if isinstance(a, ast.List) and a.elts and isinstance(a.elts[0], ast.Constant) and a.elts[0].value in tools:
+                    found += 1
+                    kw = [k for k in n.keywords if k.arg == "env"]
+                    if not (kw and isinstance(kw[0].value, ast.Call) and getattr(kw[0].value.func, "attr", "") == "c_env"):
+                        missing.append(f"{os.path.basename(path)}:{n.lineno} {a.elts[0].value}")
+        assert found >= 35 and not missing, f"{found} calls of parsed tools; without the C locale: {missing}"
+        assert set(diagnose.C_LOCALE_TOOLS) == {"diskutil", "lsblk", "ioreg"}
+
+        # 2. a resize2fs that speaks Portuguese unless told LC_ALL=C LANG=C
+        bindir = _scratch("hrtest-locale-")
+        fake = os.path.join(bindir, "resize2fs")
+        open(fake, "w").write('#!/bin/sh\nif [ "$LC_ALL" = C ] && [ "$LANG" = C ]; then\n'
+                              '  echo "Estimated minimum size of the filesystem: 387654"\nelse\n'
+                              '  echo "Tamanho mínimo estimado do sistema de arquivos: 387654"\nfi\n')
+        os.chmod(fake, 0o755)
+        if sys.platform.startswith("win"):
+            print("     (the stand-in resize2fs is a shell script: that part is not run on Windows)")
+        else:
+            os.environ["PATH"] = bindir + os.pathsep + saved["PATH"]
+            said = subprocess.run(["resize2fs", "-P", "x.img"], capture_output=True, text=True).stdout
+            assert "Tamanho" in said, "the stand-in must answer in Portuguese by default: " + said
+            assert slim._resize_min_blocks("x.img") == 387654, "resize2fs -P was not understood on a Portuguese system"
+            # and the disk tools of the hardware test get the same environment
+            seen = {}
+            real_run = subprocess.run
+            def spy(argv, **kw):
+                seen[os.path.basename(argv[0])] = kw.get("env")
+                raise OSError("not run in this test")
+            subprocess.run = spy
+            try:
+                for tool in ("diskutil", "lsblk", "ioreg", "powershell.exe", "osascript"):
+                    diagnose._run([tool, "x"])
+            finally:
+                subprocess.run = real_run
+            assert all(seen[t] and seen[t]["LC_ALL"] == "C" and seen[t]["LANG"] == "C" for t in ("diskutil", "lsblk", "ioreg")), seen
+            assert seen["powershell.exe"] is None and seen["osascript"] is None, "only the parsed tools: the system's own prompts keep the user's language"
+    finally:
+        for k, v in saved.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+    print(f"OK parsed_tools_run_in_the_c_locale: {found} calls of e2fsprogs/diskutil/lsblk pass LC_ALL=C LANG=C; "
+          "a Portuguese resize2fs is understood")
+
 def test_ensure_tools_path_finds_all_e2fsprogs():
     """_ensure_tools_path must prepend the e2fsprogs keg when ANY required tool is
     missing — not just mke2fs. Simulates Android platform-tools (which ships its own
@@ -2457,7 +2569,10 @@ def test_stage1_builder():
         assert stage1.STAGE1_PROBE_PATH not in lmeta, "live must NOT ship the probe"
         assert stage1.JOURNALD_DROPIN in lmeta
         jd = hybrid._cat(limg, stage1.JOURNALD_DROPIN)
-        assert "Storage=persistent" in jd and "SystemMaxUse=" in jd, jd
+        assert "Storage=persistent" in jd and "SystemMaxUse=32M" in jd, jd
+        # no rate limit (the app's start-up lines were being dropped), synced every 5 s, cap kept
+        assert "\nRateLimitIntervalSec=0\n" in jd and "\nRateLimitBurst=0\n" in jd and "\nSyncIntervalSec=5s\n" in jd, jd
+        assert jd.split("[Journal]\n", 1)[1].count("=") == 7 and stage1.JOURNALD_DROPIN not in meta, "the test image's journald is left as it is"
         assert "/var/log/journal" in lmeta
         # build-ids differ between modes (item 6: the freshener wipes on the diag->live change)
         assert stage1.build_id_for("diag", "f"*64) != stage1.build_id_for("live", "f"*64)
@@ -4107,6 +4222,7 @@ TESTS = [
     test_slim_trim_in_place_preserves_fidelity, test_slim_trim_rejects_oversize,
     test_slim_keeps_must_keep_content, test_stage1_logo_swap,
     test_backup_gadget_readonly_and_ready, test_backup_gadget_boot_luns,
+    test_gadget_names_for_the_hardware_test,
     test_backup_gadget_boot_lun_drop,
     test_backup_gadget_refuses_without_emmc_or_udc,
     test_backup_gadget_assert_rejects_writable_lun,
@@ -4122,6 +4238,7 @@ TESTS = [
     test_cli_v51_guards, test_flash_succeeded_unit, test_cli_stock_pin,
     test_flash_sidecar_content_gate, test_flash_backup_matches_stock,
     test_ensure_tools_path_finds_all_e2fsprogs,
+    test_parsed_tools_run_in_the_c_locale,
     # v7.6 front-end
     test_release_notes_notice, test_identify_installer_cases, test_windows_updater_detection,
     test_app_ui_prompts, test_app_wait_for_mx5, test_app_flash_timer_once,
