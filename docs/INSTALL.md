@@ -8,7 +8,7 @@ HeadRush MX5, and you can go back to the original firmware at any time.
 > [open an issue here](https://github.com/japes98/mx5-flex/issues) instead.
 > **MX5 only:** don't use it on a Gigboard, Pedalboard or any other HeadRush pedal.
 
-<!-- TODO screenshots: app-07 and app-08 are still to come. Before adding one,
+<!-- TODO screenshots: app-08 (Revert finished) is still to come. Before adding one,
      crop or blur anything personal (other files in Downloads, your user name in paths) and strip
      its metadata. -->
 
@@ -157,6 +157,10 @@ second copy it builds from scratch. This takes about 5 minutes. You don't need t
 
 <img src="images/app-05-building.png" alt="Building and checking" width="700">
 
+If you've built the firmware before, the app first checks the one it already has (a few
+seconds). If it's identical to the known-good firmware, it asks whether to **use** it or
+**rebuild**. Either is fine; **use** saves the build and the check.
+
 ### Step 4 of 4: install
 
 1. **Unplug USB** and **turn the MX5 off**.
@@ -171,7 +175,7 @@ The install takes about a minute. **Don't unplug or turn off the MX5 until the a
 finished.** During the write, the app won't let you stop or quit, so a stray click can't
 interrupt it.
 
-<!-- screenshot to come: images/app-07-finished.png (Finished) -->
+<img src="images/app-07-finished.png" alt="Finished" width="700">
 
 When it says **Finished!**, click **Finish**. Your MX5 restarts into Flex Prime.
 
