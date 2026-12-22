@@ -8,7 +8,7 @@ HeadRush MX5, and you can go back to the original firmware at any time.
 > [open an issue here](https://github.com/japes98/mx5-flex/issues) instead.
 > **MX5 only:** don't use it on a Gigboard, Pedalboard or any other HeadRush pedal.
 
-<!-- TODO screenshots: app-02 to app-08 are still placeholders. Before adding one,
+<!-- TODO screenshots: app-07 and app-08 are still to come. Before adding one,
      crop or blur anything personal (other files in Downloads, your user name in paths) and strip
      its metadata. -->
 
@@ -125,7 +125,7 @@ The app asks whether your MX5 shows 2.7. Check under **Global Settings → Info*
 does, click **Yes**. If it doesn't, click **No**, update the MX5 to 2.7 with HeadRush's own
 updater first, then come back.
 
-![Does your MX5 show 2.7?](images/app-02-firmware-27.png)
+<img src="images/app-02-firmware-27.png" alt="Does your MX5 show 2.7?" width="700">
 
 ### Step 1 of 4: your HeadRush updaters
 
@@ -133,7 +133,7 @@ Drag in one of the two updaters, or click **Choose file…** and pick it. Then d
 other one. Either order works. The app checks each one and shows its version:
 **MX5 2.7 – OK** and **Flex Prime 5.2.0 – OK**.
 
-![Both updaters checked](images/app-03-updaters.png)
+<img src="images/app-03-updaters.png" alt="Both updaters checked" width="700">
 
 If it says the file isn't a HeadRush updater, or the wrong version, check that you downloaded
 the two named above.
@@ -148,14 +148,14 @@ The install keeps your rigs, presets and other files. Still, we recommend a copy
   goes.
 - Or click **Skip** if you already have a copy.
 
-![Back up now, or skip?](images/app-04-backup.png)
+<img src="images/app-04-backup.png" alt="Back up now, or skip?" width="700">
 
 ### Step 3 of 4: building your firmware
 
 The app builds the firmware from the two updaters, then checks it, file by file, against a
 second copy it builds from scratch. This takes about 5 minutes. You don't need to do anything.
 
-![Building and checking](images/app-05-building.png)
+<img src="images/app-05-building.png" alt="Building and checking" width="700">
 
 ### Step 4 of 4: install
 
@@ -165,13 +165,13 @@ second copy it builds from scratch. This takes about 5 minutes. You don't need t
 3. **Plug USB** into your computer. The app says **Waiting for your MX5 … found.**
 4. Type **FLASH** and click **FLASH**. This is the only step that changes your MX5.
 
-![Type FLASH to install](images/app-06-flash.png)
+<img src="images/app-06-flash.png" alt="Type FLASH to install" width="700">
 
 The install takes about a minute. **Don't unplug or turn off the MX5 until the app says it's
 finished.** During the write, the app won't let you stop or quit, so a stray click can't
 interrupt it.
 
-![Finished](images/app-07-finished.png)
+<!-- screenshot to come: images/app-07-finished.png (Finished) -->
 
 When it says **Finished!**, click **Finish**. Your MX5 restarts into Flex Prime.
 
@@ -192,7 +192,7 @@ Open MX5-flex and click **Revert**. You only need the **MX5 2.7 Firmware Updater
    while you turn it on until you see the update screen, then USB in.
 3. Type **FLASH**. The restore takes under a minute.
 
-![Restore finished](images/app-08-revert-finished.png)
+<!-- screenshot to come: images/app-08-revert-finished.png (Restore finished) -->
 
 The MX5 restarts with the original HeadRush firmware. Your rigs, presets and saved content should
 be just as you left them. If anything is missing, copy it back from your backup with USB Transfer
