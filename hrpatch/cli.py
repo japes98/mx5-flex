@@ -142,10 +142,11 @@ def main(argv=None):
     if argv and argv[0] == "check-tools":
         from . import app as A
         return A.check_tools(list(argv[1:]))
-    if argv and argv[0] in ("install", "restore", "diagnose"):
+    if argv and argv[0] in ("install", "restore", "diagnose", "usb-test"):
         # the plain-language, one-command front-end (what `./mx5-flex` runs)
         from . import app as A
-        return {"install": A.install, "restore": A.restore, "diagnose": A.diagnose}[argv[0]](list(argv[1:]))
+        return {"install": A.install, "restore": A.restore, "diagnose": A.diagnose,
+                "usb-test": A.usb_test}[argv[0]](list(argv[1:]))
     if len(argv)>=2 and argv[0]=="inspect": return inspect(argv[1])
     if len(argv)>=3 and argv[0]=="unpack":  return unpack(argv[1], argv[2])
     if len(argv)>=4 and argv[0]=="build":

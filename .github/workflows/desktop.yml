@@ -256,9 +256,10 @@ jobs:
     env:
       PLATFORMS: "macos-arm64 macos-x64 windows-x64"      # every row of the build matrix
     steps:
+      - uses: actions/checkout@v4          # for the pinned known-good firmware (hrpatch/knowngood.py)
       - uses: actions/download-artifact@v4
         with: { pattern: "manifest-*", merge-multiple: true }
-      - name: File trees must be identical on every platform
+      - name: File trees must be identical on every platform, and be the pinned known-good firmware
         run: |
           python3 - <<'PY'
           import glob, json, os, sys
@@ -280,9 +281,19 @@ jobs:
                   for p in diff[:40]:
                       print("   ", json.dumps(p), "only in " + names[0] if p not in tree else
                             "only in " + other if p not in base else "differs")
+          # The app reuses a finished image WITHOUT building or gating when it matches the pins
+          # in hrpatch/knowngood.py. So the pins must be exactly what every platform built here.
+          sys.path.insert(0, ".")
+          from hrpatch import knowngood
+          pin = knowngood.KNOWN_GOOD["live"]
+          print("pinned:", json.dumps(pin, sort_keys=True))
+          for name, m in seen.items():
+              for k in sorted(pin):
+                  if m.get(k) != pin[k]:
+                      problems.append(f"{name} built {k} = {m.get(k)}, but hrpatch/knowngood.py pins {pin[k]}")
           if problems:
               sys.exit("COMPARE FAILED: " + "; ".join(problems))
-          print("COMPARE OK: all of", ", ".join(want), "built the same file tree")
+          print("COMPARE OK: all of", ", ".join(want), "built the same file tree, and it is the pinned known-good firmware")
           PY
 
   # The installers become downloads only here, after compare passed for all platforms.

@@ -131,6 +131,12 @@ Two things the engine does differently because of Windows (both tested on Linux 
   Linux keep the fast `rdump` walk; `HRFLEX_WALK=flat` forces the Windows one anywhere.
 The test fixtures follow the same rule on Windows (`HRTEST_FIXTURES=portable` forces it anywhere).
 
+Tested once on a real Windows PC (an old one, app from commit 8725589): installer, both Windows
+updaters, backup, build, gate and finding the MX5 worked; sending the firmware failed with
+`LIBUSB_ERROR_PIPE` before anything was written, and HeadRush's own updater fails on that PC too.
+The retry, the "nothing was written" message, the USB test and the reuse of a finished build were
+added after that and have only run against the simulated MX5.
+
 Not tested anywhere yet:
 - Revert through the app on a real MX5. (Read-only recon and one Upgrade through libusb have
   worked, on one Mac with one MX5.)

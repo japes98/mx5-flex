@@ -38,6 +38,42 @@ the toolkit — you do those steps yourself.
   now also starts libusb (`libusb_init` / `libusb_exit`, no device is touched), so a USB layer
   that cannot start stops at step 1 with libusb's own error, not after the build. The terminal
   tool finds libusb as before.
+- Desktop app (not released): **a failed USB transfer before the write says so, and is retried.**
+  First test on an old Windows PC: every small command worked, then sending the firmware failed
+  with libusb error -9 (`LIBUSB_ERROR_PIPE`) and the app said the MX5 "may have been changed",
+  although `flash:rootfs` had never been sent. (HeadRush's own updater fails on the same PC.) Now:
+  - The data goes only to the MX5's memory until `flash:<part>` is sent. A failure before that
+    is retried as a WHOLE download, up to 3 times (clear the halt, reset, or finish the abandoned
+    download with zeros; a partly sent download is never continued). `flash:<part>` is sent once
+    and never retried. The allow-list, the hash pins and the pre-write check are unchanged.
+  - If `flash:<part>` was never sent the app says "Nothing was written to your MX5. It will start
+    as before." and what to try; on Windows it names the USB 3.0 problem of some older computers
+    and a USB 2.0 hub. "May have been changed" is kept for a failure after `flash:<part>`.
+  - Stop and Quit are locked from the moment `flash:<part>` is sent, not while the firmware is
+    still being sent (libusb route; with Google's fastboot program the lock begins as before).
+  - The log says where it failed ("download failed in data chunk 1 of 448 (0 of 469762048 bytes
+    sent): USB write failed (libusb error -9, LIBUSB_ERROR_PIPE)"), the libusb version, USB speed,
+    the interface and both endpoints with their packet size, and libusb's own debug output for
+    the flash step. Never the serial number or the unlock code.
+  - No change to how a transfer that works is made: the same commands, the same 1 MiB pieces
+    (HeadRush's own Windows updater also sends 1 MiB per transfer, with libusb 1.0.24).
+- Desktop app (not released): **a USB test that needs no build** ("Run the USB test" on the start
+  screen, `hrpatch usb-test --json`). It reads the same values from the MX5 as an install, then
+  only sends 448 MiB of made-up data into the MX5's memory (as much as the real firmware, same
+  pieces, same retries) and reports the speed or the error. The allow-list gained exactly one
+  shape for it, `usb-test-download <bytes>`, which can only put `getvar:` and `download:` on the
+  wire: no unlock, no `flash:`, no `erase:`, no reboot. libusb route only.
+- Desktop app (not released): **a finished firmware is reused if it is identical to the known-good
+  one**, also after an app update. Before, any change to the code meant a new build and check
+  (50 minutes on an old PC). Now a finished image in the build folder is checked (size,
+  `e2fsck -fn`, ext4 features, every path with its type, mode, owner and content hash, and the
+  hardlink structure) against values pinned in `hrpatch/knowngood.py`; on an exact match the app
+  offers "Use it" and skips build and gate. Anything else builds and checks as before. CI fails
+  unless all three platforms build exactly the pinned firmware. The check took 6 seconds on the
+  full image on Linux (the gate: many minutes).
+- Desktop app (not released): the Windows installer no longer asks you to accept the GPL (using
+  the software needs no acceptance); LICENSE is still installed with the app. On Windows the
+  hints while waiting for the MX5 say "a USB port on the back of the computer, not a hub".
 - **Temp folders are removed again.** Each build and each check unpacked several hundred MB
   into the system temp folder and left it there (`hrs1gate-*`, `hrstock-*`, `hrstage1-*`,
   `hrmatch-*`, `hrbackup-*` and others), so a few runs could fill the disk. Every folder the

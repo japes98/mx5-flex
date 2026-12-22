@@ -15,7 +15,7 @@ Events written to stdout (one per line, always with "v": 1):
   {"event":"prompt","id":3,"kind":"word","text":"...","accept":["backup","skip"]}
   {"event":"prompt","id":4,"kind":"exact","text":"...","word":"FLASH"}
   {"event":"prompt","id":5,"kind":"path","text":"...","what":"installer"}
-  {"event":"critical","on":true}             the write to the MX5 has begun: never kill us now
+  {"event":"critical","on":true}             flash:<part> is being sent: never kill us now
   {"event":"log","text":"..."}               anything a lower layer print()ed
 
 Answers read from stdin (one per line):

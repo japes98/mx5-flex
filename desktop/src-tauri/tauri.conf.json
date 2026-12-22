@@ -38,9 +38,9 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "resources/": "./"
+      "resources/": "./",
+      "../../LICENSE": "LICENSE"
     },
-    "licenseFile": "../../LICENSE",
     "macOS": {
       "minimumSystemVersion": "11.0",
       "hardenedRuntime": true,

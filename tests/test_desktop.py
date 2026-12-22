@@ -188,29 +188,69 @@ class FakeMX5:
         self.cmds, self.replies, self.expect, self.data = [], [], 0, b""
         self.flashed, self.fail_flash, self.info = None, fail_flash, info
         self.fail_oem, self.fail_reboot, self.serial = fail_oem, fail_reboot, serial
+        # USB faults, for the download tests. stall = {n: times}: the n-th data write of a download
+        # (1-based, counted per download) fails `times` times with LIBUSB_ERROR_PIPE; "command" fails
+        # the download: command itself. stall_always: every data write fails. die_on_flash_reply:
+        # the link breaks after flash:<part> was received. reset_works: a reset puts the device
+        # back to waiting for a command (macOS, Linux); without it only finishing the download does.
+        self.stall, self.stall_always, self.die_on_flash_reply = {}, False, False
+        self.reset_works, self.n_data, self.halted, self.recover_calls = False, 0, False, []
+        self.downloads = 0
     def close(self):
         pass
+    def clear_halt(self):
+        self.recover_calls.append("clear_halt"); self.halted = False
+        return "clear_halt -> 0 (ok)"
+    def reset(self):
+        self.recover_calls.append("reset")
+        if self.reset_works:
+            self.expect, self.replies, self.halted = 0, [], False
+        return "reset_device -> 0 (ok)"
     def verbs(self):
         """What reached the device, as fastboot verbs (getvar / oem / download / flash / reboot)."""
         return [c.split(":")[0].split(" ")[0] for c in self.cmds]
+    def _pipe_error(self):
+        self.halted = True
+        return F.UsbError("USB write failed", -9, "LIBUSB_ERROR_PIPE")
     def write(self, data, timeout):
+        if self.halted:
+            raise self._pipe_error()
         if self.expect:
-            self.data += data                           # a bytearray: a whole image arrives in ~1 MB pieces
-            self.expect -= len(data)
+            is_filler = not any(data)                   # all zeros: a recovery, not counted as an image piece
+            if self.stall_always:                       # a port that cannot send data at all
+                raise self._pipe_error()
+            if not is_filler:
+                self.n_data += 1
+                if self.stall.get(self.n_data, 0) > 0:
+                    self.stall[self.n_data] = self.stall.get(self.n_data, 0) - 1
+                    raise self._pipe_error()
+            take = data[:self.expect]                   # what is left over is not part of this download
+            self.data += take                           # a bytearray: a whole image arrives in ~1 MB pieces
+            self.expect -= len(take)
             if self.expect == 0:
                 self.data = bytes(self.data)
                 self.replies.append(b"OKAY")
+                if len(data) > len(take):               # the rest arrives as (empty) commands
+                    self.cmds.append("<zeros>"); self.replies.append(b"FAILunrecognized command")
             return
+        if not any(data):
+            self.cmds.append("<zeros>"); self.replies.append(b"FAILunrecognized command"); return
         cmd = data.decode()
+        if cmd.startswith("download:") and self.stall.get("command", 0) > 0:
+            self.stall["command"] -= 1
+            raise self._pipe_error()
         self.cmds.append(cmd)
         if cmd.startswith("getvar:"):
             v = cmd[7:]
             self.replies.append(b"OKAY" + self.vars[v].encode() if v in self.vars else b"FAILVariable not implemented")
         elif cmd.startswith("download:"):
-            self.expect = int(cmd[9:], 16); self.data = bytearray()
+            self.expect = int(cmd[9:], 16); self.data = bytearray(); self.n_data = 0; self.downloads += 1
             self.replies.append(b"DATA" + cmd[9:].encode())
         elif cmd.startswith("flash:"):
-            if self.fail_flash:
+            if self.die_on_flash_reply:
+                self.flashed = (cmd[6:], "unknown: the link broke after flash was received")
+                self.halted = True
+            elif self.fail_flash:
                 self.replies.append(b"FAILwrite error")
             else:
                 self.flashed = (cmd[6:], self.data)
@@ -225,6 +265,8 @@ class FakeMX5:
         else:
             self.replies.append(b"FAILunrecognized command")
     def read(self, n, timeout):
+        if not self.replies:                            # a real device: nothing to read is a timeout
+            raise F.UsbError("USB read failed", -7, "LIBUSB_ERROR_TIMEOUT")
         return self.replies.pop(0)
 
 def _run(dev, *args):
@@ -300,6 +342,10 @@ class _FakeUsb:
     def close(self): pass
     def find(self): return list(_FakeUsb.plugged)
     def open(self, found): return found
+    def version(self): return "1.0.0.0 (simulated)"
+    def describe(self, found): return "device: simulated MX5"
+    def capture_debug(self): pass
+    def end_debug(self): pass
 
 def _small_ext4(path, blocks="2048"):
     import subprocess
@@ -1171,6 +1217,498 @@ def test_path_prompt_accepts_a_folder_only_for_installers():
     finally:
         sys.stdin = old_in
         shutil.rmtree(base, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- download: where it failed, retry, never-sent
+def _flash_file(dev, payload, work=None):
+    d = work or tempfile.mkdtemp()
+    p = os.path.join(d, "img.bin"); open(p, "wb").write(payload)
+    try:
+        del F.last_details[:]
+        return _run(dev, "flash", "rootfs", p)
+    finally:
+        if not work:
+            shutil.rmtree(d, ignore_errors=True)
+
+def test_download_failure_says_where_and_carries_libusbs_name():
+    payload = os.urandom(3 * F.CHUNK + 777)
+    dev = FakeMX5(); dev.stall_always = True
+    rc, out = _flash_file(dev, payload)
+    ok(rc == 1 and f"download failed in data chunk 1 of 4 (0 of {len(payload)} bytes sent): "
+       "USB write failed (libusb error -9, LIBUSB_ERROR_PIPE)" in out, "the chunk, the bytes and libusb's own name: " + out)
+    ok(F.never_sent("rootfs") in out and "flash" not in dev.verbs() and dev.flashed is None,
+       "flash:rootfs was never sent, and the output says so")
+    ok(dev.downloads == 1 and not R._flash_succeeded(rc, out) and R._never_sent("rootfs", out),
+       "with a device that cannot be brought back there is no second try, and recon reads it as never sent")
+    notes = "\n".join(F.last_details)
+    ok("download attempt 1 of 3 FAILED" in notes and "recover: clear_halt" in notes and "recover: reset_device" in notes
+       and "finishing the abandoned download with zeros" in notes, "every recovery step is in the details: " + notes)
+    dev = FakeMX5(); dev.stall = {"command": 3}
+    rc, out = _flash_file(dev, payload)
+    ok("download failed writing the 'download:' command: USB write failed (libusb error -9, LIBUSB_ERROR_PIPE)" in out
+       and F.never_sent("rootfs") in out, "a failure of the download: command itself is named as that: " + out)
+    dev = FakeMX5(); dev.stall = {3: 9}
+    rc, out = _flash_file(dev, payload)
+    ok(f"in data chunk 3 of 4 ({2 * F.CHUNK} of {len(payload)} bytes sent)" in out, "a later chunk: " + out)
+
+def test_failed_download_is_retried_whole_and_flash_is_sent_once():
+    payload = os.urandom(3 * F.CHUNK + 12345)
+    # the link fails once in the middle; the device keeps waiting for data (as on Windows, where a
+    # reset is only a pipe reset): the abandoned download is finished with zeros, then sent again
+    dev = FakeMX5(); dev.stall = {2: 1}
+    rc, out = _flash_file(dev, payload)
+    ok(rc == 0 and R._flash_succeeded(rc, out) and "(try 2 of 3)" in out, "second try succeeds: " + out)
+    ok(dev.flashed == ("rootfs", payload), "what was flashed is exactly the image, from its first byte, not a continued download")
+    ok(dev.verbs().count("flash") == 1 and dev.downloads == 2 and dev.verbs()[-1] == "flash",
+       f"two downloads, ONE flash, and flash is the last thing sent: {dev.verbs()}")
+    ok(F.never_sent("rootfs") not in out, "no never-sent line on success")
+    ok(dev.recover_calls[:2] == ["clear_halt", "reset"], f"clear the halt, then reset, then the zeros: {dev.recover_calls}")
+    # where a reset really re-enumerates the device (macOS, Linux), that is enough: no zeros
+    dev = FakeMX5(); dev.stall = {2: 1}; dev.reset_works = True
+    rc, out = _flash_file(dev, payload)
+    ok(rc == 0 and dev.flashed == ("rootfs", payload) and "<zeros>" not in dev.cmds, "reset alone: " + out)
+    # three failed tries: give up, nothing sent
+    dev = FakeMX5(); dev.stall = {1: 1, 2: 1, 3: 1}
+    dev2 = FakeMX5(); dev2.stall = {1: 1}; dev2.reset_works = True
+    for d, want_downloads in ((dev2, 2),):
+        rc, out = _flash_file(d, payload)
+        ok(rc == 0 and d.downloads == want_downloads, "one failure, one retry")
+    class Thrice(FakeMX5):
+        def write(self, data, timeout):
+            if self.expect and any(data[:64]) and self.downloads <= 3 and self.n_data == 0 and not self.halted:
+                self.n_data += 1; raise self._pipe_error()
+            return FakeMX5.write(self, data, timeout)
+    dev = Thrice(); dev.reset_works = True
+    rc, out = _flash_file(dev, payload)
+    ok(rc == 1 and dev.downloads == F.DOWNLOAD_ATTEMPTS == 3 and "flash" not in dev.verbs() and F.never_sent("rootfs") in out,
+       f"three whole tries, then stop with nothing written: {dev.downloads} downloads; {out}")
+    # the device itself refusing the download is an answer, not a link fault: no retry
+    class Refuses(FakeMX5):
+        def write(self, data, timeout):
+            if not self.expect and data.startswith(b"download:"):
+                self.cmds.append(data.decode()); self.downloads += 1; self.replies.append(b"FAILnot allowed"); return
+            return FakeMX5.write(self, data, timeout)
+    dev = Refuses()
+    rc, out = _flash_file(dev, payload)
+    ok(rc == 1 and dev.downloads == 1 and "remote: 'not allowed'" in out and F.never_sent("rootfs") in out, "a FAIL from the device: " + out)
+
+def test_flash_is_never_retried_and_never_called_unwritten_once_sent():
+    payload = os.urandom(F.CHUNK + 5)
+    dev = FakeMX5(); dev.die_on_flash_reply = True
+    began = []
+    saved = F.on_write_begins
+    F.on_write_begins = lambda: began.append(list(dev.verbs()))
+    try:
+        rc, out = _flash_file(dev, payload)
+    finally:
+        F.on_write_begins = saved
+    ok(rc == 1 and "Writing 'rootfs' FAILED (USB read failed (libusb error -7, LIBUSB_ERROR_TIMEOUT))" in out, "the failure is on the Writing line: " + out)
+    ok(F.never_sent("rootfs") not in out and not R._never_sent("rootfs", out), "and nothing claims it was never sent")
+    ok(dev.verbs().count("flash") == 1 and dev.downloads == 1, "flash was sent once and not again; no new download either")
+    ok(began == [["getvar", "download"]], f"the front-end was told the write begins after the download and before flash: {began}")
+    dev = FakeMX5(fail_flash=True)
+    rc, out = _flash_file(dev, payload)
+    ok(rc == 1 and "Writing 'rootfs' FAILED (remote: 'write error')" in out and F.never_sent("rootfs") not in out
+       and dev.verbs().count("flash") == 1, "a FAIL reply to flash: not retried, not called unwritten")
+    # if the front-end cannot be told, flash is not sent at all
+    dev = FakeMX5()
+    def boom(): raise RuntimeError("no lock")
+    F.on_write_begins = boom
+    try:
+        rc, out = _flash_file(dev, payload)
+    finally:
+        F.on_write_begins = saved
+    ok(rc == 1 and "flash" not in dev.verbs() and F.never_sent("rootfs") in out, "no lock, no write: " + out)
+
+def test_successful_flash_puts_the_same_bytes_on_the_wire_as_before():
+    """The path that works today (macOS) must not change: the same commands in the same order and
+    the image in the same 1 MiB pieces, each passed with the caller's timeout."""
+    payload = os.urandom(2 * F.CHUNK + 99)
+    seen = []
+    class Spy(FakeMX5):
+        def write(self, data, timeout):
+            seen.append((len(data), timeout, bytes(data[:9])))
+            return FakeMX5.write(self, data, timeout)
+    dev = Spy()
+    rc, out = _flash_file(dev, payload)
+    ok(rc == 0 and dev.flashed == ("rootfs", payload), out)
+    ok(dev.cmds == ["getvar:max-download-size", f"download:{len(payload):08x}", "flash:rootfs"], f"commands: {dev.cmds}")
+    ok([n for n, _t, _h in seen] == [24, 17, F.CHUNK, F.CHUNK, 99, 12] and {t for _n, t, _h in seen} == {5},
+       f"sizes and timeouts of every write: {[(n, t) for n, t, _ in seen]}")
+    ok(F.CHUNK == 1024 * 1024, "1 MiB pieces, as HeadRush's own updater sends")
+
+# --------------------------------------------------------------------------- the USB test: download only
+def test_usb_test_can_only_send_getvar_and_download():
+    import ast, inspect, subprocess
+    # 1. the allow-list: exactly this one new shape
+    for good in (("usb-test-download", "1"), ("usb-test-download", str(R.USB_TEST_BYTES)), ("usb-test-download", str(R.CONFIRMED_ROOTFS_SLOT_BYTES))):
+        R._assert_safe_fastboot(good); ok(True, f"allowed: {good}")
+    for bad in (("usb-test-download",), ("usb-test-download", "0"), ("usb-test-download", str(R.CONFIRMED_ROOTFS_SLOT_BYTES + 1)),
+                ("usb-test-download", "12x"), ("usb-test-download", "-5"), ("usb-test-download", "١٢"), ("usb-test-download", 5),
+                ("usb-test-download", "5", "rootfs"), ("usb-test-download", "5", "flash"), ("usb-test", "5"),
+                ("stage", "x.img"), ("erase", "rootfs"), ("flash", "uboot", "x"), ("reboot", "bootloader"), ("oem", "unlock")):
+        try:
+            R._assert_safe_fastboot(bad); ok(False, f"{bad} should be refused")
+        except RuntimeError:
+            ok(True, "refused")
+    from hrpatch import knowngood as KG
+    ok(R.USB_TEST_BYTES == 448 * 1024 * 1024 == KG.KNOWN_GOOD["live"]["size"], "the test sends exactly as much as the real image")
+    # 2. it is never handed to the fastboot program
+    old = dict(os.environ); calls = []
+    real_run = subprocess.run
+    subprocess.run = lambda *a, **k: calls.append(a) or (_ for _ in ()).throw(AssertionError("fastboot program started"))
+    try:
+        os.environ["HRPATCH_FASTBOOT"] = "exe"
+        rc, out = R._fb_run("usb-test-download", "4096")
+        ok(rc != 0 and calls == [] and "libusb" in out, "with the fastboot program selected the test is refused, nothing runs: " + out)
+        try:
+            R.usb_test(); ok(False, "usb_test must refuse without libusb")
+        except R.FlashError as e:
+            ok(e.nothing_written and calls == [], "and recon.usb_test stops before anything")
+    finally:
+        subprocess.run = real_run; os.environ.clear(); os.environ.update(old)
+    # 3. the session of the test cannot put anything else on the wire
+    dev = FakeMX5()
+    s = F.DownloadOnlySession(dev)
+    for cmd in ("flash:rootfs", "erase:rootfs", "reboot", "reboot-bootloader", "oem x", "boot", "continue", "set_active:a", "upload"):
+        try:
+            s.simple(cmd, 5); ok(False, f"{cmd} went out")
+        except F.TransportError:
+            ok(True, "refused")
+    ok(dev.cmds == [], "none of them reached the device")
+    # 4. whatever happens during the test, the device only ever sees getvar and download (and
+    #    zeros while a failed download is finished); never flash, erase, oem or reboot
+    size = 2 * F.CHUNK + 4096
+    def faults(d, kind):
+        if kind == "stall once": d.stall = {2: 1}
+        if kind == "stall once, reset works": d.stall = {1: 1}; d.reset_works = True
+        if kind == "always": d.stall_always = True
+        if kind == "command": d.stall = {"command": 1}; d.reset_works = True
+        return d
+    for kind in ("clean", "stall once", "stall once, reset works", "always", "command"):
+        with _LibusbRoute():
+            dev = faults(FakeMX5(), kind); _FakeUsb.plugged = [dev]
+            try:
+                tr = R.usb_test(size=size); failed = None
+            except R.FlashError as e:
+                tr, failed = e.transcript, e
+            ok(set(dev.verbs()) <= {"getvar", "download", "<zeros>"}, f"{kind}: only getvar and download reached the device: {sorted(set(dev.verbs()))}")
+            ok(dev.flashed is None and not any(c.startswith(("flash", "erase", "oem", "reboot")) for c in dev.cmds), f"{kind}: nothing written, no unlock, no restart")
+            ok((failed is None) == (kind != "always"), f"{kind}: {'fails' if kind == 'always' else 'succeeds'}: {failed}")
+            if failed is None:
+                last = [o for l, o in tr if not l.endswith("USB details")][-1]
+                ok("usb-test:" in last and "MB/s" in last and "(download only: no write command was sent)" in last, f"{kind}: speed reported: {last}")
+                ok(dev.data[:17] == b"MX5-FLEX USB TEST" and len(dev.data) == size, f"{kind}: made-up pattern data of the asked size")
+            else:
+                ok(failed.nothing_written and any("LIBUSB_ERROR_PIPE" in o for _l, o in tr), "the error is in the transcript in full")
+            ok(any(l.endswith("USB details") and "device: simulated MX5" in o for l, o in tr), f"{kind}: the USB details are in the transcript")
+    # an MX5 that is not an MX5, or that cannot take the size: nothing is sent at all
+    with _LibusbRoute():
+        dev = FakeMX5(bootloader="0.3"); _FakeUsb.plugged = [dev]
+        try:
+            R.usb_test(size=size); ok(False, "wrong bootloader accepted")
+        except R.FlashError:
+            ok("download" not in dev.verbs(), "wrong bootloader: no download")
+        dev = FakeMX5(max_download=4096); _FakeUsb.plugged = [dev]
+        try:
+            R.usb_test(size=size); ok(False, "too large accepted")
+        except R.FlashError:
+            ok("download" not in dev.verbs(), "larger than max-download-size: no download")
+    # 5. statically: recon.usb_test only ever issues getvar and the test verb; the test flow of the
+    #    app calls nothing of recon but usb_test (no flash_rootfs, no unlock)
+    tree = ast.parse(inspect.getsource(R.usb_test))
+    verbs = []
+    called = [getattr(n.func, "id", getattr(n.func, "attr", "")) for n in ast.walk(tree) if isinstance(n, ast.Call)]
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "step":
+            verbs.append(ast.unparse(n.args[1]))
+    ok(not set(called) & {"flash_rootfs", "load_oem_unlock", "register_known_oem_unlock", "_fb"}, f"no flash or unlock call in usb_test: {sorted(set(called))}")
+    ok(sorted(set(verbs)) == ["'getvar'", "USB_TEST_VERB"], f"usb_test issues only: {verbs}")
+    src = inspect.getsource(A.usb_test)
+    used = sorted(set(n.attr for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Attribute) and getattr(n.value, "id", "") == "R"))
+    ok(used == ["FlashError", "usb_test"], f"the app's USB test uses only this of recon: {used}")
+    ok("_load_unlock" not in src and "_flash_with_timer" not in src, "and neither the unlock read nor the flash")
+
+def test_usb_test_flow_in_the_app_and_from_the_command_line():
+    from hrpatch import cli
+    saved_bytes = R.USB_TEST_BYTES
+    saved_default = R.usb_test.__defaults__
+    R.usb_test.__defaults__ = (None, 2 * F.CHUNK + 4096, "0.4")          # a small one: the flow is the same
+    try:
+        with _LibusbRoute() as work:
+            dev = FakeMX5(); _FakeUsb.plugged = [dev]
+            out = io.StringIO(); sys.stdin = io.StringIO(""); sys.stdout = out
+            try:
+                rc = cli.main(["usb-test", "--json", "--build-dir", work])
+            finally:
+                sys.stdout = sys.__stdout__
+            ev = [json.loads(l) for l in out.getvalue().splitlines() if l.strip()]
+            text = "\n".join(e.get("text", "") for e in ev)
+            ok(rc == 0 and "The USB connection works" in text and "MB/s" in text, "`hrpatch usb-test --json` reports the speed:\n" + text[-900:])
+            ok("Nothing was written to your MX5." in text and "it starts as before" in text, "and says nothing was written")
+            ok(not any(e.get("event") == "prompt" for e in ev) and not any(e.get("event") == "critical" for e in ev),
+               "it asks nothing (no FLASH word) and never locks Stop")
+            ok(set(dev.verbs()) == {"getvar", "download"} and _terminal_words_in(ev) == [], f"device saw {sorted(set(dev.verbs()))}")
+            ok(_TEST_UNLOCK.decode() not in json.dumps(ev), "no unlock anywhere")
+            # a link that fails once: says so, and that the port is not reliable
+            dev = FakeMX5(); dev.stall = {1: 1}; dev.reset_works = True; _FakeUsb.plugged = [dev]
+            rc, ev = _run_app_flow(A.usb_test, ["--build-dir", work], [])
+            text = "\n".join(e.get("text", "") for e in ev)
+            ok(rc == 0 and "download attempt 1 of 3 FAILED" in text and "LIBUSB_ERROR_PIPE" in text and "It needed 2 tries" in text,
+               "a retry is shown with its error:\n" + text[-900:])
+            # a link that never works: the error in full, nothing written, what to try
+            for windows in (False, True):
+                dev = FakeMX5(); dev.stall_always = True; _FakeUsb.plugged = [dev]
+                saved_win = H.IS_WINDOWS; H.IS_WINDOWS = windows
+                try:
+                    rc, ev = _run_app_flow(A.usb_test, ["--build-dir", work], [])
+                finally:
+                    H.IS_WINDOWS = saved_win
+                text = "\n".join(e.get("text", "") for e in ev)
+                ok(rc == 1 and "the USB test failed: Sending 'usb-test'" in text and "in data chunk 1 of 3" in text
+                   and "libusb error -9, LIBUSB_ERROR_PIPE" in text, "the error in full:\n" + text[-1200:])
+                ok("Nothing was written to your MX5. It will start as before." in text and "MAY have been changed" not in text, "nothing written")
+                ok(("USB 2.0 hub" in text) == windows and ("a USB port on the back of the computer, no hub, another cable" in text) != windows,
+                   f"what to try next ({'Windows' if windows else 'elsewhere'})")
+                ok(set(dev.verbs()) <= {"getvar", "download", "<zeros>"}, "still only getvar and download")
+                ok(_terminal_words_in(ev) == [], f"app wording: {_terminal_words_in(ev)}")
+    finally:
+        R.usb_test.__defaults__ = saved_default
+    ok(R.USB_TEST_BYTES == saved_bytes, "size untouched")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    html = open(os.path.join(root, "desktop", "ui", "index.html"), encoding="utf-8").read()
+    js = open(os.path.join(root, "desktop", "ui", "app.js"), encoding="utf-8").read()
+    rs = open(os.path.join(root, "desktop", "src-tauri", "src", "lib.rs"), encoding="utf-8").read()
+    ok('data-flow="usb-test"' in html and 'querySelectorAll("[data-flow]")' in js and '"usb-test"]' in rs,
+       "the start screen has the USB test and the shell will start it")
+
+# --------------------------------------------------------------------------- honest messages, and when the lock begins
+def test_download_failure_in_the_app_says_nothing_was_written_and_locks_only_for_the_write():
+    with _LibusbRoute() as work:
+        img = os.path.join(work, "live.img.rootfs.img"); _small_ext4(img, "4096")
+        sha = R.sha256_file(img); size = os.path.getsize(img)
+        mx5file = os.path.join(work, "mx5.bin"); open(mx5file, "wb").write(b"pad" + _TEST_UNLOCK + b"pad")
+        names = ("_get_both_installers", "_get_installer", "_build_or_reuse", "_check_free_space", "_stock_reference", "_stock_image_for")
+        saved = {k: getattr(A, k) for k in names}; saved_win = H.IS_WINDOWS
+        try:
+            A._check_free_space = lambda *a, **k: None
+            A._get_both_installers = lambda ui: (mx5file, mx5file)
+            A._get_installer = lambda ui, want, prompt: (mx5file, None)
+            A._build_or_reuse = lambda ui, flex, mx5, bd, mode: (img, sha, size)
+            A._stock_reference = lambda ui, mx5: (sha, size)
+            A._stock_image_for = lambda mx5, bd: img
+            for windows in (False, True):
+                for flow, fn, answers, again in (("install", A.install, ["yes", "skip", "FLASH"], "Upgrade"), ("restore", A.restore, ["FLASH"], "Revert")):
+                    H.IS_WINDOWS = windows
+                    dev = FakeMX5(); dev.stall_always = True; _FakeUsb.plugged = [dev]
+                    rc, ev = _run_app_flow(fn, ["--build-dir", work], answers)
+                    text = "\n".join(e.get("text", "") for e in ev)
+                    where = f"{flow} on {'Windows' if windows else 'a Mac'}"
+                    ok(rc == 1 and "Nothing was written to your MX5. It will start as before." in text, f"{where}: says nothing was written:\n" + text[-900:])
+                    ok("MAY have been changed" not in text and "may be incomplete" not in text and "Finished!" not in text, f"{where}: and never that it may have changed")
+                    ok(not any(e.get("event") == "critical" for e in ev), f"{where}: Stop and Quit were never locked")
+                    ok("flash" not in dev.verbs() and "reboot" not in dev.verbs() and dev.flashed is None, f"{where}: nothing was written, no restart")
+                    ok(f"choose {again} again" in text and _terminal_words_in(ev) == [], f"{where}: how to try again, in the app's words")
+                    if windows:
+                        ok("Some older Windows computers can't send firmware over their USB 3.0 ports" in text
+                           and "(HeadRush's own updater has the same problem). Try a USB 2.0 hub between the" in text
+                           and "computer and the MX5, or use a Mac or a newer PC." in text, "Windows: the USB 3.0 explanation and what to try")
+                    else:
+                        ok("Try a USB port on the back of the computer, no hub, another cable." in text and "USB 2.0 hub" not in text, "elsewhere: port, hub, cable")
+                    log = open(sorted(os.path.join(work, "logs", f) for f in os.listdir(os.path.join(work, "logs")))[-1], encoding="utf-8").read()
+                    ok("download attempt 1 of 3 FAILED" in log and "in data chunk 1 of" in log and "LIBUSB_ERROR_PIPE" in log
+                       and "device: simulated MX5" in log and F.never_sent("rootfs") in log, f"{where}: the log has where it failed and the USB details")
+                    ok(_TEST_UNLOCK.decode() not in log, "and not the unlock code")
+            H.IS_WINDOWS = saved_win
+            # the lock: begins when flash:rootfs is sent, not while the image is being sent
+            order = []
+            class Watch(FakeMX5):
+                def write(self, data, timeout):
+                    if not self.expect and data.startswith(b"flash:"):
+                        order.append("flash sent")
+                    return FakeMX5.write(self, data, timeout)
+            dev = Watch(); _FakeUsb.plugged = [dev]
+            real_emit = J.JsonUI._emit
+            def emit(self, obj):
+                if obj.get("event") == "critical":
+                    order.append(f"lock (downloads so far: {dev.downloads}, bytes still expected: {dev.expect})")
+                return real_emit(self, obj)
+            J.JsonUI._emit = emit
+            try:
+                rc, ev = _run_app_flow(A.install, ["--build-dir", work], ["yes", "skip", "FLASH"])
+            finally:
+                J.JsonUI._emit = real_emit
+            ok(rc == 0 and order == ["lock (downloads so far: 1, bytes still expected: 0)", "flash sent"],
+               f"locked after the whole image arrived and before flash went out: {order}")
+            # a failure after flash was sent keeps the old, careful message and the lock
+            dev = FakeMX5(); dev.die_on_flash_reply = True; _FakeUsb.plugged = [dev]
+            rc, ev = _run_app_flow(A.install, ["--build-dir", work], ["yes", "skip", "FLASH"])
+            text = "\n".join(e.get("text", "") for e in ev)
+            ok(rc == 1 and "may be incomplete" in text and "MAY have been changed" in text and "Nothing was written" not in text,
+               "after flash was sent: may have been changed:\n" + text[-600:])
+            ok({"v": 1, "event": "critical", "on": True} in ev and dev.verbs().count("flash") == 1 and "reboot" not in dev.verbs(), "locked, one flash, no restart")
+            # a retry that works: the user sees the try, the install finishes, one write
+            dev = FakeMX5(); dev.stall = {1: 1}; dev.reset_works = True; _FakeUsb.plugged = [dev]
+            rc, ev = _run_app_flow(A.install, ["--build-dir", work], ["yes", "skip", "FLASH"])
+            ok(rc == 0 and dev.verbs().count("flash") == 1 and dev.downloads == 2 and dev.flashed == ("rootfs", open(img, "rb").read()),
+               "a failed first try, a whole second one, then the one write")
+        finally:
+            H.IS_WINDOWS = saved_win
+            for k, v in saved.items(): setattr(A, k, v)
+    # with Google's fastboot program there is no signal for "flash is being sent": lock from the start, as before
+    old = dict(os.environ)
+    try:
+        os.environ["HRPATCH_FASTBOOT"] = "exe"
+        ok(H.fastboot_backend() == "exe", "terminal default")
+    finally:
+        os.environ.clear(); os.environ.update(old)
+    # the waiting hint on Windows
+    saved_win = H.IS_WINDOWS
+    try:
+        H.IS_WINDOWS = True
+        ok(A._usb_port_words() == "a USB port on the back of the computer, not a hub", "Windows hint")
+        H.IS_WINDOWS = False
+        ok(A._usb_port_words() == "this computer", "unchanged elsewhere")
+    finally:
+        H.IS_WINDOWS = saved_win
+
+
+# --------------------------------------------------------------------------- reuse a finished build by its content
+def _debugfs_w(img, lines):
+    """Run debugfs -w commands on an image from a script file (works the same on Windows)."""
+    import subprocess
+    d = tempfile.mkdtemp()
+    try:
+        script = os.path.join(d, "cmds"); open(script, "w", newline="\n").write("\n".join(lines) + "\n")
+        r = subprocess.run(["debugfs", "-w", "-f", script, img], capture_output=True, text=True)
+        ok(r.returncode == 0, f"debugfs -w: {r.stderr[-300:]}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+def _local(d, name, data):
+    from hrpatch import slim
+    p = os.path.join(d, name); open(p, "wb").write(data)
+    return slim.dq(p)
+
+def test_finished_build_is_reused_only_if_identical_to_the_known_good_firmware():
+    from hrpatch import knowngood as KG, stage1 as S1, build as B, receipt as RC
+    real = KG.KNOWN_GOOD["live"]
+    ok(real["tree_sha256"] == "470964985a5120a7fa119da1dbeabf57099b501cb8d16ecd0c86f25f67d26538" and real["entries"] == 7951
+       and real["size"] == 448 * 1024 * 1024 and len(real["hardlinks_sha256"]) == 64, "the pin is the firmware all three platforms built")
+    work = tempfile.mkdtemp(prefix="hr known good ")
+    saved_pins, saved_parity = dict(KG.KNOWN_GOOD), S1.assert_ext4_feature_parity
+    names = ("build_one", "assert_stage1_matches_reference")
+    saved_b = {k: getattr(B, k) for k in names}; saved_rc = (RC.check_receipt, RC.save_receipt)
+    try:
+        good = os.path.join(work, "good.img"); _small_ext4(good, "4096")
+        _debugfs_w(good, ["mkdir /etc", "mkdir /bin",
+                          f"write {_local(work, 'a', b'alpha alpha alpha')} /etc/a",
+                          f"write {_local(work, 't', b'#!/bin/sh' + bytes(range(256)))} /bin/tool",
+                          "ln /bin/tool /bin/tool2", "sif /bin/tool links_count 2",      # (debugfs ln does not count the link itself)
+                          "symlink /bin/sh tool",
+                          "sif /bin/tool mode 0100755", "sif /etc/a uid 3", "sif /etc/a gid 4"])
+        # a made-up image has not the MX5's ext4 feature set; that check is switched off here
+        # except where it is the thing under test
+        S1.assert_ext4_feature_parity = lambda img: None
+        KG.KNOWN_GOOD["live"] = KG.describe(good)
+        def variant(name, cmds=(), after=None):
+            p = os.path.join(work, name + ".img"); shutil.copyfile(good, p)
+            if cmds: _debugfs_w(p, list(cmds))
+            if after: after(p)
+            return p
+        same, why = KG.check(variant("copy"), "live")
+        ok(same and why == "", f"an exact copy is the known-good firmware: {why}")
+        cases = {
+            "one byte changed in a file": [f"rm /etc/a", f"write {_local(work, 'a2', b'alpha alpha alphA')} /etc/a", "sif /etc/a uid 3", "sif /etc/a gid 4"],
+            "a mode changed": ["sif /bin/tool mode 0100750"],
+            "an owner changed": ["sif /etc/a uid 0"],
+            "a group changed": ["sif /etc/a gid 0"],
+            "an extra file": [f"write {_local(work, 'x', b'extra')} /etc/extra"],
+            "a missing file": ["rm /etc/a"],
+            "a symlink pointing elsewhere": ["rm /bin/sh", "symlink /bin/sh tool2"],
+            "an extra empty folder": ["mkdir /etc/new"],
+        }
+        for label, cmds in cases.items():
+            same, why = KG.check(variant("v-" + label.replace(" ", "-"), cmds), "live")
+            ok(not same and "file tree" in why, f"{label}: not known-good ({why})")
+        split = variant("split", ["unlink /bin/tool2", "sif /bin/tool links_count 1", f"write {_local(work, 't2', b'#!/bin/sh' + bytes(range(256)))} /bin/tool2", "sif /bin/tool2 mode 0100755"])
+        ok(KG.tree_sha256(split)[0] == KG.KNOWN_GOOD["live"]["tree_sha256"], "(a hardlink split leaves every path, mode and content the same)")
+        same, why = KG.check(split, "live")
+        ok(not same and "hardlink structure" in why, f"a hardlink that became two files: not known-good ({why})")
+        same, why = KG.check(variant("longer", after=lambda p: open(p, "ab").write(b"\0" * 1024)), "live")
+        ok(not same and "bytes" in why, f"another size: {why}")
+        def smash(p):
+            with open(p, "r+b") as f:
+                f.seek(1024); f.write(os.urandom(1024))            # the superblock
+        same, why = KG.check(variant("broken", after=smash), "live")
+        ok(not same, f"a damaged filesystem: {why}")
+        def parity(img): raise RuntimeError("ext4 feature parity: feature set != stock")
+        S1.assert_ext4_feature_parity = parity
+        same, why = KG.check(variant("features"), "live")
+        ok(not same and "feature" in why, f"another ext4 feature set: {why}")
+        S1.assert_ext4_feature_parity = lambda img: None
+        pin = dict(KG.KNOWN_GOOD["live"])
+        for field, wrong in (("tree_sha256", "0" * 64), ("hardlinks_sha256", "0" * 64), ("entries", pin["entries"] + 1), ("size", pin["size"] + 1)):
+            KG.KNOWN_GOOD["live"] = dict(pin, **{field: wrong})
+            ok(not KG.check(variant("pin-" + field), "live")[0], f"a pin whose {field} is not this image's: not known-good")
+        for field in ("tree_sha256", "hardlinks_sha256"):
+            KG.KNOWN_GOOD["live"] = {k: v for k, v in pin.items() if k != field}
+            ok(not KG.check(variant("nopin-" + field), "live")[0], f"a pin without {field}: not known-good")
+        KG.KNOWN_GOOD["live"] = pin
+        ok(not KG.check(variant("diag"), "diag")[0] and "pinned" in KG.check(good, "diag")[1], "a mode with no pin: not known-good")
+        ok(not KG.check(os.path.join(work, "nothing.img"), "live")[0], "no image: not known-good")
+
+        # ---- the app: an identical image is offered and used with NO build and NO gate; anything else rebuilds
+        calls = []
+        def build_one(flex, mx5, out_base, mode, **k):
+            calls.append("build"); shutil.copyfile(good, out_base + ".rootfs.img")
+        B.build_one = build_one
+        B.assert_stage1_matches_reference = lambda *a, **k: calls.append("gate")
+        RC.check_receipt = lambda *a, **k: (False, "no receipt for this version", None, None)
+        RC.save_receipt = lambda *a, **k: calls.append("receipt")
+        def attempt(prepare, answers, mode="live"):
+            bd = tempfile.mkdtemp(prefix="hr bd ", dir=work); del calls[:]
+            img = os.path.join(bd, f"{mode}.img.rootfs.img")
+            prepare(img)
+            ui, out = _ui([{"id": i + 1, "answer": a} for i, a in enumerate(answers)])
+            got = A._build_or_reuse(ui, "flex", "mx5", bd, mode)
+            return got, _events(out), list(calls), img
+        got, ev, did, img = attempt(lambda p: shutil.copyfile(good, p), ["use"])
+        text = " ".join(e.get("text", "") for e in ev)
+        ok(did == [] and got == (img, R.sha256_file(good), os.path.getsize(good)), f"identical image: used as it is, no build, no gate: {did}")
+        ok("identical to the known-good firmware (checked)" in text and "Using the firmware you already built (checked: identical to the known-good firmware)." in text,
+           "and the app says what was checked: " + text)
+        ok([e["accept"] for e in ev if e.get("event") == "prompt"] == [["use", "rebuild"]] and _terminal_words_in(ev) == [], "one question: use or rebuild")
+        got, ev, did, img = attempt(lambda p: shutil.copyfile(good, p), ["rebuild"])
+        ok(did == ["build", "gate", "receipt"], f"the user can still rebuild: {did}")
+        got, ev, did, img = attempt(lambda p: shutil.copyfile(variant("app-changed", cases["one byte changed in a file"]), p), [])
+        text = " ".join(e.get("text", "") for e in ev)
+        ok(did == ["build", "gate", "receipt"] and not any(e.get("event") == "prompt" for e in ev) and "built again" in text,
+           f"one byte different: no offer, a normal build and gate: {did}")
+        got, ev, did, img = attempt(lambda p: None, [])
+        ok(did == ["build", "gate", "receipt"], "no image: a normal build and gate")
+        KG.KNOWN_GOOD.pop("live")
+        got, ev, did, img = attempt(lambda p: shutil.copyfile(good, p), [])
+        ok(did == ["build", "gate", "receipt"] and not any(e.get("event") == "prompt" for e in ev), "no pin: a normal build and gate")
+        KG.KNOWN_GOOD["live"] = pin
+        got, ev, did, img = attempt(lambda p: shutil.copyfile(good, p), [], mode="diag")
+        ok(did == ["build", "gate", "receipt"], "another mode: a normal build and gate")
+    finally:
+        KG.KNOWN_GOOD.clear(); KG.KNOWN_GOOD.update(saved_pins); S1.assert_ext4_feature_parity = saved_parity
+        for k, v in saved_b.items(): setattr(B, k, v)
+        RC.check_receipt, RC.save_receipt = saved_rc
+        shutil.rmtree(work, ignore_errors=True)
+    # CI: the pin must be what every platform built, or the run fails
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    wf = open(os.path.join(root, ".github", "workflows", "desktop.yml"), encoding="utf-8").read()
+    compare = wf.split("\n  compare:\n", 1)[1].split("\n  publish:\n", 1)[0]
+    ok("actions/checkout@v4" in compare and "knowngood.KNOWN_GOOD[\"live\"]" in compare and "if m.get(k) != pin[k]" in compare
+       and compare.index("m.get(k) != pin[k]") < compare.index("sys.exit(\"COMPARE FAILED"), "compare fails unless every platform built exactly the pinned firmware")
+    smoke = open(os.path.join(root, "desktop", "ci", "smoke.py"), encoding="utf-8").read()
+    ok("knowngood.KNOWN_GOOD[\"live\"]" in smoke and "knowngood.py pins" in smoke and "hardlinks_sha256" in smoke, "and each platform's own build is checked against the pin as well")
+    conf = json.load(open(os.path.join(root, "desktop", "src-tauri", "tauri.conf.json"), encoding="utf-8"))
+    ok("licenseFile" not in conf["bundle"] and conf["bundle"]["resources"].get("../../LICENSE") == "LICENSE",
+       "the installer has no licence page to accept, and LICENSE is still shipped in the app")
 
 
 if __name__ == "__main__":

@@ -48,35 +48,9 @@ def main():
     systmp = tempfile.gettempdir()
     tmp_before = set(os.listdir(systmp))
     peak = watch_size(bdir)
-    p = subprocess.Popen(cmd + ["install", "--json", "--build-dir", bdir], cwd=REPO, env=env, text=True,
-                         encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     paths = [os.path.abspath(a.flex), os.path.abspath(a.mx5)]
-    t0, reached, problems = time.time(), False, []
-    for line in p.stdout:
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            problems.append(f"non-JSON line on stdout: {line!r}"); continue
-        kind = ev.get("event")
-        if kind == "say":
-            print(f"[{time.time() - t0:6.1f}s] {ev['text']}")
-            if "Sorry" in ev["text"]:
-                problems.append(ev["text"].strip())
-        elif kind == "status" and "Waiting for your MX5" in ev.get("text", ""):
-            reached = True
-            break
-        elif kind == "prompt":
-            if ev["kind"] == "path" and paths:
-                ans = paths.pop(0)
-            elif ev["kind"] == "word" and ev["accept"] == ["yes", "no"]:
-                ans = "yes"                      # "Does your MX5 show 2.7?"
-            elif ev["kind"] == "word" and "skip" in ev["accept"]:
-                ans = "skip"
-            elif ev["kind"] == "word" and "rebuild" in ev["accept"]:
-                ans = "rebuild"
-            else:
-                problems.append(f"unexpected prompt: {ev}"); break
-            p.stdin.write(json.dumps({"id": ev["id"], "answer": ans}) + "\n"); p.stdin.flush()
+    t0 = time.time()
+    p, reached, problems, _said = run_install(cmd, bdir, env, paths, "rebuild", t0)
     # The build and the gate are over and the engine is still alive, waiting for the MX5: everything
     # they made for themselves must be gone by now. Only the firmware, one cached base image, the
     # logs and the (empty) temp folder of this run may be in the build folder, and nothing of the
@@ -99,8 +73,80 @@ def main():
         print("\nSMOKE FAILED:\n  " + "\n  ".join(problems)); return 1
     print(f"\nSMOKE OK: built, gated and reached the MX5 wait in {time.time() - t0:.0f}s -> {img}")
     if a.manifest:
-        write_manifest(img, a.manifest, a.tools)
+        wrong = write_manifest(img, a.manifest, a.tools)
+        if wrong:
+            print("\nSMOKE FAILED:\n  " + "\n  ".join(wrong)); return 1
+    wrong = reuse_pass(cmd, bdir, env, paths, img)
+    if wrong:
+        print("\nSMOKE FAILED:\n  " + "\n  ".join(wrong)); return 1
     return 0
+
+
+def run_install(cmd, bdir, env, paths, on_reuse, t0):
+    """Start `install --json` and answer its questions until it waits for the MX5. Returns the
+    (still running) engine, whether it got there, the problems, and everything it said."""
+    p = subprocess.Popen(cmd + ["install", "--json", "--build-dir", bdir], cwd=REPO, env=env, text=True,
+                         encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    paths = list(paths)
+    reached, problems, said = False, [], []
+    for line in p.stdout:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            problems.append(f"non-JSON line on stdout: {line!r}"); continue
+        kind = ev.get("event")
+        if kind == "say":
+            print(f"[{time.time() - t0:6.1f}s] {ev['text']}")
+            said.append(ev["text"])
+            if "Sorry" in ev["text"]:
+                problems.append(ev["text"].strip())
+        elif kind == "status" and "Waiting for your MX5" in ev.get("text", ""):
+            reached = True
+            break
+        elif kind == "prompt":
+            said.append(ev.get("text", ""))
+            if ev["kind"] == "path" and paths:
+                ans = paths.pop(0)
+            elif ev["kind"] == "word" and ev["accept"] == ["yes", "no"]:
+                ans = "yes"                      # "Does your MX5 show 2.7?"
+            elif ev["kind"] == "word" and "skip" in ev["accept"]:
+                ans = "skip"
+            elif ev["kind"] == "word" and "rebuild" in ev["accept"]:
+                ans = on_reuse
+            else:
+                problems.append(f"unexpected prompt: {ev}"); break
+            p.stdin.write(json.dumps({"id": ev["id"], "answer": ans}) + "\n"); p.stdin.flush()
+    return p, reached, problems, said
+
+
+def reuse_pass(cmd, bdir, env, paths, img):
+    """What a NEW version of the app does with the firmware an older one built: there is no
+    receipt for it, so the image's content is checked against the pinned known-good firmware,
+    offered, and used without a build or a gate. Timed, because that is the point of it."""
+    import shutil
+    empty = tempfile.mkdtemp(prefix="mx5flex smoke receipts ")
+    env = dict(env, HRFLEX_RECEIPT_DIR=empty)     # no receipt: as if another version of the app had built it
+    before = open(img, "rb").read(1 << 20)
+    print("\n--- second run, no receipt: the finished firmware must be reused by its content")
+    t0 = time.time()
+    p, reached, problems, said = run_install(cmd, bdir, env, paths, "use", t0)
+    p.kill(); p.wait()
+    shutil.rmtree(empty, ignore_errors=True)
+    took = time.time() - t0
+    text = "\n".join(said)
+    if not reached:
+        problems.append("second run: the engine never reached 'Waiting for your MX5'")
+    if "identical to the known-good firmware (checked)" not in text:
+        problems.append("second run: the finished firmware was not offered for reuse")
+    if "Using the firmware you already built (checked: identical to the known-good firmware)." not in text:
+        problems.append("second run: the finished firmware was not used")
+    if "Building your firmware" not in text or "Building ..." in text or "Checking the firmware is correct" in text:
+        problems.append("second run: it built or gated again")
+    if open(img, "rb").read(1 << 20) != before:
+        problems.append("second run: the image changed")
+    if not problems:
+        print(f"REUSE OK: checked against the known-good firmware and reached the MX5 wait in {took:.0f}s, no build, no gate")
+    return problems
 
 
 def leftovers(bdir):
@@ -144,16 +190,25 @@ def watch_size(folder):
 
 
 def write_manifest(img, out, tools):
+    """Write what the built image IS (the fields hrpatch/knowngood.py pins, plus the whole tree for
+    the cross-platform compare). Returns the problems: the build must be the pinned known-good
+    firmware, or the pin is wrong; either way this platform's job must fail."""
     sys.path.insert(0, REPO)
     if tools:
         os.environ["PATH"] = os.path.abspath(tools) + os.pathsep + os.environ["PATH"]
-    from hrpatch import backup
-    tree = backup._walk_ext4(img)
-    blob = json.dumps(tree, sort_keys=True, default=str).encode()
+    from hrpatch import knowngood
+    t0 = time.time()
+    sha, entries, tree = knowngood.tree_sha256(img)
+    took = time.time() - t0
+    got = {"size": os.path.getsize(img), "entries": entries, "tree_sha256": sha,
+           "hardlinks_sha256": knowngood.hardlinks_sha256(img)}
     with open(out, "w", encoding="utf-8") as f:
-        json.dump({"entries": len(tree), "tree_sha256": hashlib.sha256(blob).hexdigest(), "tree": tree},
-                  f, sort_keys=True, default=str)
-    print(f"manifest: {len(tree)} entries, tree sha256 {hashlib.sha256(blob).hexdigest()} -> {out}")
+        json.dump(dict(got, tree=tree), f, sort_keys=True, default=str)
+    print(f"manifest: {entries} entries, tree sha256 {sha} -> {out}")
+    print(f"          hardlinks sha256 {got['hardlinks_sha256']}, image {got['size']} bytes; the tree walk took {took:.0f}s")
+    pin = knowngood.KNOWN_GOOD["live"]
+    return [f"the built firmware's {k} is {got[k]}, but hrpatch/knowngood.py pins {pin[k]}"
+            for k in sorted(pin) if got[k] != pin[k]]
 
 
 if __name__ == "__main__":

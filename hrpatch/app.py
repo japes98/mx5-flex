@@ -691,6 +691,27 @@ def _get_both_installers(ui):
 
 
 # --------------------------------------------------------------------------- device wait
+def _usb_port_words():
+    """Where the cable should go. On a Windows PC the front ports and hubs are the usual trouble."""
+    from . import hostos
+    return "a USB port on the back of the computer, not a hub" if hostos.IS_WINDOWS else "this computer"
+
+
+USB_TRY_NEXT = "a USB port on the back of the computer, no hub, another cable"
+
+
+def _usb_failed_next(ui, then):
+    """What to say when the firmware (or the test data) never got across the USB cable, so
+    flash:<part> was never sent. `then` is how to try again."""
+    from . import hostos
+    first = "Nothing was written to your MX5. It will start as before."
+    if hostos.IS_WINDOWS:
+        return (first + "\n  Some older Windows computers can't send firmware over their USB 3.0 ports"
+                "\n  (HeadRush's own updater has the same problem). Try a USB 2.0 hub between the"
+                "\n  computer and the MX5, or use a Mac or a newer PC." + (f"\n  {then}" if then else ""))
+    return first + f"\n  Try {USB_TRY_NEXT}." + (f" {then}" if then else "")
+
+
 def _wait_for_mx5(ui, *, poll=2.0, hint_after=60.0, sleep=time.sleep, now=time.time):
     """Wait until exactly one MX5 is in update mode. Handles the macOS 'same serial listed
     twice' USB glitch (keep waiting) and the 'two different devices' case (ask for one).
@@ -722,13 +743,19 @@ def _wait_for_mx5(ui, *, poll=2.0, hint_after=60.0, sleep=time.sleep, now=time.t
             hinted = True
             ui.say("\n  Still looking for your MX5. Check that:"
                    "\n    1. it's turned on while holding footswitches 1 and 2,"
-                   "\n    2. the USB cable is in this computer,"
+                   "\n    2. the USB cable is in " + _usb_port_words() + ","
                    "\n    3. you're using a data USB cable (not charge-only).")
         ui.status(f"  Waiting for your MX5 ... {_mmss(el)}")
         sleep(poll)
 
 
 # --------------------------------------------------------------------------- flashing
+def _sending_line(pct, attempt):
+    from . import fastboot_usb
+    return (f"  Sending to your MX5 ... {pct}%" +
+            (f" (try {attempt} of {fastboot_usb.DOWNLOAD_ATTEMPTS})" if attempt > 1 else ""))
+
+
 def _flash_sent(transcript):
     """True once the `flash rootfs` command has actually been sent to the device. Before that,
     the write has not begun and the MX5 is unchanged; at or after it, the firmware may be
@@ -767,8 +794,23 @@ def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
         except (ValueError, OSError):
             prev_handler = None
 
-    # Once the write is under way, nothing may claim the MX5 is unchanged (item 7 / _on_unexpected).
-    ui._flashing_started = True
+    # Once the write is under way, nothing may claim the MX5 is unchanged (item 7 / _on_unexpected),
+    # and the app locks Stop and Quit. With the libusb transport the image is first sent into the
+    # MX5's MEMORY (which changes nothing, and may be retried), and the transport tells us the
+    # moment before it sends flash:rootfs: the lock begins exactly there. Google's fastboot
+    # program gives no such signal, so with it the lock begins here, as before.
+    from . import hostos, fastboot_usb
+    over_libusb = hostos.fastboot_backend() == "libusb"
+    sending = {"pct": -1, "shown": -1, "try": 1}
+    def write_begins():
+        ui._flashing_started = True
+    def progress(sent, size, attempt):
+        sending["pct"], sending["try"] = (sent * 100 // size if size else 100), attempt
+    saved_hooks = (fastboot_usb.on_write_begins, fastboot_usb.on_progress)
+    if over_libusb:
+        fastboot_usb.on_write_begins, fastboot_usb.on_progress = write_begins, progress
+    else:
+        ui._flashing_started = True
 
     # One flashing line, with its timer updated in place on a tty. On a pipe it is printed once.
     header = f"  {verb} ..."
@@ -808,9 +850,18 @@ def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
                 slow_warned = True
                 lift_region()
                 ui.say("  " + ui.bold("Taking longer than usual, but still working. Don't unplug."))
+            if not ui.out_tty and over_libusb:
+                if getattr(ui, "_flashing_started", False):
+                    if sending["shown"] != "writing":
+                        sending["shown"] = "writing"
+                        ui.status("  Writing to your MX5 ... don't unplug it")
+                elif sending["pct"] != sending["shown"]:
+                    sending["shown"] = sending["pct"]
+                    ui.status(_sending_line(sending["pct"], sending["try"]))
             time.sleep(0.5)
         t.join()
     finally:
+        fastboot_usb.on_write_begins, fastboot_usb.on_progress = saved_hooks
         if on_main and prev_handler is not None:
             try:
                 signal.signal(signal.SIGINT, prev_handler)
@@ -833,6 +884,15 @@ def _flash_with_timer(ui, img, ref_sha, exp_size, logger, *, flow="install"):
                            next_steps="Unplug the MX5's power, wait a few seconds, and plug it back in. "
                                       "Do NOT re-install. If it doesn't come up, " +
                                       ui.t("run: ./mx5-flex restore", "choose Revert."))
+        if getattr(e, "nothing_written", False) and not getattr(ui, "_flashing_started", False):
+            # The transport reported that flash:rootfs was never sent: the firmware did not get
+            # across the USB cable into the MX5's memory, so the write never began.
+            raise AppError(
+                "the firmware could not be sent to your MX5 over USB.", device_written=False,
+                next_steps=_usb_failed_next(ui, ui.t(
+                    f"Then run this again: {resume_cmd}",
+                    f"Then choose {APP_FLOW_BUTTON.get(flow, 'Upgrade')} again. The USB test on the start "
+                    "screen checks a port or hub in about a minute.")))
         if _flash_sent(tr):
             # the `flash` command WAS sent, so the firmware may be half-written. NEVER say
             # "unchanged" from here (item 2).
@@ -1050,6 +1110,106 @@ def restore(args):
         _finish(logger, args)
 
 
+# --------------------------------------------------------------------------- USB test
+USB_TEST_INTRO = """This checks the USB connection between this computer and your MX5.
+
+It sends 448 MB of test data to the MX5 the same way an install sends the
+firmware, and reports how it went. It builds nothing and writes nothing:
+the test data only goes into the MX5's memory and is gone when you turn
+the MX5 off. Use it to try a different USB port or cable in about a minute."""
+
+
+def usb_test(args):
+    """`usb-test`: the read-only queries, then a download of test data only. See recon.usb_test:
+    no unlock, no flash, no erase, no reboot can be sent from here."""
+    ui, logger = _start("usb-test", args)
+    from . import recon as R, fastboot_usb, hostos
+    try:
+        os.environ.setdefault("HRPATCH_FASTBOOT", "libusb")       # this test only exists over libusb
+        if hostos.fastboot_backend() != "libusb":
+            raise AppError("the USB test only works over the libusb connection.",
+                           next_steps="Run it as: HRPATCH_FASTBOOT=libusb ./mx5-flex usb-test")
+        _intro(ui, "USB test", USB_TEST_INTRO)
+        _ensure_tools(ui)
+        ui.say("  1. Unplug USB and turn the MX5 off.")
+        ui.say("  2. Hold footswitches 1 and 2 while you turn it back on, until you")
+        ui.say("     see the update screen.")
+        ui.say("  3. Plug USB into " + _usb_port_words() + ".")
+        _wait_for_mx5(ui)
+
+        state = {"pct": -1, "shown": -1, "try": 1}
+        def progress(sent, size, attempt):
+            state["pct"], state["try"] = (sent * 100 // size if size else 100), attempt
+        result = {}
+        def work():
+            try:
+                result["tr"] = R.usb_test()
+            except BaseException as e:  # noqa: BLE001 - re-raised below, on the main thread
+                result["err"] = e
+        saved = fastboot_usb.on_progress
+        fastboot_usb.on_progress = progress
+        start = time.time()
+        try:
+            t = threading.Thread(target=work)
+            t.start()
+            ui.say("  Sending test data ...")
+            while t.is_alive():
+                if state["pct"] != state["shown"]:
+                    state["shown"] = state["pct"]
+                    ui.status(_sending_line(state["pct"], state["try"]))
+                time.sleep(0.5)
+            t.join()
+        finally:
+            fastboot_usb.on_progress = saved
+        ui._clear_status()
+
+        err = result.get("err")
+        tr = result.get("tr") if err is None else (getattr(err, "transcript", []) or [])
+        for cmd, out in tr:
+            logger.write(f"$ fastboot {cmd}\n{out}")
+        # the facts worth seeing on the screen: the device line and each try (not libusb's own chatter)
+        for label, out in tr:
+            if label.endswith("USB details"):
+                for line in out.splitlines():
+                    if line.startswith(("device:", "download attempt", "  recover:")):
+                        ui.say("  " + line.strip())
+        if err is not None:
+            if not isinstance(err, R.FlashError):
+                raise err
+            steps = [out for label, out in tr if not label.endswith("USB details")]
+            said = next((l.strip() for l in (steps[-1] if steps else "").splitlines() if "FAILED" in l), str(err))
+            refused = "remote:" in said
+            raise AppError(
+                "the USB test failed: " + said, device_written=False,
+                next_steps=("Nothing was written to your MX5. It will start as before.\n  "
+                            "The MX5 itself refused the download. Send us this message and the details file."
+                            if refused else
+                            _usb_failed_next(ui, "Then run the USB test again. If the MX5 is not found, turn it "
+                                                 "off and on into update mode again.")))
+        speed = next((l for _c, out in tr for l in out.splitlines() if l.startswith("usb-test:")), "")
+        took = time.time() - start
+        ui.say("  " + ui.green(f"The USB connection works ({_mmss(took)})."))
+        if speed:
+            ui.say("  " + speed.replace("usb-test: ", "Sent ").replace(", tries: 1", "").replace(", tries:", "; tries needed:"))
+        if state["try"] > 1:
+            ui.say("  " + ui.bold(f"It needed {state['try']} tries, so this port or cable is not reliable. "
+                                  f"Try {USB_TRY_NEXT}."))
+        ui.say("")
+        ui.say("  Nothing was written to your MX5. You can run the test again now, or go")
+        ui.say("  on to " + ui.t("the install", "Upgrade") + ": the MX5 can stay in update mode. To use it normally,")
+        ui.say("  turn it off and on; it starts as before.")
+        return 0
+    except (AppAbort, KeyboardInterrupt):
+        ui.say("\n  Stopped. Nothing was written to your MX5; turn it off and on and it starts as before.")
+        return 1
+    except AppError as e:
+        return _on_error(ui, logger, e)
+    except Exception as e:  # noqa: BLE001
+        return _on_unexpected(ui, logger, e, flow="usb-test")
+    finally:
+        _finish(logger, args)
+
+
 # --------------------------------------------------------------------------- build helpers
 def _build_or_reuse(ui, flex, mx5, build_dir, mode):
     """Build the live/diag image (or reuse a finished one proven by a valid receipt AND the
@@ -1084,6 +1244,26 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
         if a == "use":
             ui.say("  Using the firmware already built.")
             return img, R.sha256_file(img), os.path.getsize(img)
+    elif os.path.isfile(img):
+        # No receipt for this version of the tool (a new version always starts without one). The
+        # image may still be exactly the known-good firmware: check WHAT IS IN IT against the
+        # pinned description (hrpatch/knowngood.py). An exact match needs no build and no gate;
+        # anything else is rebuilt and gated as usual. Stop here still means stop.
+        from . import knowngood as KG
+        if mode in KG.KNOWN_GOOD:
+            with Stage(ui, "Checking the firmware you already built"):
+                same, why = KG.check(img, mode)
+            if same:
+                a = ui.ask_word("  The firmware you already built is identical to the known-good firmware"
+                                " (checked). " + ui.t("Use it? [use/rebuild] ", "Use it, or rebuild? "),
+                                ["use", "rebuild"])
+                if a == "use":
+                    ui.say("  Using the firmware you already built (checked: identical to the known-good firmware).")
+                    return img, R.sha256_file(img), os.path.getsize(img)
+            else:
+                ui.say("  The firmware already here can't be reused, so it will be built again.")
+                if ui.logger:
+                    ui.logger.write(f"known-good check: {why}")
 
     # The installers were already identified by content (deep) when the user chose them, so the
     # versions are confirmed; go straight to the build. The flash gate below rebuilds a reference

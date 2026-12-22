@@ -253,7 +253,7 @@ el.chooseBackup.addEventListener("click", async () => {
   if (dir) { backupDir = dir; localStorage.setItem("backupDir", dir); showBackupDir(); }
 });
 
-for (const card of document.querySelectorAll(".card")) {
+for (const card of document.querySelectorAll("[data-flow]")) {      // the two cards and the USB test
   card.addEventListener("click", async () => {
     reset(card.dataset.flow);
     el.home.hidden = true; el.run.hidden = false;

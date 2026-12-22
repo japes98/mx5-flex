@@ -29,11 +29,56 @@ from . import hostos
 # The fastboot USB interface, as in Google's fastboot (usb_*.cpp) and U-Boot's f_fastboot.
 FB_CLASS, FB_SUBCLASS, FB_PROTOCOL = 0xFF, 0x42, 0x03
 RESP_MAX = 512                      # responses are <= 64 bytes; read a full packet's worth
-CHUNK = 1024 * 1024                 # bulk-out chunk for the image payload
+CHUNK = 1024 * 1024                 # bulk-out chunk for the image payload. HeadRush's own updater
+                                    # (Windows, libusb 1.0.24) also sends 1 MiB per libusb_bulk_transfer.
+RECOVER_TIMEOUT = 30.0              # seconds for one write while getting a device back after a FAILED
+                                    # download. The download itself uses the caller's timeout, as before.
+DOWNLOAD_ATTEMPTS = 3               # whole-download tries; only ever BEFORE flash:<part> is sent
+USB_TEST_VERB = "usb-test-download" # download-only self-test (never followed by a write command)
+
+# Set by the front-end. on_write_begins() is called once, immediately before flash:<part> is sent:
+# from that moment the device may be changed. on_progress(sent, size, attempt) during a download.
+on_write_begins = None
+on_progress = None
+
+# What the last flash / usb-test step found out about the USB link: one line per fact, in order.
+# recon puts it in the transcript (and so in the log). Kept OUT of the command's own output, which
+# existing parsers read for OKAY / FAILED.
+last_details = []
+
+
+def _note(line):
+    last_details.append(str(line))
+
+
+def never_sent(part):
+    """The line this transport adds to a failed `flash` whenever it KNOWS flash:<part> was not
+    sent. Its presence is the only thing that lets a front-end say "nothing was written"."""
+    return f"(flash:{part} was never sent: nothing was written to the device)"
 
 
 class TransportError(Exception):
     """The USB link failed (not a FAIL reply from the device)."""
+
+
+class UsbError(TransportError):
+    """A libusb call failed: keeps libusb's code and its own name for it."""
+    def __init__(self, what, code, name="", transferred=0):
+        self.code, self.name, self.transferred = code, name, transferred
+        super().__init__(f"{what} (libusb error {code}{', ' + name if name else ''})")
+
+
+class DownloadFailed(TransportError):
+    """A download stopped. `stage` says where: "command" (the download: command itself could not
+    be written), "data-request" (the device did not ask for the data), "data" (chunk `chunk` of
+    `chunks`, `sent` bytes had gone), "confirm" (all data went, the device did not confirm)."""
+    def __init__(self, stage, why, chunk=0, chunks=0, sent=0, size=0):
+        self.stage, self.why, self.chunk, self.chunks, self.sent, self.size = stage, str(why), chunk, chunks, sent, size
+        where = {"command": "writing the 'download:' command",
+                 "data-request": "waiting for the device to ask for the data",
+                 "data": f"in data chunk {chunk} of {chunks} ({sent} of {size} bytes sent)",
+                 "confirm": f"waiting for the device to confirm the data (all {size} bytes sent)"}[stage]
+        super().__init__(f"download failed {where}: {why}")
 
 
 class RemoteFail(Exception):
@@ -86,26 +131,179 @@ class Session:
     def getvar(self, name, timeout):
         return self.simple(f"getvar:{name}", timeout)[0]
 
-    def download(self, fileobj, size, timeout):
-        kind, body, _ = self._response_after(f"download:{size:08x}", timeout)
+    def download(self, fileobj, size, timeout, attempt=1):
+        """download:<size>, then the data in CHUNK pieces. Raises DownloadFailed saying exactly
+        where it stopped (RemoteFail if the device itself said FAIL). Sends nothing else."""
+        try:
+            self._command(f"download:{size:08x}", timeout)
+        except TransportError as e:
+            raise DownloadFailed("command", e, size=size)
+        try:
+            kind, body, _ = self._response(timeout)
+        except TransportError as e:
+            raise DownloadFailed("data-request", e, size=size)
         if kind != "DATA":
-            raise TransportError("device did not ask for data after download")
+            raise DownloadFailed("data-request", "device did not ask for data after download", size=size)
         try:
             want = int(body[:8], 16)
         except ValueError:
-            raise TransportError(f"malformed DATA reply {body!r}")
+            raise DownloadFailed("data-request", f"malformed DATA reply {body!r}", size=size)
         if want != size:
-            raise TransportError(f"device asked for {want} bytes, image is {size}")
-        sent = 0
+            raise DownloadFailed("data-request", f"device asked for {want} bytes, image is {size}", size=size)
+        chunks = -(-size // CHUNK)
+        sent = n = 0
         while sent < size:
+            n += 1
             chunk = fileobj.read(min(CHUNK, size - sent))
             if not chunk:
-                raise TransportError("image file ended early")
-            self.link.write(chunk, timeout)
+                raise DownloadFailed("data", "image file ended early", n, chunks, sent, size)
+            try:
+                self.link.write(chunk, timeout)
+            except TransportError as e:
+                raise DownloadFailed("data", e, n, chunks, sent + getattr(e, "transferred", 0), size)
             sent += len(chunk)
-        kind, _body, _ = self._response(timeout)
+            if on_progress:
+                on_progress(sent, size, attempt)
+        try:
+            kind, _body, _ = self._response(timeout)
+        except TransportError as e:
+            raise DownloadFailed("confirm", e, chunks, chunks, sent, size)
         if kind != "OKAY":
-            raise TransportError("device did not confirm the download")
+            raise DownloadFailed("confirm", "device did not confirm the download", chunks, chunks, sent, size)
+
+    # ---- getting back to "waiting for a command" after a download that stopped part-way
+    def _drain_replies(self, quiet=0.2, most=600):
+        """Throw away replies that are still waiting to be read. Returns how many."""
+        n = 0
+        try:
+            while n < most:
+                self.link.read(RESP_MAX, quiet)
+                n += 1
+        except TransportError:
+            pass                                  # nothing (more) to read
+        return n
+
+    def in_command_mode(self, timeout=2.0, rounds=3):
+        """True if the device answers a harmless read-only query like a device that is waiting
+        for a command. A device still swallowing download data does not answer at all."""
+        for _ in range(rounds):
+            self._drain_replies()
+            try:
+                self._command("getvar:version-bootloader", timeout)
+                pkt = self.link.read(RESP_MAX, timeout)
+            except TransportError:
+                continue
+            if pkt[:4] == b"OKAY" and len(pkt) > 4:
+                return True
+        return False
+
+    def recover_after_failed_download(self, size):
+        """Only ever called when a download failed and flash:<part> has NOT been sent, so the
+        device holds at most some bytes in its memory and nothing on it has been written.
+        Brings it back to waiting for a command so a WHOLE new download can start; a download is
+        never continued, because a lost or repeated packet cannot be detected afterwards.
+        Returns True when the device answers commands again. Every step goes to last_details."""
+        link = self.link
+        for step in ("clear_halt", "reset"):
+            fn = getattr(link, step, None)
+            if fn:
+                _note(f"  recover: {fn()}")
+            if self.in_command_mode():
+                _note(f"  recover: the device answers commands again after {step}")
+                return True
+        # The device is still counting data for the download that stopped (no command reaches
+        # it). Let that download run out with zeros, which only ever reach its memory, then
+        # start again. Zeros cannot spell a command if it turns out to be listening after all.
+        _note(f"  recover: the device does not answer; finishing the abandoned download with zeros (up to {size} bytes)")
+        filler, sent, errors = bytes(CHUNK), 0, 0
+        while sent < size + CHUNK:
+            try:
+                link.write(filler, RECOVER_TIMEOUT)
+            except TransportError as e:
+                errors += 1
+                _note(f"  recover: writing zeros failed after {sent} bytes: {e}")
+                if errors > 3 or getattr(e, "code", 0) in (-4, -5):     # gone (unplugged or re-enumerated)
+                    return False
+                fn = getattr(link, "clear_halt", None)
+                if fn:
+                    _note(f"  recover: {fn()}")
+                continue
+            sent += len(filler)
+            try:
+                pkt = link.read(RESP_MAX, 0.05)
+            except TransportError:
+                continue
+            if pkt[:4] in (b"OKAY", b"FAIL"):
+                _note(f"  recover: the device replied {pkt[:4].decode()} after {sent} bytes of zeros")
+                break
+        ok = self.in_command_mode()
+        _note("  recover: the device answers commands again" if ok else "  recover: the device still does not answer")
+        return ok
+
+
+class DownloadOnlySession(Session):
+    """The session of the USB test. It can put ONLY getvar: and download: on the wire, whatever
+    the code above it does: there is no flash, erase, oem or reboot in this object."""
+    ALLOWED = ("getvar:", "download:")
+
+    def _command(self, cmd, timeout):
+        if not cmd.startswith(self.ALLOWED):
+            raise TransportError(f"refused: the USB test may only send getvar and download, not {cmd.split(':')[0].split(' ')[0]!r}")
+        super()._command(cmd, timeout)
+
+
+class Pattern:
+    """size bytes of made-up test data (a counter in every 4 KiB block; no firmware in it),
+    read like a file."""
+    def __init__(self, size):
+        self.size, self.pos = size, 0
+
+    def read(self, n):
+        n = max(0, min(n, self.size - self.pos))
+        if not n:
+            return b""
+        first, last = self.pos // 4096, (self.pos + n - 1) // 4096
+        blob = b"".join((b"MX5-FLEX USB TEST %013d " % i) * 128 for i in range(first, last + 1))
+        start = self.pos - first * 4096
+        self.pos += n
+        return blob[start:start + n]
+
+
+def _download_with_retries(session, open_source, size, timeout, reopen=None):
+    """One whole download, tried up to DOWNLOAD_ATTEMPTS times. Returns (session, attempts): the
+    session may be a new one if the device had to be opened again. Raises DownloadFailed (or
+    RemoteFail) when it could not be done. Nothing here can send flash, erase or reboot."""
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        t0 = time.time()
+        try:
+            src = open_source()
+            try:
+                session.download(src, size, timeout, attempt)
+            finally:
+                close = getattr(src, "close", None)
+                if close:
+                    close()
+            _note(f"download attempt {attempt} of {DOWNLOAD_ATTEMPTS}: OK, {size} bytes in {time.time() - t0:.1f}s")
+            return session, attempt
+        except DownloadFailed as e:
+            _note(f"download attempt {attempt} of {DOWNLOAD_ATTEMPTS} FAILED after {time.time() - t0:.1f}s: {e}")
+            if attempt == DOWNLOAD_ATTEMPTS:
+                raise
+            ok = False
+            try:
+                ok = session.recover_after_failed_download(size)
+            except TransportError as e2:
+                _note(f"  recover: {e2}")
+            if not ok and reopen:
+                try:
+                    session = reopen(session)
+                    ok = session.in_command_mode()
+                    _note("  recover: opened the device again; it " + ("answers commands" if ok else "does not answer"))
+                except TransportError as e2:
+                    _note(f"  recover: could not open the device again: {e2}")
+            if not ok:
+                raise DownloadFailed(e.stage, f"{e.why} [and the device could not be made ready for another try]",
+                                     e.chunk, e.chunks, e.sent, e.size)
 
 
 # =========================================================================== fastboot-shaped front
@@ -113,9 +311,10 @@ def _secs(t0):
     return f"[{time.time() - t0:7.3f}s]"
 
 
-def run_on_session(session: Session, args, timeout):
+def run_on_session(session: Session, args, timeout, reopen=None):
     """Run ONE already-allow-listed command on an open session. Returns (rc, text) worded like
-    Google's fastboot. `devices` is handled by the caller (it needs no session)."""
+    Google's fastboot. `devices` is handled by the caller (it needs no session). reopen(session)
+    -> a new session on the same device, for a download retry after the link was lost."""
     t0 = time.time()
     done = lambda: f"Finished. Total time: {time.time() - t0:.3f}s"
     fail = lambda prefix, e: (1, f"{prefix}FAILED (remote: '{e}')\nfastboot: error: Command failed")
@@ -143,6 +342,7 @@ def run_on_session(session: Session, args, timeout):
         if verb == "flash" and len(args) == 3:
             part, path = args[1], args[2]
             size = os.path.getsize(path)
+            not_sent = never_sent(part)
             # No sparse splitting here, on purpose: refuse (nothing sent) if the image would need it.
             try:
                 mx = session.getvar("max-download-size", timeout)
@@ -150,26 +350,69 @@ def run_on_session(session: Session, args, timeout):
                 limit = int(m.group(1), 0) if m else None
             except RemoteFail:
                 limit = None
+            except TransportError as e:
+                return 1, f"FAILED ({e})\n{not_sent}\nfastboot: error: Command failed"
             if limit is not None and size > limit:
                 return 1, (f"Sending '{part}' FAILED (image is {size} bytes, larger than the device's "
                            f"max-download-size {limit}; this transport does not split images)\n"
-                           f"fastboot: error: Command failed")
+                           f"{not_sent}\nfastboot: error: Command failed")
             kb = size // 1024
             ts = time.time()
+            # The download only fills the device's memory, so a failed one may be tried again
+            # (whole, from the first byte). flash:<part> is sent ONCE, after a download that went
+            # through without any error, and is never repeated.
             try:
-                with open(path, "rb") as f:
-                    session.download(f, size, timeout)
+                session, tries = _download_with_retries(session, lambda: open(path, "rb"), size, timeout, reopen)
             except RemoteFail as e:
-                return fail(f"Sending '{part}' ({kb} KB) ", e)
-            out = [f"Sending '{part}' ({kb} KB) OKAY {_secs(ts)}"]
+                rc, text = fail(f"Sending '{part}' ({kb} KB) ", e)
+                return rc, text.replace("\nfastboot: error", f"\n{not_sent}\nfastboot: error")
+            except TransportError as e:
+                return 1, f"Sending '{part}' ({kb} KB) FAILED ({e})\n{not_sent}\nfastboot: error: Command failed"
+            out = [f"Sending '{part}' ({kb} KB) OKAY {_secs(ts)}" + (f" (try {tries} of {DOWNLOAD_ATTEMPTS})" if tries > 1 else "")]
+            if on_write_begins:
+                try:
+                    on_write_begins()
+                except Exception as e:
+                    return 1, "\n".join(out + [f"FAILED (could not start the write: {e})", not_sent,
+                                               "fastboot: error: Command failed"])
             tw = time.time()
+            _note(f"sending flash:{part} now (from here the device may be changed; never retried)")
             try:
                 session.simple(f"flash:{part}", timeout)
             except RemoteFail as e:
                 rc, text = fail(f"Writing '{part}' ", e)
                 return rc, "\n".join(out + [text])
+            except TransportError as e:
+                # flash:<part> WAS sent (or may have been): never claim nothing was written
+                return 1, "\n".join(out + [f"Writing '{part}' FAILED ({e})", "fastboot: error: Command failed"])
             out.append(f"Writing '{part}' OKAY {_secs(tw)}")
             return 0, "\n".join(out + [done()])
+        if verb == USB_TEST_VERB and len(args) == 2:
+            size = int(args[1])
+            session = DownloadOnlySession(session.link)        # getvar and download only, by construction
+            try:
+                mx = session.getvar("max-download-size", timeout)
+                m = re.search(r"(0x[0-9a-fA-F]+|\d+)", mx or "")
+                limit = int(m.group(1), 0) if m else None
+            except RemoteFail:
+                limit = None
+            if limit is not None and size > limit:
+                return 1, (f"Sending 'usb-test' FAILED (the test data is {size} bytes, larger than the "
+                           f"device's max-download-size {limit})\nfastboot: error: Command failed")
+            kb = size // 1024
+            ts = time.time()
+            wrap = (lambda old: DownloadOnlySession(reopen(old).link)) if reopen else None
+            try:
+                session, tries = _download_with_retries(session, lambda: Pattern(size), size, timeout, wrap)
+            except RemoteFail as e:
+                return fail(f"Sending 'usb-test' ({kb} KB) ", e)
+            except TransportError as e:
+                return 1, f"Sending 'usb-test' ({kb} KB) FAILED ({e})\nfastboot: error: Command failed"
+            secs = max(time.time() - ts, 1e-6)
+            return 0, "\n".join([f"Sending 'usb-test' ({kb} KB) OKAY {_secs(ts)}"
+                                 + (f" (try {tries} of {DOWNLOAD_ATTEMPTS})" if tries > 1 else ""),
+                                 f"usb-test: {size} bytes in {secs:.1f}s = {size / secs / 1e6:.1f} MB/s, tries: {tries}",
+                                 "(download only: no write command was sent)", done()])
     except TransportError as e:
         return 1, f"FAILED ({e})\nfastboot: error: Command failed"
     return 1, f"fastboot: error: unsupported command for the libusb transport: {verb}"
@@ -180,29 +423,62 @@ def run(args, serial=None, timeout=10):
     args = list(args)
     if not args:
         return 0, ""
+    big = args[0] in ("flash", USB_TEST_VERB)          # the steps that move the whole image
+    not_sent = f"\n{never_sent(args[1])}" if args[0] == "flash" and len(args) == 3 else ""
+    if big:
+        del last_details[:]
     try:
         usb = _Usb()
     except TransportError as e:
-        return 255, f"<error: {e}>"
+        return 255, f"<error: {e}>{not_sent}"
     try:
+        if big:
+            usb.capture_debug()
+            _note(f"libusb {usb.version()} from {_lib_path}; chunk {CHUNK} bytes, timeout {timeout}s per transfer, "
+                  f"up to {DOWNLOAD_ATTEMPTS} whole-download tries")
         found = usb.find()
         if args == ["devices"]:
             return 0, "\n".join(f"{d.serial}\tfastboot" for d in found)
         if serial:
             found = [d for d in found if d.serial == serial]
         if not found:
-            return 1, "< waiting for any device >\nfastboot: error: no fastboot device found"
+            return 1, f"< waiting for any device >\nfastboot: error: no fastboot device found{not_sent}"
         if len(found) > 1:
-            return 1, "fastboot: error: more than one device is connected"
+            return 1, f"fastboot: error: more than one device is connected{not_sent}"
+        if big:
+            _note(usb.describe(found[0]))
         try:
             link = usb.open(found[0])
         except TransportError as e:
-            return 1, f"FAILED ({e})\nfastboot: error: Command failed"
+            return 1, f"FAILED ({e}){not_sent}\nfastboot: error: Command failed"
+        links = [link]
+        def reopen(_old):
+            """Close the link, wait for the same device to be there again, open it."""
+            try:
+                links[-1].close()
+            except Exception:
+                pass
+            want = found[0].serial
+            end = time.time() + 15
+            while True:
+                again = [d for d in usb.find() if d.serial == want]
+                if len(again) == 1:
+                    _note("  recover: " + usb.describe(again[0]))
+                    links.append(usb.open(again[0]))
+                    return Session(links[-1])
+                if time.time() > end:
+                    raise TransportError("the device did not come back within 15 seconds")
+                time.sleep(0.5)
         try:
-            return run_on_session(Session(link), args, timeout)
+            return run_on_session(Session(link), args, timeout, reopen if big else None)
         finally:
-            link.close()
+            try:
+                links[-1].close()
+            except Exception:
+                pass
     finally:
+        if big:
+            usb.end_debug()
         usb.close()
 
 
@@ -255,6 +531,13 @@ class _ConfigDescriptor(Structure):
                 ("bNumInterfaces", c_uint8), ("bConfigurationValue", c_uint8), ("iConfiguration", c_uint8),
                 ("bmAttributes", c_uint8), ("MaxPower", c_uint8),
                 ("interface", POINTER(_Interface)), ("extra", c_void_p), ("extra_length", c_int)]
+
+
+class _Version(Structure):
+    _fields_ = [("major", c_uint16), ("minor", c_uint16), ("micro", c_uint16), ("nano", c_uint16),
+                ("rc", c_char_p), ("describe", c_char_p)]
+
+_LOG_CB = ctypes.CFUNCTYPE(None, c_void_p, c_int, c_char_p)
 
 
 _lib = None
@@ -323,8 +606,9 @@ def _why_not_loaded(tried):
 
 
 class _Found:
-    def __init__(self, dev, serial, iface, ep_in, ep_out):
+    def __init__(self, dev, serial, iface, ep_in, ep_out, endpoints=()):
         self.dev, self.serial, self.iface, self.ep_in, self.ep_out = dev, serial, iface, ep_in, ep_out
+        self.endpoints = list(endpoints)        # (address, bmAttributes, wMaxPacketSize) of the interface
 
 
 class _Link:
@@ -339,7 +623,7 @@ class _Link:
                                                ctypes.byref(view, done), len(data) - done,
                                                byref(n), int(timeout * 1000))
             if rc != 0:
-                raise TransportError(f"USB write failed (libusb error {rc})")
+                raise UsbError("USB write failed", rc, _error_name(self.lib, rc)[2:], done + n.value)
             done += n.value
 
     def read(self, size, timeout):
@@ -348,8 +632,29 @@ class _Link:
         rc = self.lib.libusb_bulk_transfer(self.handle, self.f.ep_in, buf, size, byref(n),
                                            int(timeout * 1000))
         if rc != 0:
-            raise TransportError(f"USB read failed (libusb error {rc})")
+            raise UsbError("USB read failed", rc, _error_name(self.lib, rc)[2:])
         return bytes(buf[:n.value])
+
+    def _rc(self, what, rc):
+        return f"{what} -> {rc}{_error_name(self.lib, rc) if rc else ' (ok)'}"
+
+    def clear_halt(self):
+        """Clear a halted (stalled) endpoint on both ends. Returns what happened, as text."""
+        try:
+            self.lib.libusb_clear_halt.argtypes = [c_void_p, c_ubyte]
+            return "; ".join(self._rc(f"clear_halt(0x{ep:02x})", self.lib.libusb_clear_halt(self.handle, ep))
+                             for ep in (self.f.ep_out, self.f.ep_in))
+        except Exception as e:
+            return f"clear_halt not possible: {e}"
+
+    def reset(self):
+        """Ask the system to reset the device (a real re-enumeration on macOS and Linux; with
+        WinUSB on Windows libusb can only reset the pipes)."""
+        try:
+            self.lib.libusb_reset_device.argtypes = [c_void_p]
+            return self._rc("reset_device", self.lib.libusb_reset_device(self.handle))
+        except Exception as e:
+            return f"reset_device not possible: {e}"
 
     def close(self):
         try:
@@ -374,6 +679,78 @@ class _Usb:
         self._refs = []
         self.lib.libusb_exit(self.ctx)
 
+    def version(self):
+        try:
+            self.lib.libusb_get_version.restype = POINTER(_Version)
+            v = self.lib.libusb_get_version().contents
+            return f"{v.major}.{v.minor}.{v.micro}.{v.nano}"
+        except Exception as e:
+            return f"(version unknown: {e})"
+
+    SPEEDS = {1: "low (1.5 Mbit/s)", 2: "full (12 Mbit/s, USB 1.1)", 3: "high (480 Mbit/s, USB 2)",
+              4: "super (5 Gbit/s, USB 3)", 5: "super+ (10 Gbit/s)"}
+
+    def describe(self, found):
+        """One line about the device for the log: speed, interface, endpoints (never the serial)."""
+        try:
+            self.lib.libusb_get_device_speed.argtypes = [c_void_p]
+            sp = self.lib.libusb_get_device_speed(found.dev)
+            speed = self.SPEEDS.get(sp, f"unknown ({sp})")
+        except Exception as e:
+            speed = f"unknown ({e})"
+        eps = ", ".join(f"0x{a:02x} {'IN' if a & 0x80 else 'OUT'} {('control', 'iso', 'bulk', 'interrupt')[t & 3]} "
+                        f"wMaxPacketSize {m}" for a, t, m in found.endpoints) or "(not read)"
+        return (f"device: USB speed {speed}; fastboot interface {found.iface} claimed; endpoints: {eps}; "
+                f"using OUT 0x{found.ep_out:02x}, IN 0x{found.ep_in:02x}")
+
+    def capture_debug(self, head=150, tail=350):
+        """libusb's own debug output for this context into last_details (first `head` and last
+        `tail` lines), not onto the screen. Best effort: older libusb has no log callback."""
+        self._dbg = {"head": [], "tail": [], "n": 0, "max": (head, tail), "cb": None}
+        d = self._dbg
+        def on_line(_ctx, _level, text):
+            try:
+                line = (text or b"").decode("utf-8", "replace").rstrip()
+                d["n"] += 1
+                if len(d["head"]) < head:
+                    d["head"].append(line)
+                else:
+                    d["tail"].append(line)
+                    if len(d["tail"]) > tail:
+                        del d["tail"][0]
+            except Exception:
+                pass
+        try:
+            d["cb"] = _LOG_CB(on_line)
+            self.lib.libusb_set_log_cb.argtypes = [c_void_p, _LOG_CB, c_int]
+            self.lib.libusb_set_log_cb.restype = None
+            self.lib.libusb_set_log_cb(self.ctx, d["cb"], 3)             # global + this context: nothing to stderr
+            self.lib.libusb_set_option.argtypes = [c_void_p, c_int]      # the level is the variadic part
+            self.lib.libusb_set_option(self.ctx, 0, c_int(4))            # LIBUSB_OPTION_LOG_LEVEL = DEBUG
+        except Exception as e:
+            _note(f"libusb debug output not available: {e}")
+            d["cb"] = None
+
+    def end_debug(self):
+        d = getattr(self, "_dbg", None)
+        if not d:
+            return
+        try:
+            if d["cb"] is not None:
+                self.lib.libusb_set_option(self.ctx, 0, c_int(0))
+                self.lib.libusb_set_log_cb(self.ctx, ctypes.cast(None, _LOG_CB), 3)
+        except Exception:
+            pass
+        if d["n"]:
+            _note(f"libusb debug output ({d['n']} lines" + (f", the first {len(d['head'])} and last {len(d['tail'])} kept" if d["n"] > len(d["head"]) + len(d["tail"]) else "") + "):")
+            for line in d["head"]:
+                _note("  | " + line)
+            if d["n"] > len(d["head"]) + len(d["tail"]):
+                _note("  | ...")
+            for line in d["tail"]:
+                _note("  | " + line)
+        self._dbg = None
+
     def find(self):
         """Every attached device exposing the fastboot interface (class ff / 42 / 03)."""
         lib, out = self.lib, []
@@ -387,11 +764,11 @@ class _Usb:
                 hit = self._fastboot_interface(dev)
                 if not hit:
                     continue
-                iface, ep_in, ep_out, iserial = hit
+                iface, ep_in, ep_out, iserial, eps = hit
                 serial = self._serial(dev, iserial)
                 dev = lib.libusb_ref_device(dev)
                 self._refs.append(dev)
-                out.append(_Found(dev, serial, iface, ep_in, ep_out))
+                out.append(_Found(dev, serial, iface, ep_in, ep_out, eps))
         finally:
             lib.libusb_free_device_list(lst, 1)
         return out
@@ -416,8 +793,10 @@ class _Usb:
                             (FB_CLASS, FB_SUBCLASS, FB_PROTOCOL):
                         continue
                     ep_in = ep_out = None
+                    eps = []
                     for e in range(alt.bNumEndpoints):
                         ep = alt.endpoint[e]
+                        eps.append((ep.bEndpointAddress, ep.bmAttributes, ep.wMaxPacketSize))
                         if ep.bmAttributes & 0x03 != 0x02:      # bulk only
                             continue
                         if ep.bEndpointAddress & 0x80:
@@ -425,7 +804,7 @@ class _Usb:
                         else:
                             ep_out = ep_out or ep.bEndpointAddress
                     if ep_in and ep_out:
-                        return alt.bInterfaceNumber, ep_in, ep_out, dd.iSerialNumber
+                        return alt.bInterfaceNumber, ep_in, ep_out, dd.iSerialNumber, eps
         finally:
             lib.libusb_free_config_descriptor(cfg)
         return None
