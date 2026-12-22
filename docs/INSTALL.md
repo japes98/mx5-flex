@@ -31,7 +31,8 @@ HeadRush MX5, and you can go back to the original firmware at any time.
 - The MX5's **power supply** and a **USB cable**.
 - A **Mac** (Apple Silicon or Intel) or a **Windows PC** (64-bit), with about **7 GB of free
   disk space**. The app needs it for a short time while it builds the firmware.
-- About **15 minutes**.
+- About **15 minutes on a Mac**. On Windows, allow **30 to 60 minutes**: building the firmware
+  is much slower there (see step 3).
 
 You don't need to know any commands. The app does the work and tells you exactly what to do with
 the pedal.
@@ -153,7 +154,19 @@ The install keeps your rigs, presets and other files. Still, we recommend a copy
 ### Step 3 of 4: building your firmware
 
 The app builds the firmware from the two updaters, then checks it, file by file, against a
-second copy it builds from scratch. This takes about 5 minutes. You don't need to do anything.
+second copy it builds from scratch. You don't need to do anything.
+
+**How long this takes depends a lot on your computer:**
+
+| Computer | Building + checking |
+|---|---|
+| Mac with Apple Silicon | about 2 minutes |
+| Windows on a recent PC | about 30 minutes |
+| Windows on an older PC (10+ years) | about 50 minutes |
+
+On Windows it's much slower than on a Mac, mainly because Windows checks every file the app
+writes. The progress bar keeps moving and the timer keeps counting while it works. Leave it
+running, and don't let the computer go to sleep.
 
 <img src="images/app-05-building.png" alt="Building and checking" width="700">
 
