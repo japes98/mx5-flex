@@ -708,6 +708,12 @@ def test_macos_disks():
 
 
 def test_linux_disks():
+    if sys.platform == "win32":
+        # The fake sysfs has real Linux names such as "pci0000:00", and Windows does not allow
+        # ":" in a file name. The Linux disk provider never runs on Windows; the macOS and Linux
+        # legs run this test.
+        print("     SKIP (Windows): the fake Linux sysfs uses names with ':', which Windows does not allow")
+        return
     work = tempfile.mkdtemp(prefix="hrtest-linux-")
     try:
         vol = _mounted_volume(work, _report(sound="fail"))
