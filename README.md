@@ -2,6 +2,12 @@
 
 Run Flex Prime firmware on your HeadRush MX5.
 
+> ### 🆕 Desktop app for Mac and Windows (test build)
+>
+> No command line needed. **[Download the app](https://github.com/japes98/mx5-flex/releases)**
+> and follow the **[step-by-step install guide with screenshots](https://github.com/japes98/mx5-flex/blob/desktop-app/docs/INSTALL.md)**.
+> Please read the warning below first.
+
 > ### ⚠️ Unofficial. Not affiliated with HeadRush. At your own risk.
 >
 > **This is an independent community project.** It is not made, endorsed or supported
