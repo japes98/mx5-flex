@@ -235,7 +235,7 @@ def run(args):
     except Exception as e:  # noqa: BLE001
         return A._on_unexpected(ui, logger, e, flow="diagnose")
     finally:
-        logger.close()
+        A._finish(logger, args)
 
 
 def _collect_report(ui, logger, disks, before):
@@ -315,7 +315,9 @@ def _offer_next(ui, logger, args, flex, mx5):
     ui.say(ui.bold("Finished!") + f" Your MX5 is {done}.")
     if verb == "install":
         ui.say("  If it asks about loading your last saved state, either answer is fine.")
-        ui.say("  To add NAM files, songs and more, see 'Adding your own sounds' in the README.")
+        ui.say(ui.t("  To add NAM files, songs and more, see 'Adding your own sounds' in the README.",
+                    "  To add NAM files, songs and more, see " + ui.link("Adding your own sounds") +
+                    " on the MX5-flex page on GitHub."))
         ui.say("  To go back to the original firmware: ./mx5-flex restore")
     else:
         ui.say("  Your rigs and presets should be just as you left them.")

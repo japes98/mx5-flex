@@ -23,6 +23,7 @@ assert the rbin condition. All of it runs non-root via debugfs (brew e2fsprogs).
 """
 from __future__ import annotations
 import os, subprocess, tempfile
+from . import ipath
 from . import slim
 
 # Components whose executable must be neutered to a no-op if present. Each is
@@ -77,12 +78,12 @@ def assert_no_rbin(img: str):
                            f"build a hybrid that could flash the control surface: {rbins[:10]}")
 
 def _stub_file(img, path, mode):
-    tf = tempfile.NamedTemporaryFile("w", suffix=".stub", delete=False)
+    tf = tempfile.NamedTemporaryFile("w", suffix=".stub", delete=False, encoding="utf-8", newline="\n")
     try:
         tf.write(_STUB); tf.close()
         # keep it a regular executable owned by root:0
         new_mode = 0o100000 | 0o755
-        _dbg_script(img, [f'rm "{path}"', f'write {tf.name} "{path}"',
+        _dbg_script(img, [f'rm "{path}"', f'write {slim.dq(tf.name)} "{path}"',
                           f'sif "{path}" mode 0{new_mode:o}',
                           f'sif "{path}" uid 0', f'sif "{path}" gid 0'])
     finally:
@@ -101,10 +102,10 @@ def _strip_qml_sysex(img, report):
     if len(kept) == len(lines):
         report["qml_sysex"] = "no DFU SysEx line found (left unchanged)"
         return
-    tf = tempfile.NamedTemporaryFile("w", suffix=".qml", delete=False)
+    tf = tempfile.NamedTemporaryFile("w", suffix=".qml", delete=False, encoding="utf-8", newline="\n")
     try:
         tf.write("".join(kept)); tf.close()
-        _dbg_script(img, [f'rm "{QML_ASSIGNMENT}"', f'write {tf.name} "{QML_ASSIGNMENT}"',
+        _dbg_script(img, [f'rm "{QML_ASSIGNMENT}"', f'write {slim.dq(tf.name)} "{QML_ASSIGNMENT}"',
                           f'sif "{QML_ASSIGNMENT}" mode 0{mode:o}',
                           f'sif "{QML_ASSIGNMENT}" uid {uid}', f'sif "{QML_ASSIGNMENT}" gid {gid}'])
         report["qml_sysex"] = f"stripped {len(lines)-len(kept)} DFU SysEx line(s)"
@@ -116,10 +117,10 @@ def _mask_service(img, unit_path, report):
     anything that pulls it, including socket activation) cannot start. Also drop
     its enable links."""
     meta = slim.capture_metadata(img)
-    base = os.path.basename(unit_path)
+    base = ipath.basename(unit_path)
     # drop any .wants enable links first
     for p, (_u, _g, m) in meta.items():
-        if os.path.basename(p) == base and _is(m, 0o120000) and ".wants/" in p:
+        if ipath.basename(p) == base and _is(m, 0o120000) and ".wants/" in p:
             _dbg_script(img, [f'rm "{p}"'])
             report["dropped_links"].append(p)
     # replace the unit with a symlink to /dev/null (mask)
@@ -140,7 +141,7 @@ def neutralize(img: str, disable_services=None) -> dict:
     # 1. stub the dangerous executables (match by basename, anywhere in the tree)
     for stem, required in STUB_COMPONENTS.items():
         hits = [p for p, (_u, _g, m) in meta.items()
-                if os.path.basename(p) == stem and _is(m, 0o100000)]
+                if ipath.basename(p) == stem and _is(m, 0o100000)]
         for p in hits:
             _stub_file(img, p, meta[p][2])
             report["stubbed"].append(p)
@@ -160,7 +161,7 @@ def neutralize(img: str, disable_services=None) -> dict:
     for stem in DROP_ENABLE_LINKS:
         units = {stem + suf for suf in _DROP_SUFFIXES}
         links = [p for p, (_u, _g, m) in meta.items()
-                 if os.path.basename(p) in units and _is(m, 0o120000) and ".wants/" in p]
+                 if ipath.basename(p) in units and _is(m, 0o120000) and ".wants/" in p]
         for p in links:
             _dbg_script(img, [f'rm "{p}"'])
             report["dropped_links"].append(p)
@@ -169,7 +170,7 @@ def neutralize(img: str, disable_services=None) -> dict:
     for stem in (disable_services if disable_services is not None else DISABLE_SERVICES_DEFAULT):
         unit = stem if stem.endswith(".service") else stem + ".service"
         meta2 = slim.capture_metadata(img)
-        unit_path = next((p for p in meta2 if os.path.basename(p) == unit
+        unit_path = next((p for p in meta2 if ipath.basename(p) == unit
                           and not p.endswith(".wants/" + unit)), None)
         _mask_service(img, unit_path or f"/etc/systemd/system/{unit}", report)
 

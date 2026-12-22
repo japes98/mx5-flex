@@ -9,7 +9,7 @@ Required:
   * e2fsprogs: debugfs, e2fsck, resize2fs, mke2fs, dumpe2fs  (build/verify the ext4)
   * fastboot                                                 (recon + flashing)
 Optional:
-  * 7z / 7za        (only to crack a Windows .exe SFX installer; the Mac .zip needs nothing)
+  * 7zz / 7z / 7za  (only to crack a Windows .exe SFX installer; the Mac .zip needs nothing)
   * shellcheck      (developers only — lint the on-device shell assets)
 """
 from __future__ import annotations
@@ -51,14 +51,14 @@ def _install_hint(what: str) -> str:
         return {
             "e2fsprogs": "brew install e2fsprogs",
             "fastboot":  "brew install android-platform-tools",
-            "7z":        "brew install p7zip   (optional)",
+            "7z":        "brew install sevenzip   (optional: only for the Windows updaters)",
             "shellcheck":"brew install shellcheck   (optional, developers)",
         }[what]
     # Linux: give the three common package managers.
     return {
         "e2fsprogs": "apt install e2fsprogs | dnf install e2fsprogs | pacman -S e2fsprogs",
         "fastboot":  "apt install android-sdk-platform-tools | dnf install android-tools | pacman -S android-tools",
-        "7z":        "apt install p7zip-full | dnf install p7zip | pacman -S p7zip   (optional)",
+        "7z":        "apt install 7zip | dnf install p7zip | pacman -S p7zip   (optional: only for the Windows updaters)",
         "shellcheck":"apt install shellcheck | dnf install ShellCheck | pacman -S shellcheck   (optional, developers)",
     }[what]
 
@@ -91,8 +91,8 @@ def run(verbose: bool = True) -> int:
                   f"{shutil.which('fastboot')}  {_version('fastboot')}" if fb else _install_hint("fastboot")))
 
     # optional
-    sevenz = shutil.which("7z") or shutil.which("7za")
-    lines.append(("optional", "7z/7za", bool(sevenz),
+    sevenz = shutil.which("7zz") or shutil.which("7z") or shutil.which("7za")
+    lines.append(("optional", "7zz/7z/7za", bool(sevenz),
                   f"{sevenz}" if sevenz else _install_hint("7z")))
     sc = shutil.which("shellcheck")
     lines.append(("optional", "shellcheck", bool(sc),

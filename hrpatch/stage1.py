@@ -34,6 +34,7 @@ partition). See docs.
 """
 from __future__ import annotations
 import os, re, subprocess, hashlib, tempfile
+from . import ipath
 from . import slim, hybrid, neutralize, backup, stage0
 
 ASSETS = os.path.join(os.path.dirname(__file__), "assets")
@@ -181,7 +182,7 @@ def install_usb_guard(img: str, data_mp: str, report: dict):
     hybrid._write_file(img, USB_GUARD_PATH, guard, mode=0o100755)
     hybrid._write_file(img, f"/etc/systemd/system/{USB_GUARD_SERVICE}",
                        _GUARD_SERVICE_BODY.format(data_mp=data_mp, usb_img=usb_img, usb_flag=usb_flag))
-    hybrid._mkdir_p(img, os.path.dirname(GUARD_DROPIN))
+    hybrid._mkdir_p(img, ipath.dirname(GUARD_DROPIN))
     hybrid._write_file(img, GUARD_DROPIN, _GUARD_DROPIN_BODY)
     report.setdefault("changes", []).append(
         f"usb guard: {USB_GUARD_SERVICE} (Before {APP_UNIT}; floor {FREE_FLOOR_MIB} MiB on {data_mp})")
@@ -222,7 +223,7 @@ _OVL_FRESH_SERVICE_BODY = (
 
 
 def write_build_id(img: str, build_id: str, report: dict):
-    hybrid._mkdir_p(img, os.path.dirname(BUILD_ID_PATH))
+    hybrid._mkdir_p(img, ipath.dirname(BUILD_ID_PATH))
     hybrid._write_file(img, BUILD_ID_PATH, build_id + "\n", mode=0o100644)
     report["build_id"] = build_id
 
@@ -304,7 +305,7 @@ def assert_controller_flash_blocked(img: str):
     neutralize.assert_no_rbin(img)
     meta = slim.capture_metadata(img)
     for stem in ("az01-update", "az01-data-mkfs", "az01config"):
-        for p in [p for p in meta if os.path.basename(p) == stem and (meta[p][2] & 0o170000) == 0o100000]:
+        for p in [p for p in meta if ipath.basename(p) == stem and (meta[p][2] & 0o170000) == 0o100000]:
             data = subprocess.run(["debugfs", "-R", f'cat "{p}"', img],
                                   capture_output=True, text=True).stdout
             if "neutralised by hrpatch" not in data:
@@ -345,7 +346,7 @@ def _install_backup_gadget(img: str, report: dict):
         text = open(os.path.join(backup.ASSETS, asset)).read()
         hybrid._write_file(img, dst, text, mode=0o100000 | mode)
     lrel, ltarget = backup.ADDED_SYMLINK
-    hybrid._mkdir_p(img, os.path.dirname(lrel))
+    hybrid._mkdir_p(img, ipath.dirname(lrel))
     hybrid._symlink(img, lrel, ltarget)
     report.setdefault("changes", []).append(
         f"backup gadget injected: {[d for d,_a,_m in backup.ADDED_FILES]} + enable link {lrel}")
@@ -362,7 +363,7 @@ def install_diagnostic(img: str, report: dict):
     probe = open(os.path.join(ASSETS, STAGE1_PROBE_ASSET)).read()
     hybrid._write_file(img, STAGE1_PROBE_PATH, probe, mode=0o100755)
     hybrid._write_file(img, f"/etc/systemd/system/{STAGE1_PROBE_SERVICE}", _STAGE1_PROBE_SERVICE_BODY)
-    hybrid._mkdir_p(img, os.path.dirname(STAGE1_PROBE_DROPIN))
+    hybrid._mkdir_p(img, ipath.dirname(STAGE1_PROBE_DROPIN))
     hybrid._write_file(img, STAGE1_PROBE_DROPIN, _STAGE1_PROBE_DROPIN_BODY)
     report.setdefault("changes", []).append(
         f"Stage 1 probe: {STAGE1_PROBE_SERVICE} + LUN drop-in on {BACKUP_SERVICE} (reads mali0/fb0/"
@@ -371,7 +372,7 @@ def install_diagnostic(img: str, report: dict):
 
 def _evil_enable_links(meta):
     return [p for p, (_u, _g, m) in meta.items()
-            if os.path.basename(p) == APP_UNIT and (m & 0o170000) == 0o120000
+            if ipath.basename(p) == APP_UNIT and (m & 0o170000) == 0o120000
             and (".wants/" in p or ".requires/" in p)]
 
 
@@ -432,7 +433,7 @@ def install_live(img: str, report: dict):
     # keep the app enabled: ensure an enable link exists (Flex ships one; assert it)
     if not _evil_enable_links(meta):
         raise RuntimeError("Stage 1 live: evil.service has no enable link — the app would not start.")
-    hybrid._mkdir_p(img, os.path.dirname(JOURNALD_DROPIN))
+    hybrid._mkdir_p(img, ipath.dirname(JOURNALD_DROPIN))
     hybrid._write_file(img, JOURNALD_DROPIN, _JOURNALD_DROPIN_BODY)
     hybrid._mkdir_p(img, "/var/log/journal")   # presence makes journald persist immediately
     report.setdefault("changes", []).append(
@@ -477,7 +478,7 @@ def assert_stage1_scripts_stock(img: str, mode: str):
     for p, kind in ((hybrid.BIND_SCRIPT, "shell"),
                     (f"/etc/systemd/system/{hybrid.BIND_SERVICE}", "unit")):
         if hybrid._exists(img, p):
-            items.append((os.path.basename(p), hybrid._cat(img, p), kind))
+            items.append((ipath.basename(p), hybrid._cat(img, p), kind))
     if mode == "diag":
         items.append((STAGE1_PROBE_ASSET, open(os.path.join(ASSETS, STAGE1_PROBE_ASSET)).read(), "shell"))
         items.append((STAGE1_PROBE_SERVICE, _STAGE1_PROBE_SERVICE_BODY, "unit"))
@@ -485,7 +486,7 @@ def assert_stage1_scripts_stock(img: str, mode: str):
         for p, kind in (("/usr/local/sbin/az01-backup.sh", "shell"),
                         (f"/etc/systemd/system/{BACKUP_SERVICE}", "unit")):
             if hybrid._exists(img, p):
-                items.append((os.path.basename(p), hybrid._cat(img, p), kind))
+                items.append((ipath.basename(p), hybrid._cat(img, p), kind))
     stage0.assert_scripts_use_only_stock_commands(img, items)
 
 
@@ -529,7 +530,7 @@ def swap_lockscreen_logo(img: str, report: dict, logo_png: str | None = None):
     if "File not found" in stat or not stat.strip():
         raise RuntimeError(f"logo swap: {LOGO_PATH} not present in the Flex rootfs — refusing.")
     slim._run_debugfs_script(img, [
-        f'rm "{LOGO_PATH}"', f'write {src} "{LOGO_PATH}"',
+        f'rm "{LOGO_PATH}"', f'write {slim.dq(src)} "{LOGO_PATH}"',
         f'sif "{LOGO_PATH}" mode 0100644', f'sif "{LOGO_PATH}" uid 0', f'sif "{LOGO_PATH}" gid 0'])
     report.setdefault("changes", []).append(f"logo: {LOGO_PATH} <- {os.path.basename(src)}")
 
@@ -588,7 +589,7 @@ def inject_release_notes_notice(img: str, report: dict):
         with open(tmp, "wb") as f:
             f.write(modified)
         slim._run_debugfs_script(img, [
-            f'rm "{RELNOTES_PATH}"', f'write {tmp} "{RELNOTES_PATH}"',
+            f'rm "{RELNOTES_PATH}"', f'write {slim.dq(tmp)} "{RELNOTES_PATH}"',
             f'sif "{RELNOTES_PATH}" mode 0100644', f'sif "{RELNOTES_PATH}" uid 0',
             f'sif "{RELNOTES_PATH}" gid 0'])
     finally:

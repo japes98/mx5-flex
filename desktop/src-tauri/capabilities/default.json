@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The installer window: file pickers, opening the log / downloads page, engine events.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "dialog:allow-open",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://www.headrushfx.com/downloads" },
+        { "url": "https://github.com/japes98/mx5-flex#adding-your-own-sounds" }
+      ]
+    },
+    "opener:allow-reveal-item-in-dir"
+  ]
+}

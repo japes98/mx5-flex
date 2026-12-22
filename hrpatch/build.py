@@ -17,7 +17,9 @@ rootfs plus ONLY the enumerated changes.
 """
 from __future__ import annotations
 import os, tempfile, lzma, hashlib, subprocess, shutil, time, json
+from . import ipath
 from . import installer, containers as C, slim, neutralize, recon, hybrid, stage1 as _stage1, backup
+from .tmpdirs import owned_work
 
 # boot files the MX5 U-Boot needs, lifted from the MX5 rootfs /boot into the hybrid
 MX5_BOOT_FILES = ["boot.scr.uimg", "rk3288-az05-hg04.dtb"]
@@ -62,13 +64,13 @@ def _inject_mx5_boot(slim_img, mx5_rootfs_img, work, report):
         if not _dbg_exists(mx5_rootfs_img, src):
             report["boot_missing"].append(name); continue
         tmp = os.path.join(work, f"boot-{name}")
-        subprocess.run(["debugfs", "-R", f'dump "{src}" {tmp}', mx5_rootfs_img],
+        subprocess.run(["debugfs", "-R", f'dump "{src}" {slim.dq(tmp)}', mx5_rootfs_img],
                        capture_output=True, text=True)
         if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
             report["boot_missing"].append(name); continue
         dst = f"/boot/{name}"
         lines = ([f'rm "{dst}"'] if _dbg_exists(slim_img, dst) else []) + [
-            f'write {tmp} "{dst}"', f'sif "{dst}" mode 0100644',
+            f'write {slim.dq(tmp)} "{dst}"', f'sif "{dst}" mode 0100644',
             f'sif "{dst}" uid 0', f'sif "{dst}" gid 0']
         slim._run_debugfs_script(slim_img, lines)
         report["boot_injected"].append(name)
@@ -179,7 +181,7 @@ def _build_base(flex_installer, mx5_installer, work, *, include_optional=False,
     # shared gates
     neutralize.assert_no_rbin(base_img)
     hybrid.assert_data_isolated(base_img, data_mp=_iso.get("data_mp"),
-                                data_unit_base=os.path.basename(_iso.get("data_mount_unit", "")))
+                                data_unit_base=ipath.basename(_iso.get("data_mount_unit", "")))
     if mx5 and mx5["mx5_rootfs_img"]:
         hybrid.assert_hybrid_boot_layout(base_img)
     if strip_features:
@@ -277,6 +279,7 @@ def _stage1_caveats(mode, report, ctx):
 
 
 # ------------------------------------------------------------------ two-image Stage 1 build
+@owned_work("hrstage1-")
 def build_stage1(flex_installer, mx5_installer, out_diag, out_live, *, work=None,
                  include_optional=False, make_update_img=True, cache_dir=None, print_timings=True,
                  swap_logo=False, logo_png=None):
@@ -289,7 +292,6 @@ def build_stage1(flex_installer, mx5_installer, out_diag, out_live, *, work=None
     v7.7; the low-level default stays OFF so a plain no-logo reference build is still possible."""
     if not mx5_installer:
         raise ValueError("Stage 1 needs the MX5 installer (for the boot files + HG04 identity).")
-    work = work or tempfile.mkdtemp(prefix="hrstage1-")
     timer = _Timer(enabled=print_timings)
     with timer.step("build base (slim once)"):
         base_img, ctx = _build_base(flex_installer, mx5_installer, work,
@@ -303,6 +305,7 @@ def build_stage1(flex_installer, mx5_installer, out_diag, out_live, *, work=None
             "flex_sha": ctx["flex_sha"], "timings": timer.report()}
 
 
+@owned_work("hrstage1-")
 def build_one(flex_installer, mx5_installer, out_img, mode, *, work=None,
               include_optional=False, make_update_img=False, cache_dir=None, print_timings=False,
               swap_logo=True, logo_png=None):
@@ -315,7 +318,6 @@ def build_one(flex_installer, mx5_installer, out_img, mode, *, work=None,
         raise ValueError(f"unknown Stage 1 mode {mode!r}")
     if not mx5_installer:
         raise ValueError("Stage 1 needs the MX5 installer (for the boot files + HG04 identity).")
-    work = work or tempfile.mkdtemp(prefix="hrstage1-")
     timer = _Timer(enabled=print_timings)
     base_img, ctx = _build_base(flex_installer, mx5_installer, work,
                                 include_optional=include_optional, strip_features=True,
@@ -356,6 +358,7 @@ def _say(progress, msg):
         print(f"  [gate] {msg}", flush=True)
 
 
+@owned_work("hrs1gate-")
 def assert_stage1_matches_reference(candidate_rootfs_img, flex_installer, mx5_installer, mode,
                                     work=None, progress=False, swap_logo=False, logo_png=None):
     """THE STAGE 1 FLASH GATE (v7.0 review item 1). Prove `candidate_rootfs_img` is the official
@@ -368,7 +371,6 @@ def assert_stage1_matches_reference(candidate_rootfs_img, flex_installer, mx5_in
     pass progress=True for flushed step output."""
     if mode not in _stage1.MODES:
         raise ValueError(f"unknown Stage 1 mode {mode!r}")
-    work = work or tempfile.mkdtemp(prefix="hrs1gate-")
     # 1. the Flex baseline must be the pinned official rootfs
     _say(progress, "1/6 pinning the Flex installer (official rootfs SHA-256) …")
     flex_rootfs_img, flex_sha = _extract_flex_rootfs(flex_installer, os.path.join(work, "fx"))
@@ -474,11 +476,11 @@ def _assert_stage1_tree_matches(candidate_rootfs_img, ref_rootfs, flex_rootfs_im
 
 
 # ------------------------------------------------------------------ legacy plain hybrid
+@owned_work("hrbuild-")
 def build_slim_hybrid(flex_installer: str, out_img: str, mx5_installer: str | None = None,
                       include_optional=False, work=None):
     """The original single-image hybrid repack (no Stage 1 wiring, features NOT stripped,
     not flash-ready). Kept for inspection; the flashable Stage 1 images come from build_stage1."""
-    work = work or tempfile.mkdtemp(prefix="hrbuild-")
     base_img, ctx = _build_base(flex_installer, mx5_installer, work,
                                 include_optional=include_optional, strip_features=False)
     raw = open(base_img, "rb").read()

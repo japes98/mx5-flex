@@ -3,6 +3,131 @@
 Unofficial. Tested on one HeadRush MX5. Nothing is flashed, pushed or published by
 the toolkit — you do those steps yourself.
 
+## v7.8.2 — folders with spaces, and a firmware 2.7 check
+- **Folders with a space in their name no longer break the build.** Every local file named in
+  a `debugfs` command is now quoted (`slim.dq`, 15 places). Before, if the toolkit was unzipped
+  into a folder with a space, or the build or temp folder had one, boot files went missing from
+  the image and the build stopped safely at `assert_hybrid_boot_layout`. Nothing was sent to the
+  MX5 in that case. New `tests/test_spaces.py` builds and checks in folders with spaces.
+- **The install now asks you to confirm your MX5 is on firmware 2.7 first** (check under
+  Global Settings → Info). The tool can't read the firmware version itself. If you answer
+  "no" it stops with "Update it with HeadRush's MX5 2.7 updater first". The bootloader check
+  is unchanged. README "What you need" says the same (`test_app_requires_firmware_27`).
+- Desktop app (not released): it has its own wording where the terminal tool names a command
+  ("To install Flex Prime again, choose Upgrade."), and its intros say what it accepts (the
+  Mac .zip or .app, or the Windows version). The terminal tool's wording is unchanged.
+- For Windows: debugfs scripts are passed as a script file instead of through `/dev/stdin`
+  (same output on macOS and Linux), and on Windows the gate reads the image's files through
+  debugfs alone, without copying its tree to the computer's disk.
+- For Windows: files written into the image keep Unix line ends, and a 7-Zip that cannot
+  start is treated like one that found nothing. On macOS and Linux both give the same bytes
+  and the same answers as before.
+- Desktop app (not released): **a part that is there but cannot be loaded or run is reported
+  with the system's own reason**, not as "missing". On Windows the bundled `libusb-1.0.dll` came
+  out of the tools build without the "execute" right, Windows refused to load it, and the app
+  said "missing some of its parts: fastboot". Now: "the USB connection (libusb) couldn't be
+  loaded: <file>: <what the system said>", and for a tool "debugfs is here but can't be run
+  (<file>): <reason>". `build-tools.sh` makes every shipped program and library readable and
+  executable. New command `check-tools` loads libusb (and starts it), runs each e2fsprogs tool
+  and the bundled 7-Zip, and prints each failure with its reason; CI runs it right after the
+  tools build and, on Windows, again on the copy the installer puts on the disk. The terminal
+  tool's messages for missing tools are unchanged.
+- Desktop app (not released): **the app uses only its own libusb**, loaded by its full path
+  from the app's tools folder, the same rule as for 7-Zip; a copy elsewhere on the computer is
+  never used, and `HRPATCH_LIBUSB` is ignored there. The tools check at the start of every flow
+  now also starts libusb (`libusb_init` / `libusb_exit`, no device is touched), so a USB layer
+  that cannot start stops at step 1 with libusb's own error, not after the build. The terminal
+  tool finds libusb as before.
+- Desktop app (not released): **a failed USB transfer before the write says so, and is retried.**
+  First test on an old Windows PC: every small command worked, then sending the firmware failed
+  with libusb error -9 (`LIBUSB_ERROR_PIPE`) and the app said the MX5 "may have been changed",
+  although `flash:rootfs` had never been sent. (HeadRush's own updater fails on the same PC.) Now:
+  - The data goes only to the MX5's memory until `flash:<part>` is sent. A failure before that
+    is retried as a WHOLE download, up to 3 times (clear the halt, reset, or finish the abandoned
+    download with zeros; a partly sent download is never continued). `flash:<part>` is sent once
+    and never retried. The allow-list, the hash pins and the pre-write check are unchanged.
+  - If `flash:<part>` was never sent the app says "Nothing was written to your MX5. It will start
+    as before." and what to try; on Windows it names the USB 3.0 problem of some older computers
+    and a USB 2.0 hub. "May have been changed" is kept for a failure after `flash:<part>`.
+  - Stop and Quit are locked from the moment `flash:<part>` is sent, not while the firmware is
+    still being sent (libusb route; with Google's fastboot program the lock begins as before).
+  - The log says where it failed ("download failed in data chunk 1 of 448 (0 of 469762048 bytes
+    sent): USB write failed (libusb error -9, LIBUSB_ERROR_PIPE)"), the libusb version, USB speed,
+    the interface and both endpoints with their packet size, and libusb's own debug output for
+    the flash step. Never the serial number or the unlock code.
+  - No change to how a transfer that works is made: the same commands, the same 1 MiB pieces
+    (HeadRush's own Windows updater also sends 1 MiB per transfer, with libusb 1.0.24).
+- Desktop app (not released): **a hang after a finished Revert on a Mac is fixed.** The MX5 was
+  written and had restarted, but the app stayed on "Don't unplug" until it was force-quit:
+  `libusb_exit` had deadlocked inside libusb against its own hotplug thread, because the MX5
+  was detaching at that moment. Every fastboot command used to make and destroy its own libusb
+  context. Now there is ONE context per engine process, made when first needed (the tools check
+  at step 1 starts it) and never shut down by a flow; and the libusb calls that can block with
+  no timeout of their own (close, release_interface, reset_device, clear_halt, exit) run on a
+  side thread with a deadline. One that does not come back is noted in the log and left
+  behind; the flow goes on.
+- **The restart after a written image no longer waits 10 minutes for an answer.** An MX5 that
+  restarts at once may never confirm the `reboot` command; the tool then sat on "Don't unplug"
+  although the MX5 had already restarted. Now `reboot` waits 15 seconds; with no answer, a
+  device that is gone from update mode counts as restarted and the install ends normally, and
+  only one that is still there gets "written, but the MX5 didn't confirm its restart". Once the
+  image is written the screen says "Written. Restarting your MX5 ...", not "don't unplug".
+- Desktop app (not released): libusb's debug level is set with the fixed-argument
+  `libusb_set_debug`, not the variadic `libusb_set_option` (unreliable from Python on Apple
+  silicon), and the log says which call was made. A reused firmware's SHA-256 is taken before
+  and after its content check, and that value is what the pre-write check compares against.
+- Desktop app (not released): **a USB test that needs no build** ("Run the USB test" on the start
+  screen, `hrpatch usb-test --json`). It reads the same values from the MX5 as an install, then
+  only sends 448 MiB of made-up data into the MX5's memory (as much as the real firmware, same
+  pieces, same retries) and reports the speed or the error. The allow-list gained exactly one
+  shape for it, `usb-test-download <bytes>`, which can only put `getvar:` and `download:` on the
+  wire: no unlock, no `flash:`, no `erase:`, no reboot. libusb route only.
+- Desktop app (not released): **a finished firmware is reused if it is identical to the known-good
+  one**, also after an app update. Before, any change to the code meant a new build and check
+  (50 minutes on an old PC). Now a finished image in the build folder is checked (size,
+  `e2fsck -fn`, ext4 features, every path with its type, mode, owner and content hash, and the
+  hardlink structure) against values pinned in `hrpatch/knowngood.py`; on an exact match the app
+  offers "Use it" and skips build and gate. Anything else builds and checks as before. CI fails
+  unless all three platforms build exactly the pinned firmware. The check took 6 seconds on the
+  full image on Linux (the gate: many minutes).
+- Desktop app (not released): the Windows installer no longer asks you to accept the GPL (using
+  the software needs no acceptance); LICENSE is still installed with the app. On Windows the
+  hints while waiting for the MX5 say "a USB port on the back of the computer, not a hub".
+- **Temp folders are removed again.** Each build and each check unpacked several hundred MB
+  into the system temp folder and left it there (`hrs1gate-*`, `hrstock-*`, `hrstage1-*`,
+  `hrmatch-*`, `hrbackup-*` and others), so a few runs could fill the disk. Every folder the
+  toolkit makes for itself is now removed when the step ends: on success, on an error and on
+  Stop (`hrpatch/tmpdirs.py`, `owned_work`). A folder you pass with `work=` is still yours.
+  `inspect` and `unpack` no longer leave their extraction behind either. Folders left by
+  earlier versions are not touched: delete those names from your temp folder once by hand.
+- Desktop app (not released): all temp work is inside the app's build folder (`build/tmp`),
+  cleared at the start of every run, and removed at the end (also by the window when Stop
+  ended the build). The unpacked updaters (`build/work`) and the stock image are removed at
+  the end as well, and only the newest cached base image is kept. What stays is the finished
+  firmware, one cached base image and the logs. The free-space message says where and how
+  much: "there isn't enough free space on this Mac's drive / on drive C: ... 3641 MB free,
+  about 6144 MB needed", then how much to free.
+- Desktop app: headrushfx.com/downloads is a link on the start screen and in both intros,
+  which name exactly what to download ("Flex Prime 5.2.0 Firmware Updater" and "MX5 2.7
+  Firmware Updater", Mac or Windows). "Adding your own sounds" at the end is a link to that
+  README section on GitHub. Links open in your browser; the window can open those two pages
+  and nothing else, and the app still downloads nothing.
+- For Windows: paths INSIDE the firmware image now always follow Linux rules
+  (`hrpatch/ipath.py`), on every platform. Before, they went through `os.path`, and on
+  Windows that treats a backslash as a separator, so systemd's unit name
+  `media-az01\x2dinternal.mount` was cut to `x2dinternal.mount` (45 places in `hybrid`,
+  `neutralize`, `stage0`, `stage1`, `build`, `backup`). macOS and Linux builds are unchanged.
+  Two tests keep it that way on every platform: the builders, the gates and a whole build are
+  run again under Windows path rules, and a scan refuses any new `os.path` name call in the
+  engine that is not listed as a path on this computer.
+- Desktop app: it only ever runs the 7-Zip it ships. With no bundled 7-Zip it says so instead
+  of using one that happens to be installed.
+- CI: an installer is offered for download only after all three platforms built the same
+  file tree. Installers from a run where that comparison failed, or did not happen, are
+  deleted.
+- The firmware and everything that writes to the MX5 are unchanged from v7.8: a build in a
+  folder with spaces gives the same file tree as the v7.8 image (7951 entries).
+
 ## v7.8.1 — wording and README
 - While flashing there is now one line, "Installing ... 0:45 (usually takes about a
   minute)". The odd "This is normal. Keep the MX5 plugged in." line is gone.

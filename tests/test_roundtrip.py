@@ -12,8 +12,102 @@ Run:  python3 tests/test_roundtrip.py
 import sys, os, hashlib, lzma, struct, shutil, tempfile, io
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hrpatch import containers as C, installer as I
+from hrpatch.slim import dq as _dq          # quote local paths in debugfs commands (folders with spaces)
 
 def _xz(b): return lzma.compress(b, preset=1)
+
+
+# ---------------------------------------------------------------------------- fixtures, portably
+# The fixtures are small root filesystems made from a folder on this computer. Windows cannot hold
+# everything an MX5 filesystem holds: no file name with a backslash (systemd's
+# "media-az01\x2dinternal.mount"), no ext4 symbolic links, and text files get "\r\n". So on Windows
+# (or anywhere with HRTEST_FIXTURES=portable, which is how this route is tested on Linux) those
+# pieces never touch the disk: they are remembered here and put straight into the image by debugfs,
+# and the rest of the folder is copied in by debugfs too instead of `mke2fs -d`. The engine itself
+# never uses `mke2fs -d`. On macOS and Linux nothing changes: real files, real links, `mke2fs -d`.
+from hrpatch import slim as _slim
+FX_PORTABLE = os.name == "nt" or os.environ.get("HRTEST_FIXTURES") == "portable"
+_FX_LATER = []          # (folder on this computer, name inside it, "file"|"link", bytes|target)
+_MKFS = ["mke2fs", "-q", "-F", "-t", "ext4", "-b", "1024", "-I", "128",
+         "-O", "^has_journal,^64bit,^metadata_csum_seed,^orphan_file"]
+
+_builtin_open = open
+def open(file, mode="r", *args, **kw):          # noqa: A001 - on purpose, for this file only
+    """Text files the tests WRITE always get "\n" line ends and UTF-8, on every platform: many of
+    them go into an image or are compared byte for byte. Everything else is the normal open()."""
+    if isinstance(mode, str) and "b" not in mode and any(c in mode for c in "wax") and len(args) < 2:
+        kw.setdefault("newline", "\n")
+        if len(args) < 1:
+            kw.setdefault("encoding", "utf-8")
+    return _builtin_open(file, mode, *args, **kw)
+
+def _fx_key(folder):
+    return os.path.normcase(os.path.abspath(folder))
+
+def _fx_symlink(target, folder, name):
+    """A symbolic link `folder/name` -> target in a fixture tree."""
+    if not FX_PORTABLE:
+        os.symlink(target, os.path.join(folder, name)); return
+    if any(f == _fx_key(folder) and n == name for f, n, _k, _v in _FX_LATER) \
+            or ("\\" not in name and os.path.lexists(os.path.join(folder, name))):
+        raise FileExistsError(name)
+    _FX_LATER.append((_fx_key(folder), name, "link", target))
+
+def _fx_write_text(folder, name, text):
+    """A text file `folder/name` in a fixture tree whose NAME Windows may not be able to hold."""
+    if not FX_PORTABLE:
+        open(os.path.join(folder, name), "w").write(text); return
+    _FX_LATER[:] = [e for e in _FX_LATER if not (e[0] == _fx_key(folder) and e[1] == name)]
+    _FX_LATER.append((_fx_key(folder), name, "file", text.encode("utf-8")))
+
+def _typed(*paths):
+    """Paths as lines typed at the terminal prompt, in the one form that is right on every
+    platform: quoted. (Unquoted, the terminal reads a backslash as an escape, which is correct for a
+    path dragged into a Mac or Linux terminal and wrong for C:\\Users\\... The app never types: it
+    hands paths over through the JSON screen, tested in tests/test_desktop.py.)"""
+    return "".join('"%s"\n' % p for p in paths)
+
+def _dbgw(img, script):
+    """Run a debugfs script that changes `img` (from a script file: see slim.debugfs_script)."""
+    return _slim.debugfs_script(img, script, write=True)
+
+def _fx_mkfs(tree, img, blocks, label=None):
+    """Make the ext4 image `img` holding the fixture folder `tree`."""
+    import subprocess
+    lab = ["-L", label] if label else []
+    if not FX_PORTABLE:
+        subprocess.run(_MKFS + lab + ["-d", tree, img, blocks], check=True, capture_output=True, text=True)
+        return
+    subprocess.run(_MKFS + lab + [img, blocks], check=True, capture_output=True, text=True)
+    root = _fx_key(tree)
+    def inside(host_folder):                      # "/etc/systemd" for a folder under the tree
+        rel = os.path.relpath(host_folder, root).replace(os.sep, "/")
+        return "" if rel == "." else "/" + rel
+    script, extra = [], tempfile.mkdtemp(prefix="hrfx-")
+    try:
+        for dp, dns, fns in os.walk(root):
+            dns.sort()
+            for dn in dns:
+                script.append(f'mkdir "{inside(dp)}/{dn}"')
+            for fn in sorted(fns):
+                dst = f"{inside(dp)}/{fn}"
+                script += [f'write {_dq(os.path.join(dp, fn))} "{dst}"', f'sif "{dst}" mode 0100644']
+        n = 0
+        for folder, name, kind, value in _FX_LATER:
+            if not (folder == root or folder.startswith(root + os.sep)):
+                continue
+            dst = f"{inside(folder)}/{name}"
+            if kind == "link":
+                script.append(f'symlink "{dst}" "{value}"')
+            else:
+                tmp = os.path.join(extra, str(n)); n += 1
+                _builtin_open(tmp, "wb").write(value)
+                script += [f'write {_dq(tmp)} "{dst}"', f'sif "{dst}" mode 0100644']
+        p = _dbgw(img, "\n".join(script) + "\nquit\n")
+        bad = [l for l in (p.stdout + "\n" + p.stderr).splitlines() if any(m in l for m in _slim._DBG_ERR_MARKERS)]
+        assert not bad, "fixture could not be put into the image:\n" + "\n".join(bad[:20])
+    finally:
+        shutil.rmtree(extra, ignore_errors=True)
 
 def _synthetic_mx5(devices_hex="0763301a", compatible="inmusic,hg04"):
     """A tiny but real MX5 FDT upgrade image with two payloads."""
@@ -143,10 +237,7 @@ def test_slim_trim_in_place_preserves_fidelity():
         open(os.path.join(tree, "keep", "data"), "wb").write(b"keepme")
         src = os.path.join(work, "src.img")
         # match the appliance: 1K blocks, no journal/64bit/csum_seed, 128-byte inodes
-        subprocess.run(["mke2fs","-q","-F","-t","ext4","-b","1024","-I","128",
-                        "-O","^has_journal,^64bit,^metadata_csum_seed,^orphan_file",
-                        "-L","root","-d",tree,src,"16384"], check=True,
-                       capture_output=True, text=True)
+        _fx_mkfs(tree, src, "16384", label="root")
         # stamp setuid + a non-root gid; add a hardlink; add a capability xattr.
         script = "\n".join([
             'sif "/usr/bin/busybox" mode 0104755',
@@ -156,8 +247,7 @@ def test_slim_trim_in_place_preserves_fidelity():
             'ea_set "/keep/data" security.capability '
             '010000020000000000000000000000000000000000000000',
             'quit', ''])
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",src], input=script,
-                       capture_output=True, text=True)
+        _dbgw(src, script)
         # normalize link counts (debugfs ln doesn't bump the count; e2fsck recounts)
         subprocess.run(["e2fsck","-fy",src], capture_output=True, text=True)
 
@@ -211,9 +301,7 @@ def test_slim_trim_rejects_oversize():
         # ~1.5 MiB of real data so the minimum size exceeds a tiny target
         open(os.path.join(tree, "big"), "wb").write(b"\xa5" * (1500 * 1024))
         src = os.path.join(work, "src.img")
-        subprocess.run(["mke2fs","-q","-F","-t","ext4","-b","1024","-I","128",
-                        "-O","^has_journal,^64bit,^metadata_csum_seed,^orphan_file",
-                        "-d",tree,src,"8192"], check=True, capture_output=True, text=True)
+        _fx_mkfs(tree, src, "8192")
         try:
             slim.trim_in_place(src, os.path.join(work,"out.img"), target_blocks_1k=512)
         except RuntimeError as e:
@@ -251,9 +339,7 @@ def test_slim_keeps_must_keep_content():
             open(os.path.join(tree, rel), "wb").write(b"keep\x00" * 64)
         open(os.path.join(tree, "usr/share/man/man1/foo.1"), "wb").write(b"manpage")
         src = os.path.join(work, "src.img")
-        subprocess.run(["mke2fs","-q","-F","-t","ext4","-b","1024","-I","128",
-                        "-O","^has_journal,^64bit,^metadata_csum_seed,^orphan_file",
-                        "-d",tree,src,"16384"], check=True, capture_output=True, text=True)
+        _fx_mkfs(tree, src, "16384")
         subprocess.run(["e2fsck","-fy",src], capture_output=True, text=True)
 
         out = os.path.join(work, "out.img")
@@ -299,9 +385,7 @@ def test_stage1_logo_swap():
         orig = os.path.join(tree, "usr/Evil/Resources/LockScreenLogo.png")
         open(orig, "wb").write(b"\x89PNG\r\n\x1a\n" + b"ORIGINAL-LOGO" * 32)
         src = os.path.join(work, "src.img")
-        subprocess.run(["mke2fs","-q","-F","-t","ext4","-b","1024","-I","128",
-                        "-O","^has_journal,^64bit,^metadata_csum_seed,^orphan_file",
-                        "-d",tree,src,"8192"], check=True, capture_output=True, text=True)
+        _fx_mkfs(tree, src, "8192")
         subprocess.run(["e2fsck","-fy",src], capture_output=True, text=True)
 
         # the bundled asset exists and is a PNG
@@ -593,26 +677,22 @@ def test_neutralize_controller_risks():
         # az01-reset-bootcount writes a bootcount reg absent under HG04 -> must be stubbed + unlinked
         open(os.path.join(tree, "usr/bin/az01-reset-bootcount"), "wb").write(b"#!/bin/sh\nwrite bootcount\n")
         open(os.path.join(tree, "etc/systemd/system/az01-reset-bootcount.service"), "wb").write(b"[Unit]\n")
-        os.symlink("../az01-reset-bootcount.service",
-                   os.path.join(tree, "etc/systemd/system/multi-user.target.wants/az01-reset-bootcount.service"))
+        _fx_symlink("../az01-reset-bootcount.service",
+                    os.path.join(tree, "etc/systemd/system/multi-user.target.wants"), "az01-reset-bootcount.service")
         open(os.path.join(tree, "etc/systemd/system/touch-fw-update.service"), "wb").write(b"[Unit]\n")
-        os.symlink("../touch-fw-update.service",
-                   os.path.join(tree, "etc/systemd/system/multi-user.target.wants/touch-fw-update.service"))
+        _fx_symlink("../touch-fw-update.service",
+                    os.path.join(tree, "etc/systemd/system/multi-user.target.wants"), "touch-fw-update.service")
         qml = os.path.join(tree, "usr/Evil/Assignments/HG04_Control_Surface_MIDI_1_Device.qml")
         open(qml, "wb").write(b'x\nMidi.sendSysEx("F0 00 01 05 00 1A 72 00 00 F7")\ny\n')
         open(os.path.join(tree, "usr/Evil/Firmware/firmware.json"), "wb").write(b'{"version":"10.065"}')
         src = os.path.join(work, "src.img")
-        subprocess.run(["mke2fs","-q","-F","-t","ext4","-b","1024","-I","128",
-                        "-O","^has_journal,^64bit,^metadata_csum_seed,^orphan_file",
-                        "-d",tree,src,"16384"], check=True, capture_output=True, text=True)
+        _fx_mkfs(tree, src, "16384")
 
         # 1. with a rogue *.rbin present, the build must refuse
         from hrpatch import slim as _slim
         bad = src + ".bad"; shutil.copyfile(src, bad)
         tf = os.path.join(work, "x.rbin"); open(tf, "wb").write(b"!Rbn\x00")
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",bad],
-                       input=f'write {tf} /usr/Evil/Firmware/UpdateImage.rbin\nquit\n',
-                       text=True, capture_output=True)
+        _dbgw(bad, f'write {_dq(tf)} /usr/Evil/Firmware/UpdateImage.rbin\nquit\n')
         try:
             neutralize.assert_no_rbin(bad)
         except RuntimeError:
@@ -650,9 +730,7 @@ def test_neutralize_controller_risks():
         tree2 = os.path.join(work, "src2"); os.makedirs(os.path.join(tree2, "usr/bin"))
         open(os.path.join(tree2, "usr/bin/x"), "wb").write(b"x")
         src2 = os.path.join(work, "src2.img")
-        subprocess.run(["mke2fs","-q","-F","-t","ext4","-b","1024","-I","128",
-                        "-O","^has_journal,^64bit,^metadata_csum_seed,^orphan_file",
-                        "-d",tree2,src2,"2048"], check=True, capture_output=True, text=True)
+        _fx_mkfs(tree2, src2, "2048")
         try:
             neutralize.neutralize(src2)
         except RuntimeError:
@@ -664,9 +742,7 @@ def test_neutralize_controller_risks():
 
 def _mk_ext4(src_tree, path, blocks="16384"):
     import subprocess
-    subprocess.run(["mke2fs","-q","-F","-t","ext4","-b","1024","-I","128",
-                    "-O","^has_journal,^64bit,^metadata_csum_seed,^orphan_file",
-                    "-d",src_tree,path,blocks], check=True, capture_output=True, text=True)
+    _fx_mkfs(src_tree, path, blocks)
 
 DATA_PARTUUID = "931ad49d-ad59-0849-833a-9bf00af5b60e"   # the real MX5/Flex data PARTUUID
 
@@ -679,15 +755,15 @@ def _write_real_data_units(tree, data_mp, data_unit_name, extra_bind=None):
     for d in ("boot", sd, sd + "/local-fs.target.wants", "usr/sbin", "etc/az01"):
         os.makedirs(os.path.join(tree, d), exist_ok=True)
     # data mount unit — NO Type=, matched by PARTUUID; Requires az01-internal-mkfs
-    open(os.path.join(tree, sd, data_unit_name), "w").write(
+    _fx_write_text(os.path.join(tree, sd), data_unit_name,
         f"[Unit]\nDescription=Mount {data_mp}\nDefaultDependencies=no\n"
         "Requires=az01-internal-mkfs.service\nRequiresMountsFor=/media\n"
         "Conflicts=umount.target\nAfter=az01-internal-mkfs.service\n"
         "Before=local-fs.target umount.target\n\n"
         f"[Mount]\nWhat=PARTUUID={DATA_PARTUUID}\nWhere={data_mp}\n\n"
         "[Install]\nWantedBy=local-fs.target\n")
-    os.symlink(f"../{data_unit_name}",
-               os.path.join(tree, sd, "local-fs.target.wants", data_unit_name))
+    _fx_symlink(f"../{data_unit_name}",
+                os.path.join(tree, sd, "local-fs.target.wants"), data_unit_name)
     # the real overlays: etc.mount/var.mount Require overlayfs-setup; upperdirs on data
     ov = ("[Unit]\nDescription=Writable {mp} via OverlayFS\nDefaultDependencies=no\n"
           "Requires=overlayfs-setup.service\nConflicts=umount.target\n"
@@ -720,7 +796,7 @@ def _write_real_data_units(tree, data_mp, data_unit_name, extra_bind=None):
     if extra_bind:
         # a unit that BIND-mounts the data path (What=<data_mp>) — Flex's
         # media-az01\\x2dinternal.mount (v5.7 review item 5)
-        open(os.path.join(tree, sd, extra_bind), "w").write(
+        _fx_write_text(os.path.join(tree, sd), extra_bind,
             f"[Unit]\nDescription=Bind {data_mp} to /media/az01-internal\n"
             f"DefaultDependencies=no\nRequiresMountsFor={data_mp}\nAfter={data_unit_name}\n"
             "Before=local-fs.target\n\n"
@@ -794,9 +870,7 @@ def test_hybrid_guards():
 
         # extlinux in /boot -> refused
         ext = os.path.join(work, "ext.img"); shutil.copyfile(good, ext)
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",ext],
-                       input='mkdir /boot/extlinux\nwrite /dev/null /boot/extlinux/extlinux.conf\nquit\n',
-                       capture_output=True, text=True)
+        _dbgw(ext, 'mkdir /boot/extlinux\nwrite /dev/null /boot/extlinux/extlinux.conf\nquit\n')
         try:
             hybrid.assert_hybrid_boot_layout(ext)
         except RuntimeError as e:
@@ -807,8 +881,7 @@ def test_hybrid_guards():
         # a loose zImage in / -> refused
         loose = os.path.join(work, "loose.img"); shutil.copyfile(good, loose)
         tf = os.path.join(work, "z"); open(tf, "wb").write(b"K")
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",loose],
-                       input=f'write {tf} /zImage\nquit\n', capture_output=True, text=True)
+        _dbgw(loose, f'write {_dq(tf)} /zImage\nquit\n')
         try:
             hybrid.assert_hybrid_boot_layout(loose)
         except RuntimeError as e:
@@ -818,8 +891,7 @@ def test_hybrid_guards():
 
         # missing /boot/zImage -> refused
         nokern = os.path.join(work, "nokern.img"); shutil.copyfile(good, nokern)
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",nokern],
-                       input='rm /boot/zImage\nquit\n', capture_output=True, text=True)
+        _dbgw(nokern, 'rm /boot/zImage\nquit\n')
         subprocess.run(["e2fsck","-fy",nokern], capture_output=True, text=True)
         try:
             hybrid.assert_hybrid_boot_layout(nokern)
@@ -830,8 +902,7 @@ def test_hybrid_guards():
 
         # missing /boot/boot.scr.uimg -> refused (the author pre-Stage-1 review, 2026-12-19)
         noscr = os.path.join(work, "noscr.img"); shutil.copyfile(good, noscr)
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",noscr],
-                       input='rm /boot/boot.scr.uimg\nquit\n', capture_output=True, text=True)
+        _dbgw(noscr, 'rm /boot/boot.scr.uimg\nquit\n')
         subprocess.run(["e2fsck","-fy",noscr], capture_output=True, text=True)
         try:
             hybrid.assert_hybrid_boot_layout(noscr)
@@ -897,8 +968,7 @@ def test_stage0_builder():
         tam = os.path.join(work, "tam.img"); shutil.copyfile(out, tam)
         shutil.copyfile(out + recon.FLASH_SIDECAR_SUFFIX, tam + recon.FLASH_SIDECAR_SUFFIX)
         tf = os.path.join(work, "x"); open(tf, "wb").write(b"evil")
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",tam],
-                       input=f'write {tf} /usr/bin/implant\nquit\n', capture_output=True, text=True)
+        _dbgw(tam, f'write {_dq(tf)} /usr/bin/implant\nquit\n')
         subprocess.run(["e2fsck","-fy",tam], capture_output=True, text=True)
         # fix the sidecar sha so only the tree-compare (not a hash) can catch it
         open(tam + recon.FLASH_SIDECAR_SUFFIX, "w").write(__import__("json").dumps(
@@ -911,9 +981,7 @@ def test_stage0_builder():
         dep = os.path.join(work, "dep.img"); shutil.copyfile(out, dep)
         tf2 = os.path.join(work, "u"); open(tf2, "w").write(
             f"[Unit]\nRequiresMountsFor={DMP}\n[Service]\nExecStart=/bin/true\n")
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",dep],
-                       input=f'write {tf2} /etc/systemd/system/sneaky.service\nquit\n',
-                       capture_output=True, text=True)
+        _dbgw(dep, f'write {_dq(tf2)} /etc/systemd/system/sneaky.service\nquit\n')
         subprocess.run(["e2fsck","-fy",dep], capture_output=True, text=True)
         try:
             S0.assert_data_unmounted(dep, DMP, DATA_UNIT)
@@ -952,13 +1020,13 @@ def test_stage0b_app_enable_link_drop():
         open(os.path.join(tree, "lib/systemd/system/keepme.service"), "wb").write(b"[Service]\n")
         img = os.path.join(work, "img.img"); _mk_ext4(tree, img)
         # add the two symlink enable links + a non-.wants symlink to evil.service (must survive)
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",img], input=(
+        _dbgw(img, (
             'symlink /etc/systemd/system/multi-user.target.wants/evil.service '
             '/lib/systemd/system/evil.service\n'
             'symlink /lib/systemd/system/multi-user.target.wants/evil.service '
             '/lib/systemd/system/evil.service\n'
             'symlink /etc/systemd/system/evil.service /lib/systemd/system/evil.service\n'
-            'quit\n'), capture_output=True, text=True)
+            'quit\n'))
         subprocess.run(["e2fsck","-fy",img], capture_output=True, text=True)
 
         rep = {}
@@ -1064,8 +1132,7 @@ def test_stage0b_builder():
         shutil.copyfile(out + recon.FLASH_SIDECAR_SUFFIX, tam + recon.FLASH_SIDECAR_SUFFIX)
         ko = sorted(p for p in meta if p.endswith("snd-soc-rockchip-i2s.ko"))[0]
         short = os.path.join(work, "short.ko"); open(short, "wb").write(b"\x7fELFstripped")
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",tam],
-                       input=f'rm {ko}\nwrite {short} {ko}\nquit\n', capture_output=True, text=True)
+        _dbgw(tam, f'rm {ko}\nwrite {_dq(short)} {ko}\nquit\n')
         subprocess.run(["e2fsck","-fy",tam], capture_output=True, text=True)
         try:
             S0.assert_stage0b_kernel_modules(tam, flex_rootfs)
@@ -1082,8 +1149,7 @@ def test_stage0b_builder():
         # tamper 2: ship the HG12 DTB -> refused
         hg12 = os.path.join(work, "hg12.img"); shutil.copyfile(out, hg12)
         dtf = os.path.join(work, "d"); open(dtf, "wb").write(b"HG12")
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",hg12],
-                       input=f'write {dtf} {S0.FLEX_HG12_DTB}\nquit\n', capture_output=True, text=True)
+        _dbgw(hg12, f'write {_dq(dtf)} {S0.FLEX_HG12_DTB}\nquit\n')
         subprocess.run(["e2fsck","-fy",hg12], capture_output=True, text=True)
         try:
             S0.assert_stage0b_kernel_modules(hg12, flex_rootfs)
@@ -1225,7 +1291,7 @@ def test_scripts_use_only_stock_commands():
                 continue
             d = "usr/sbin" if a in ("modprobe", "mountpoint") else "usr/bin"
             try:
-                os.symlink("busybox", os.path.join(tree, d, a))
+                _fx_symlink("busybox", os.path.join(tree, d), a)
             except FileExistsError:
                 pass
         # systemctl is a REAL file on PATH, not a busybox applet
@@ -1793,11 +1859,10 @@ def test_flash_sidecar_content_gate():
                   "mkdir /etc", "mkdir /etc/systemd", "mkdir /etc/systemd/system",
                   "mkdir /etc/systemd/system/multi-user.target.wants"]
         for dst, asset, _m in BK.ADDED_FILES:
-            script.append(f'write {os.path.join(BK.ASSETS, asset)} {dst}')
+            script.append(f'write {_dq(os.path.join(BK.ASSETS, asset))} {dst}')
         lrel, ltar = BK.ADDED_SYMLINK
         script += [f'symlink {lrel} {ltar}', "quit", ""]
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",bimg], input="\n".join(script),
-                       capture_output=True, text=True)
+        _dbgw(bimg, "\n".join(script))
         subprocess.run(["e2fsck","-fy",bimg], capture_output=True, text=True)
         recon.assert_backup_image_content(bimg)          # must not raise
         _sidecar(bimg, "recon-backup-rootfs")
@@ -1826,10 +1891,9 @@ def test_flash_sidecar_content_gate():
                    "mkdir /etc", "mkdir /etc/systemd", "mkdir /etc/systemd/system",
                    "mkdir /etc/systemd/system/multi-user.target.wants"]
         for dst, asset, _m in BK.ADDED_FILES:
-            script2.append(f'write {os.path.join(BK.ASSETS, asset)} {dst}')
+            script2.append(f'write {_dq(os.path.join(BK.ASSETS, asset))} {dst}')
         script2 += [f'symlink {lrel} ../evil.service', "quit", ""]   # wrong target
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",redir], input="\n".join(script2),
-                       capture_output=True, text=True)
+        _dbgw(redir, "\n".join(script2))
         subprocess.run(["e2fsck","-fy",redir], capture_output=True, text=True)
         try:
             recon.assert_backup_image_content(redir)
@@ -1873,7 +1937,7 @@ def _make_mx5_stock_installer(work, ext4_blocks="8192", with_mounts=False):
             continue
         _d = "usr/sbin" if _a in ("modprobe", "mountpoint") else "usr/bin"
         try:
-            os.symlink("busybox", os.path.join(tree, _d, _a))
+            _fx_symlink("busybox", os.path.join(tree, _d), _a)
         except FileExistsError:
             pass
     open(os.path.join(tree, "usr/bin/systemctl"), "wb").write(b"\x7fELF systemd\n")
@@ -1884,9 +1948,7 @@ def _make_mx5_stock_installer(work, ext4_blocks="8192", with_mounts=False):
         # overlayfs.conf, overlayfs-setup with RequiresMountsFor=/tmp <data>)
         _write_real_data_units(tree, "/media/az01-internal", "media-az01\\x2dinternal.mount")
     ext4 = os.path.join(work, "stock-rootfs" + ("-m" if with_mounts else "") + ".img")
-    subprocess.run(["mke2fs","-q","-F","-t","ext4","-b","1024","-I","128",
-                    "-O","^has_journal,^64bit,^metadata_csum_seed,^orphan_file",
-                    "-L","root","-d",tree,ext4,ext4_blocks], check=True, capture_output=True, text=True)
+    _fx_mkfs(tree, ext4, ext4_blocks, label="root")
     raw = open(ext4, "rb").read()
     stock_sha = hashlib.sha256(raw).hexdigest()
     payloads = [C.Payload("rootfs", "Root filesystem", "xz", lzma.compress(raw, preset=1))]
@@ -1931,8 +1993,7 @@ def test_flash_backup_matches_stock():
         # tamper: add an extra file to the genuine backup -> no longer stock+additions
         tampered = os.path.join(work, "tampered.img"); shutil.copyfile(genuine, tampered)
         tf = os.path.join(work, "extra"); open(tf, "wb").write(b"evil")
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",tampered],
-                       input=f'write {tf} /usr/bin/implant\nquit\n', capture_output=True, text=True)
+        _dbgw(tampered, f'write {_dq(tf)} /usr/bin/implant\nquit\n')
         subprocess.run(["e2fsck","-fy",tampered], capture_output=True, text=True)
         try:
             BK.assert_backup_matches_stock(tampered, installer)
@@ -1951,10 +2012,8 @@ def test_flash_backup_matches_stock():
         # xattr bypass (T-2): add a file capability to a stock file in a genuine backup.
         # Content/mode/owner are unchanged, so only the xattr compare catches it.
         capimg = os.path.join(work, "cap.img"); shutil.copyfile(genuine, capimg)
-        subprocess.run(["debugfs","-w","-f","/dev/stdin",capimg],
-                       input=('ea_set "/usr/bin/az01" security.capability '
-                              '010000020000000000000000000000000000000000000000\nquit\n'),
-                       capture_output=True, text=True)
+        _dbgw(capimg, ('ea_set "/usr/bin/az01" security.capability '
+                              '010000020000000000000000000000000000000000000000\nquit\n'))
         subprocess.run(["e2fsck","-fy",capimg], capture_output=True, text=True)
         try:
             BK.assert_backup_matches_stock(capimg, installer)
@@ -2151,8 +2210,8 @@ def _mk_stage1_flex_tree(work, name="flex1"):
     open(os.path.join(tree, sd, "evil.service"), "w").write(
         "[Unit]\nDescription=HeadRush app\n[Service]\nExecStart=/usr/Evil/Evil\n"
         "[Install]\nWantedBy=multi-user.target\n")
-    os.symlink("../evil.service",
-               os.path.join(tree, sd, "multi-user.target.wants", "evil.service"))
+    _fx_symlink("../evil.service",
+                os.path.join(tree, sd, "multi-user.target.wants"), "evil.service")
     # stubbed dangerous executables (so assert_controller_flash_blocked passes)
     for stem in ("az01-update", "az01-data-mkfs"):
         open(os.path.join(tree, "usr/sbin", stem), "w").write(
@@ -2168,13 +2227,40 @@ def _mk_stage1_flex_tree(work, name="flex1"):
         if a in ("[", "[["):
             continue
         try:
-            os.symlink("busybox", os.path.join(tree, "usr/bin", a))
+            _fx_symlink("busybox", os.path.join(tree, "usr/bin"), a)
         except FileExistsError:
             pass
     # journalctl + systemctl are REAL binaries on PATH (not busybox applets)
     for b in ("journalctl", "systemctl"):
         open(os.path.join(tree, "usr/bin", b), "wb").write(b"\x7fELF systemd\n")
     return tree, DMP
+
+def _synthetic_installer_pair(work):
+    """A Flex updater and an MX5 updater, both made up but REAL in shape (an AZ0x container and an
+    FDT container, each holding a real small ext4), that the whole unchanged pipeline accepts: the
+    build, the flash gate's reference build and the stock restore. Returns
+    (flex_installer, flex_rootfs_sha256, mx5_installer, mx5_rootfs_sha256). The caller pins the two
+    hashes for the length of its test (and puts the pins back); the real pins are never used."""
+    tree, _dmp = _mk_stage1_flex_tree(work, "flexsrc")
+    for d in ("usr/Evil/Resources", "usr/Evil/ReleaseNotes"):
+        os.makedirs(os.path.join(tree, d), exist_ok=True)
+    open(os.path.join(tree, "usr/Evil/Resources/LockScreenLogo.png"), "wb").write(
+        b"\x89PNG\r\n\x1a\n" + b"ORIGINAL-LOGO" * 32)
+    open(os.path.join(tree, "usr/Evil/ReleaseNotes/5.2.0.md"), "wb").write(
+        b"Firmware v5.2.0\n\n### NAM (Neural Amp Modeler)\n- up to 2 NAM A2 Full\n")
+    img = os.path.join(work, "flex-rootfs.img"); _mk_ext4(tree, img, blocks="32768")
+    raw = open(img, "rb").read()
+    payload = lzma.compress(raw, preset=1)
+    off = 0x400                                              # one PART section named rootfs
+    buf = bytearray(off + len(payload))
+    buf[0:4] = b"AZ0x"; buf[0x38:0x38 + 6] = b"rootfs"
+    buf[0xa0:0xa4] = b"PART"
+    buf[0xa4:0xc0] = struct.pack("<IQQQ", 1, off, len(payload), 0)
+    buf[0xc0:0xe0] = hashlib.sha256(payload).digest()
+    buf[off:] = payload
+    flex = os.path.join(work, "flex-installer.img"); open(flex, "wb").write(bytes(buf))
+    mx5, mx5_sha = _make_mx5_stock_installer(work, with_mounts=True)
+    return flex, hashlib.sha256(raw).hexdigest(), mx5, mx5_sha
 
 def _build_stage1_mode(work, name, mode):
     """Build one Stage 1 image (diag or live) on an isolated, feature-matched synthetic Flex
@@ -2263,9 +2349,8 @@ def test_stage1_builder():
             pass
         # N3: re-enabling evil in the diagnostic image fails assert_diagnostic
         en = os.path.join(work, "enabled.img"); shutil.copyfile(dimg, en)
-        subprocess.run(["debugfs", "-w", "-f", "/dev/stdin", en],
-                       input="symlink /etc/systemd/system/multi-user.target.wants/evil.service "
-                             "../evil.service\nquit\n", capture_output=True, text=True)
+        _dbgw(en, "symlink /etc/systemd/system/multi-user.target.wants/evil.service "
+                             "../evil.service\nquit\n")
         try:
             stage1.assert_diagnostic(en)
             assert False, "diagnostic assert must fail when an evil.service enable link remains"
@@ -2278,7 +2363,7 @@ def test_stage1_builder():
         _pu = os.path.join(work, "pullme.service")
         open(_pu, "w").write("[Unit]\nDescription=pull evil\nWants=evil.service\n[Service]\n"
                              "ExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n")
-        subprocess.run(["debugfs","-w","-R",f"write {_pu} /etc/systemd/system/pullme.service",pull],
+        subprocess.run(["debugfs","-w","-R",f"write {_dq(_pu)} /etc/systemd/system/pullme.service",pull],
                        capture_output=True, text=True)
         subprocess.run(["e2fsck","-fy",pull], capture_output=True, text=True)
         try:
@@ -2294,7 +2379,7 @@ def test_stage1_builder():
             open(_realf, "w").write(f"#!/bin/sh\n/sbin/{stem}-real \"$@\"\n")   # NOT stubbed
             subprocess.run(["debugfs", "-w", "-R", f"rm /usr/sbin/{stem}", cfg],
                            capture_output=True, text=True)   # no-op if absent (e.g. az01config)
-            subprocess.run(["debugfs", "-w", "-R", f"write {_realf} /usr/sbin/{stem}", cfg],
+            subprocess.run(["debugfs", "-w", "-R", f"write {_dq(_realf)} /usr/sbin/{stem}", cfg],
                            capture_output=True, text=True)
             subprocess.run(["e2fsck", "-fy", cfg], capture_output=True, text=True)
             try:
@@ -2305,7 +2390,7 @@ def test_stage1_builder():
         # N5: an added *.rbin fails the controller-flash block
         rb = os.path.join(work, "rbin.img"); shutil.copyfile(dimg, rb)
         _rbf = os.path.join(work, "x.rbin"); open(_rbf, "wb").write(b"\x00rbin")
-        subprocess.run(["debugfs", "-w", "-R", f"write {_rbf} /usr/x.rbin", rb],
+        subprocess.run(["debugfs", "-w", "-R", f"write {_dq(_rbf)} /usr/x.rbin", rb],
                        capture_output=True, text=True)
         subprocess.run(["e2fsck", "-fy", rb], capture_output=True, text=True)
         try:
@@ -2375,13 +2460,13 @@ def test_stage1_flash_gate_compare():
         _refused("altered",
                  lambda c: (subprocess.run(["debugfs","-w","-R","rm /usr/sbin/az01-update",c],
                                            capture_output=True,text=True),
-                            subprocess.run(["debugfs","-w","-R",f"write {_altf} /usr/sbin/az01-update",c],
+                            subprocess.run(["debugfs","-w","-R",f"write {_dq(_altf)} /usr/sbin/az01-update",c],
                                            capture_output=True,text=True)),
                  "differs from the reference")
         # REFUSE 2: an added file -> "file set differs" (UNEXPECTED)
         _newf = os.path.join(work, "new"); open(_newf, "w").write("x\n")
         _refused("added",
-                 lambda c: subprocess.run(["debugfs","-w","-R",f"write {_newf} /usr/sneaked-in",c],
+                 lambda c: subprocess.run(["debugfs","-w","-R",f"write {_dq(_newf)} /usr/sneaked-in",c],
                                           capture_output=True,text=True),
                  "file set differs")
         # REFUSE 3: a removed file -> "file set differs" (Missing)
@@ -2511,9 +2596,8 @@ def _mk_ext4_relnotes(path, body, blocks="4096"):
                     "-L", "root", path, blocks], check=True, capture_output=True, text=True)
     d = tempfile.mkdtemp(); f = os.path.join(d, "rn.md"); open(f, "wb").write(body)
     script = ("mkdir /usr\nmkdir /usr/Evil\nmkdir /usr/Evil/ReleaseNotes\n"
-              f'write {f} /usr/Evil/ReleaseNotes/5.2.0.md\nquit\n')
-    subprocess.run(["debugfs", "-w", "-f", "/dev/stdin", path], input=script,
-                   text=True, capture_output=True)
+              f'write {_dq(f)} /usr/Evil/ReleaseNotes/5.2.0.md\nquit\n')
+    _dbgw(path, script)
     shutil.rmtree(d, ignore_errors=True)
 
 
@@ -2521,10 +2605,9 @@ def _overwrite_relnotes(path, body):
     import subprocess
     from hrpatch import stage1
     d = tempfile.mkdtemp(); f = os.path.join(d, "rn.md"); open(f, "wb").write(body)
-    script = (f'rm "{stage1.RELNOTES_PATH}"\nwrite {f} "{stage1.RELNOTES_PATH}"\n'
+    script = (f'rm "{stage1.RELNOTES_PATH}"\nwrite {_dq(f)} "{stage1.RELNOTES_PATH}"\n'
               f'sif "{stage1.RELNOTES_PATH}" mode 0100644\nquit\n')
-    subprocess.run(["debugfs", "-w", "-f", "/dev/stdin", path], input=script,
-                   text=True, capture_output=True)
+    _dbgw(path, script)
     shutil.rmtree(d, ignore_errors=True)
 
 
@@ -2774,7 +2857,7 @@ def test_app_install_restore_fake_fastboot():
         def flashes():
             return [l for l in open(fblog).read().splitlines() if l.split()[:1] == ["flash"]]
 
-        sys.stdin = _FakeIn("skip\nFLASH\n")             # skip the backup, then FLASH
+        sys.stdin = _FakeIn("yes\nskip\nFLASH\n")        # on 2.7, skip the backup, then FLASH
         rc = app.install(["--build-dir", work])
         assert rc == 0, "install should finish"
         assert len(flashes()) == 1, ("install must flash exactly once", flashes())
@@ -2904,7 +2987,7 @@ def test_app_no_traceback_masked_log():
         out = []
         import builtins
         real_print = builtins.print
-        sys.stdin = _FakeIn("skip\n")
+        sys.stdin = _FakeIn("yes\nskip\n")
         rc = app.install(["--build-dir", work])
         assert rc == 1
         logs = []
@@ -3203,7 +3286,7 @@ def test_app_get_both_installers_either_order():
             return prompts
 
         # MX5 first, then Flex
-        ui = _ui_nontty(f"{mx5}\n{flex}\n"); prompts = _capture(ui)
+        ui = _ui_nontty(_typed(mx5, flex)); prompts = _capture(ui)
         f, m = app._get_both_installers(ui)
         assert os.path.abspath(f) == os.path.abspath(flex) and os.path.abspath(m) == os.path.abspath(mx5)
         assert any("Checking the file" in x for x in ui.out), ui.out
@@ -3211,13 +3294,13 @@ def test_app_get_both_installers_either_order():
         assert any("Now drag in the Flex Prime 5.2.0 updater" in p for p in prompts), prompts
 
         # Flex first, then MX5
-        ui = _ui_nontty(f"{flex}\n{mx5}\n"); prompts = _capture(ui)
+        ui = _ui_nontty(_typed(flex, mx5)); prompts = _capture(ui)
         f, m = app._get_both_installers(ui)
         assert os.path.abspath(f) == os.path.abspath(flex) and os.path.abspath(m) == os.path.abspath(mx5)
         assert any("Now drag in the MX5 2.7 updater" in p for p in prompts), prompts
 
         # same file twice, then the right one
-        ui = _ui_nontty(f"{flex}\n{flex}\n{mx5}\n"); _capture(ui)
+        ui = _ui_nontty(_typed(flex, flex, mx5)); _capture(ui)
         f, m = app._get_both_installers(ui)
         assert os.path.abspath(m) == os.path.abspath(mx5)
         assert any("same file" in x.lower() for x in ui.out), ui.out
@@ -3459,7 +3542,9 @@ def test_sounds_backup_find_and_plan():
         found = SB.find_headrush_drives([work])
         assert found == [drive], found
         rels, total, scan_errors = SB.plan_copy(drive)
-        assert "Rigs/a.rig" in rels and "Setlists/s.set" in rels
+        # plan_copy gives paths in this computer's own form ("Rigs\\a.rig" on Windows); they are only
+        # ever joined back onto the drive and the backup folder, never compared with "/" paths.
+        assert os.path.join("Rigs", "a.rig") in rels and os.path.join("Setlists", "s.set") in rels, rels
         assert "._hidden" not in rels and not any(".Trashes" in r for r in rels), rels
         assert total == 2       # "a" + "z"
         assert scan_errors == [], scan_errors
@@ -3695,7 +3780,7 @@ def test_app_second_file_problem_message():
         I.is_windows_updater = lambda p: False
 
         # first = MX5 (valid); second attempts: junk, broken, other; then the real flex
-        ui = _ui_nontty(f"{mx5}\n{junk}\n{broken}\n{other}\n{flex}\n")
+        ui = _ui_nontty(_typed(mx5, junk, broken, other, flex))
         f, m = app._get_both_installers(ui)
         assert os.path.abspath(f) == os.path.abspath(flex) and os.path.abspath(m) == os.path.abspath(mx5)
         joined = "\n".join(ui.out)
@@ -3821,6 +3906,50 @@ def test_app_flash_lines_pty():
           "in place and becomes '... done (M:SS)'; Sending/Writing kept")
 
 
+
+# =========================================================================== v7.8.2
+def test_app_requires_firmware_27():
+    """v7.8.2: the install flow asks the user to confirm the MX5 is on firmware 2.7 BEFORE anything
+    is asked for or built. "no" stops with the update-first line; a bare Enter never counts as yes."""
+    from hrpatch import app
+    saved = {k: getattr(app, k) for k in ("_ensure_tools", "_get_both_installers", "_build_or_reuse")}
+    work = tempfile.mkdtemp(prefix="hr27-")
+    old_stdin, old_stdout = sys.stdin, sys.stdout
+    called = []
+    try:
+        app._ensure_tools = lambda ui: called.append("tools")
+        app._get_both_installers = lambda ui: called.append("installers") or ("f", "m")
+        app._build_or_reuse = lambda *a, **k: called.append("build") or ("i", "s", 1)
+
+        # "no" -> stops before the updaters and the build, with the agreed wording
+        sys.stdin = _FakeIn("\nno\n"); sys.stdout = buf = io.StringIO()
+        rc = app.install(["--build-dir", work])
+        sys.stdout = old_stdout
+        out = buf.getvalue()
+        assert rc == 1 and called == [], (rc, called)
+        assert "Your MX5 updated to 2.7 with HeadRush's own updater" in out, out
+        assert "(check under Global Settings \u2192 Info)" in out, out
+        assert "Update it with HeadRush's MX5 2.7 updater first" in out, out
+        assert "just pressing Enter won't do it" in out, "a bare Enter must re-ask, not confirm"
+        assert out.index("Does your MX5 show 2.7?") < out.index("Update it with"), out
+        assert "1 of 4" not in out, "nothing else may start after a no"
+
+        # "yes" -> goes on to the updaters (then we stop it at the backup question with EOF)
+        sys.stdin = _FakeIn("yes\n"); sys.stdout = buf = io.StringIO()
+        rc = app.install(["--build-dir", work])
+        sys.stdout = old_stdout
+        out = buf.getvalue()
+        assert called == ["tools", "installers"], called
+        assert out.index("Does your MX5 show 2.7?") < out.index("1 of 4 - Your HeadRush updaters"), out
+        print("OK app_requires_firmware_27: install asks for firmware 2.7 first; no stops with the "
+              "update-first line before anything is built; Enter re-asks; yes continues")
+    finally:
+        sys.stdin, sys.stdout = old_stdin, old_stdout
+        for k, v in saved.items():
+            setattr(app, k, v)
+        shutil.rmtree(work, ignore_errors=True)
+
+
 TESTS = [
     test_wizard_path_parsing,
     test_stage1_builder, test_stage1_flash_gate_compare, test_stage1_receipt,
@@ -3861,28 +3990,402 @@ TESTS = [
     test_sounds_backup_unreadable_folder_retry, test_sounds_backup_eject_and_sync,
     test_app_second_file_problem_message, test_app_unexpected_after_flash,
     test_app_flash_lines_pty,
+    # v7.8.2
+    test_app_requires_firmware_27,
 ]
 
-if __name__ == "__main__":
-    import io
-    ran = skipped = 0
-    for t in TESTS:
+def test_image_walks_agree_without_a_host_tree():
+    """The gate compares two images file by file. On Windows that walk must never recreate the
+    image's tree on the computer: Windows cannot hold a name with a backslash or : * ? " < > |,
+    folds upper and lower case, and has no ext4 links, so files would silently drop out of BOTH
+    sides. The Windows walk (backup._walk_ext4_flat) reads everything through debugfs instead. It
+    must give exactly the same answer as the original per-file walk, and on macOS/Linux as the
+    fast walk too, for an image full of names Windows cannot hold."""
+    for t in ("mke2fs", "debugfs", "e2fsck"):
+        if not shutil.which(t):
+            print(f"SKIP image_walks_agree_without_a_host_tree: {t} not found"); return
+    from hrpatch import backup as BK, hostos
+    work = tempfile.mkdtemp(prefix="hrwalk test ")
+    saved_env = os.environ.get("HRFLEX_WALK")
+    saved_win = hostos.IS_WINDOWS
+    try:
+        img = os.path.join(work, "w.img"); _mk_small_ext4(img, blocks="4096")
+        src = os.path.join(work, "data.bin"); open(src, "wb").write(os.urandom(5000))
+        empty = os.path.join(work, "empty.bin"); open(empty, "wb").close()
+        unit = "/etc/systemd/system/media-az01\\x2dinternal.mount"
+        long_target = "/" + "/".join(["very-long-directory-name"] * 4) + "/target"     # > 60 bytes: a "slow" link
+        script = ["mkdir /etc", "mkdir /etc/systemd", "mkdir /etc/systemd/system",
+                  'mkdir "/etc/systemd/system/local-fs.target.wants"', f'mkdir "{unit}.d"',
+                  f'write {_dq(src)} "{unit}"', f'write {_dq(src)} "{unit}.d/10-x.conf"',
+                  f'symlink "/etc/systemd/system/local-fs.target.wants/media-az01\\x2dinternal.mount" "../media-az01\\x2dinternal.mount"',
+                  "mkdir /odd"]
+        for name in ("a:b", "star*", "what?", "lt<gt>", "pipe|", "README", "Readme", "readme",
+                     "with space", "trailing.", "CON", "it's"):
+            script.append(f'write {_dq(src)} "/odd/{name}"')
+        script += [f'write {_dq(empty)} "/odd/empty"', 'sif "/odd/README" mode 0104755', 'sif "/odd/Readme" uid 7',
+                   'sif "/odd/readme" gid 9', f'symlink "/odd/slow link" "{long_target}"',
+                   'symlink "/odd/fast" "README"',
+                   'ea_set "/odd/README" security.capability 010000020000000000000000000000000000000000000000']
+        p = _dbgw(img, "\n".join(script) + "\nquit\n")
+        bad = [l for l in (p.stdout + p.stderr).splitlines() if any(m in l for m in _slim._DBG_ERR_MARKERS)]
+        assert not bad, bad
+        subprocess_out = __import__("subprocess").run(["e2fsck", "-fy", img], capture_output=True, text=True)
+        assert subprocess_out.returncode in (0, 1), subprocess_out.stdout
+
+        before = set(os.listdir(tempfile.gettempdir()))
+        flat = BK._walk_ext4_flat(img)
+        slow = BK._walk_ext4_slow(img)
+        assert flat == slow, sorted(k for k in set(flat) | set(slow) if flat.get(k) != slow.get(k))
+        assert len(flat) >= 24 and flat[unit]["type"] == "file" and flat[unit + ".d/10-x.conf"]["type"] == "file"
+        assert flat["/etc/systemd/system/local-fs.target.wants/media-az01\\x2dinternal.mount"]["target"] \
+            == "../media-az01\\x2dinternal.mount"
+        assert flat["/odd/slow link"]["target"] == "slow:" + long_target and flat["/odd/fast"]["target"] == "README"
+        assert len({flat["/odd/" + n]["sha256"] for n in ("README", "Readme", "readme", "a:b", "what?")}) == 1
+        assert flat["/odd/empty"]["sha256"] == hashlib.sha256(b"").hexdigest()
+        assert flat["/odd/README"]["mode"] == 0o104755 and flat["/odd/Readme"]["uid"] == 7 and flat["/odd/readme"]["gid"] == 9
+        assert flat["/odd/README"]["xattr"] and not flat["/odd/Readme"]["xattr"]
+        if os.name != "nt":
+            # where the fast walk is used, it still gives the same answer
+            assert BK._walk_ext4_fast(img) == flat
+        # which walk the build uses: flat on Windows, always; the fast one elsewhere, as before
+        calls = []
+        real = (BK._walk_ext4_fast, BK._walk_ext4_flat, BK._walk_ext4_slow)
+        BK._walk_ext4_fast = lambda i: calls.append("fast") or {}
+        BK._walk_ext4_flat = lambda i: calls.append("flat") or {}
+        BK._walk_ext4_slow = lambda i: calls.append("slow") or {}
+        try:
+            os.environ.pop("HRFLEX_WALK", None)
+            hostos.IS_WINDOWS = True;  BK._walk_ext4(img)
+            hostos.IS_WINDOWS = False; BK._walk_ext4(img)
+            os.environ["HRFLEX_WALK"] = "flat"; BK._walk_ext4(img)
+            os.environ["HRFLEX_WALK"] = "slow"; BK._walk_ext4(img)
+        finally:
+            BK._walk_ext4_fast, BK._walk_ext4_flat, BK._walk_ext4_slow = real
+        assert calls == ["flat", "fast", "flat", "slow"], calls
+        left = set(os.listdir(tempfile.gettempdir())) - before
+        assert not [n for n in left if n.startswith(("hrwalk-", "hrdbg-"))], left
+    finally:
+        hostos.IS_WINDOWS = saved_win
+        if saved_env is None: os.environ.pop("HRFLEX_WALK", None)
+        else: os.environ["HRFLEX_WALK"] = saved_env
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK image_walks_agree_without_a_host_tree: the Windows walk equals the per-file walk (and the fast "
+          "walk where that is used) on an image with backslash names, : * ? < > |, names differing only "
+          "in case, fast and slow links, an empty file and xattrs; Windows always uses it")
+
+
+def test_debugfs_never_reads_a_script_from_stdin():
+    """A Cygwin debugfs started by the Windows app has no /dev/stdin, so a script fed that way does
+    nothing at all. Every script must go through slim.debugfs_script (a script FILE), and the
+    image's tree is only ever copied to this computer by the fast walk, which Windows never uses."""
+    import glob, re
+    root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hrpatch")
+    for f in sorted(glob.glob(os.path.join(root, "*.py"))):
+        src = _builtin_open(f, encoding="utf-8").read()
+        code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+        name = os.path.basename(f)
+        assert not re.search(r'["\']/dev/stdin["\']', code), f"{name} passes /dev/stdin to a tool"
+        assert not re.search(r'subprocess\.\w+\(\s*\[\s*["\'](debugfs|e2fsck|resize2fs|dumpe2fs|tune2fs|mke2fs)["\'][^\n]*\n?[^\n]*input=', code), \
+            f"{name} feeds an e2fsprogs tool through stdin"
+        assert '"-d"' not in code or name == "cli.py", f"{name}: the build must not use mke2fs -d"
+        if name != "backup.py":
+            assert "rdump" not in code.replace("`rdump`", "").replace("debugfs rdump", ""), f"{name} uses rdump"
+    bk = _builtin_open(os.path.join(root, "backup.py"), encoding="utf-8").read()
+    assert bk.count('f"rdump / ') == 1 and "def _walk_ext4_fast" in bk, "rdump belongs to the fast walk only"
+    # and the helper really runs a script, in order, with a space in the image's folder
+    for t in ("mke2fs", "debugfs"):
+        if not shutil.which(t):
+            print(f"SKIP debugfs_never_reads_a_script_from_stdin: {t} not found"); return
+    work = tempfile.mkdtemp(prefix="hr script file ")
+    try:
+        img = os.path.join(work, "s.img"); _mk_small_ext4(img)
+        f = os.path.join(work, "x y.bin"); open(f, "wb").write(b"hello")
+        p = _slim.debugfs_script(img, f'mkdir /a\nwrite {_dq(f)} "/a/x y"\nquit\n', write=True)
+        assert "debugfs: mkdir /a" in p.stdout, p.stdout
+        out = _slim.debugfs_script(img, 'cat "/a/x y"\nquit\n').stdout
+        assert "hello" in out, out
+        try:
+            _slim._run_debugfs_script(img, ['rm "/no/such/file"'])
+            raise AssertionError("an error line must still fail closed")
+        except RuntimeError:
+            pass
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("OK debugfs_never_reads_a_script_from_stdin: no /dev/stdin, no stdin-fed e2fsprogs tool, no mke2fs -d "
+          "and no rdump outside the fast walk in the engine; scripts run from a file and errors still fail closed")
+
+
+# Windows: no /dev/stdin, and the image's tree never goes onto the computer's disk
+TESTS += [test_image_walks_agree_without_a_host_tree, test_debugfs_never_reads_a_script_from_stdin]
+
+
+# ---------------------------------------------------------------------------- paths inside the image
+def _looks_like_image_path(p):
+    """True for a path from INSIDE the image that os.path must never be given: it starts at the
+    image's root ("/") and has a backslash in a name. A path on a Windows computer also has
+    backslashes, but it starts with a drive letter ("C:\\Users\\...") or "\\\\server", never with one
+    "/"; and a path on a Mac or Linux computer starts with "/" but has no backslash."""
+    return isinstance(p, str) and p.startswith("/") and not p.startswith("//") and "\\" in p
+
+
+class _WindowsPathRules:
+    """While this is open, os.path.basename / dirname / split follow Windows rules, where a
+    backslash is a separator too, and every path from inside the image that they are handed is
+    recorded in .seen. On a Mac or Linux computer the three are swapped for versions that split at
+    a backslash as well (paths on such a computer hold none, so nothing else changes). On Windows
+    they already work that way, so there they are only watched. hrpatch.ipath is not affected
+    (that is the point)."""
+    def __enter__(self):
+        import hrpatch.ipath                                 # bound to posixpath before the switch
+        self.saved = (os.path.basename, os.path.dirname, os.path.split)
+        real_base, real_dir, real_split = self.saved
+        self.seen = seen = []                                # image paths os.path was given
+        simulate = os.name != "nt"
+        def note(p):
+            if _looks_like_image_path(p):
+                seen.append(p)
+        def wsplit(p):
+            note(p)
+            if not simulate or not isinstance(p, str):
+                return real_split(p)
+            m = max(p.rfind("/"), p.rfind("\\"))
+            head, tail = p[:m + 1], p[m + 1:]
+            return (head.rstrip("/\\") or head), tail
+        def wbase(p):
+            note(p)
+            return wsplit(p)[1] if simulate and isinstance(p, str) else real_base(p)
+        def wdir(p):
+            note(p)
+            return wsplit(p)[0] if simulate and isinstance(p, str) else real_dir(p)
+        os.path.split, os.path.basename, os.path.dirname = wsplit, wbase, wdir
+        return self
+    def __exit__(self, *exc):
+        os.path.basename, os.path.dirname, os.path.split = self.saved
+
+
+def test_image_paths_use_posix_rules_on_every_platform():
+    """A path inside the image is a Linux path on every computer: a backslash is part of the name
+    (systemd's "media-az01\x2dinternal.mount"), never a separator. Checked three ways: the helper
+    itself; the builders and gates run again under Windows path rules (this is what failed on
+    Windows, and it fails the same way on a Mac or Linux if an os.path call comes back); and a
+    whole build plus flash gate under those rules."""
+    for t in ("mke2fs", "debugfs", "e2fsck", "tune2fs", "resize2fs"):
+        if not shutil.which(t):
+            print(f"SKIP image_paths_use_posix_rules_on_every_platform: {t} not found"); return
+    from hrpatch import ipath, build as B, stage1 as S1, recon, backup as BK
+    unit = "/etc/systemd/system/media-az01\\x2dinternal.mount"
+    assert ipath.basename(unit) == "media-az01\\x2dinternal.mount"
+    assert ipath.dirname(unit) == "/etc/systemd/system"
+    assert ipath.split(unit) == ("/etc/systemd/system", "media-az01\\x2dinternal.mount")
+    assert ipath.dirname("/boot") == "/" and ipath.basename("C:\\x") == "C:\\x"
+    assert ipath.join("/etc", "a\\b") == "/etc/a\\b" and ipath.splitext("/a\\b.mount") == ("/a\\b", ".mount")
+    assert ipath.dirname(f"/etc/systemd/system/{ipath.basename(unit)}.d/10-az01-hybrid.conf") == \
+        "/etc/systemd/system/media-az01\\x2dinternal.mount.d"
+    with _WindowsPathRules() as rules:
+        assert os.path.basename(unit) == "x2dinternal.mount"          # the Windows answer, here
+        assert ipath.basename(unit) == "media-az01\\x2dinternal.mount"
+        assert set(rules.seen) == {unit}, rules.seen                   # ...and the watcher saw it
+        # the watcher tells the two kinds of path apart, whatever computer this is
+        for host in ("C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\hroem-h9mw2cp1", "C:\\Temp\\hrs1gate-lzqrmemb\\fx",
+                     "\\\\server\\share\\build", "D:/work\\x", "/tmp/hrs1gate-abc/fx", "/Users/Some One/build", "rel\\x", ""):
+            assert not _looks_like_image_path(host), host
+        for inside in (unit, "/usr/lib/systemd/system/system-systemd\\x2dcryptsetup.slice", "/a\\b"):
+            assert _looks_like_image_path(inside), inside
+        del rules.seen[:]
+        # the builders and gates that name the data unit (the fixtures carry the real unit names)
+        reruns = [test_stage0_builder, test_stage0b_builder, test_hybrid_guards, test_stage1_builder]
+        buf, out = io.StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            for t in reruns:
+                t()
+        finally:
+            sys.stdout = out
+        assert "SKIP" not in buf.getvalue(), buf.getvalue()
+        # a whole build and the flash gate (which builds its own reference with the same code)
+        work = tempfile.mkdtemp(prefix="hrtest-ipath-")
+        saved = (S1.KNOWN_FLEX_ROOTFS_SHA256, set(recon.KNOWN_STOCK_ROOTFS_SHA256), set(recon._ACCEPTED_OEM_UNLOCK_SHA256))
+        try:
+            flex, flex_sha, mx5, mx5_sha = _synthetic_installer_pair(work)
+            S1.KNOWN_FLEX_ROOTFS_SHA256 = flex_sha
+            recon.register_known_stock_rootfs(mx5_sha)
+            out_base = os.path.join(work, "live.img")
+            B.build_one(flex, mx5, out_base, "live")
+            img = out_base + ".rootfs.img"
+            B.assert_stage1_matches_reference(img, flex, mx5, "live", swap_logo=True)
+            tree = BK._walk_ext4(img)
+            names = [p for p in tree if "\\" in p]
+            assert names, "the made-up image should carry systemd's backslash unit names"
+            for p in names:                                  # each one in the folder it belongs to
+                assert ipath.dirname(p) in tree, p
+            dropins = [p for p in tree if p.endswith(".d/10-az01-hybrid.conf")]
+            assert any("\\x2d" in p for p in dropins), ("the data unit's drop-in folder keeps the unit's full name", dropins)
+            assert not [p for p in tree if p.startswith("/etc/systemd/system/x2d")], "no unit cut at its backslash"
+        finally:
+            S1.KNOWN_FLEX_ROOTFS_SHA256 = saved[0]
+            recon.KNOWN_STOCK_ROOTFS_SHA256.clear(); recon.KNOWN_STOCK_ROOTFS_SHA256.update(saved[1])
+            recon._ACCEPTED_OEM_UNLOCK_SHA256.clear(); recon._ACCEPTED_OEM_UNLOCK_SHA256.update(saved[2])
+            shutil.rmtree(work, ignore_errors=True)
+        assert not rules.seen, ("os.path was given a path from inside the image", sorted(set(rules.seen))[:5])
+    print("OK image_paths_use_posix_rules_on_every_platform: hrpatch.ipath keeps a backslash in the name; the "
+          f"{len(reruns)} builder and gate tests and a whole build with its flash gate pass under Windows path "
+          "rules, and os.path never saw a name from inside the image")
+
+
+# os.path calls in the engine that take a path on THIS computer. Anything not listed fails
+# test_engine_never_uses_os_path_for_image_paths until someone decides which kind of path it is:
+# a path inside the image uses hrpatch.ipath; a path on this computer is added here.
+_HOST_PATH_CALLS = {
+    "app.py": ["os.path.dirname(os.path.dirname(os.path.abspath(__file__)))", "os.path.dirname(os.path.abspath(__file__))",
+               "os.path.dirname(path)",                                        # the log file's folder
+               "os.path.dirname(os.path.abspath(p))"],                         # is a tool in the app's tools folder?
+    "backup.py": ["os.path.dirname(__file__)"],
+    "cli.py": ["os.path.basename(path)"],                                      # the updater file the user named
+    "hostos.py": ["os.path.basename(path.rstrip('/\\\\'))"],                   # a dropped folder's name
+    "installer.py": ["os.path.basename(p)", "os.path.dirname(dst)", "os.path.basename(path)"],   # unpacked updater files
+    "receipt.py": ["os.path.dirname(os.path.abspath(__file__))"],
+    "sounds_backup.py": ["os.path.dirname(dst_file)"],                         # the user's backup folder
+    "stage0.py": ["os.path.dirname(__file__)"],
+    "stage1.py": ["os.path.dirname(__file__)", "os.path.basename(src)"],       # the logo PNG on this computer
+    "tmpdirs.py": ["os.path.dirname(path)"],
+    "wizard.py": ["os.path.dirname(os.path.abspath(mx5))"],
+}
+
+def test_engine_never_uses_os_path_for_image_paths():
+    """Static check, so the Windows bug cannot come back: in hrpatch/, os.path.basename / dirname /
+    split / splitext / normpath may only be called on a path on this computer (each such call is
+    listed above). No os.path.join or os.sep on something that starts like an image path, and no
+    ntpath or pathlib in the modules that edit the image."""
+    import ast, glob
+    root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hrpatch")
+    IMAGE_MODULES = {"hybrid.py", "neutralize.py", "stage0.py", "stage1.py", "slim.py", "build.py", "backup.py"}
+    problems, found = [], {}
+    for f in sorted(glob.glob(os.path.join(root, "*.py"))):
+        name = os.path.basename(f)
+        tree = ast.parse(open(f, encoding="utf-8").read())
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Attribute) \
+                    and n.func.value.attr == "path" and ast.unparse(n.func.value).split(".")[0] in ("os", "_os"):
+                call = ast.unparse(n)
+                if n.func.attr in ("basename", "dirname", "split", "splitext", "normpath"):
+                    found.setdefault(name, set()).add(call.replace("_os.", "os."))
+                    if call.replace("_os.", "os.") not in _HOST_PATH_CALLS.get(name, []):
+                        problems.append(f"{name}:{n.lineno}: {call}  (inside the image? use ipath; on this computer? list it)")
+                if n.func.attr == "join" and n.args and isinstance(n.args[0], ast.Constant) \
+                        and isinstance(n.args[0].value, str) and n.args[0].value.startswith("/") and name in IMAGE_MODULES:
+                    problems.append(f"{name}:{n.lineno}: {call}  (an image path joined with os.path)")
+            if name in IMAGE_MODULES:
+                if isinstance(n, ast.Attribute) and n.attr in ("sep", "altsep") and ast.unparse(n.value) in ("os", "os.path"):
+                    problems.append(f"{name}:{n.lineno}: {ast.unparse(n)} in a module that edits the image")
+                if isinstance(n, (ast.Import, ast.ImportFrom)):
+                    mods = [a.name for a in n.names] + [getattr(n, "module", None) or ""]
+                    if any(m in ("ntpath", "pathlib") for m in mods):
+                        problems.append(f"{name}:{n.lineno}: imports {mods} in a module that edits the image")
+    assert not problems, "\n" + "\n".join(problems)
+    stale = [f"{k}: {c}" for k, calls in _HOST_PATH_CALLS.items() for c in calls if c not in found.get(k, set())]
+    assert not stale, ("listed host-path calls that are no longer in the engine", stale)
+    # the check itself catches the bug: the old line is refused
+    old = ast.parse("def f(unit):\n    return os.path.basename(unit)\n")
+    call = next(ast.unparse(n) for n in ast.walk(old) if isinstance(n, ast.Call))
+    assert call not in _HOST_PATH_CALLS.get("hybrid.py", []) and call not in _HOST_PATH_CALLS.get("neutralize.py", [])
+    uses = sum(open(f, encoding="utf-8").read().count("ipath.") for f in glob.glob(os.path.join(root, "*.py")))
+    assert uses >= 40, uses
+    print(f"OK engine_never_uses_os_path_for_image_paths: {sum(len(v) for v in found.values())} os.path name calls in "
+          f"the engine, each a listed path on this computer; {uses} image-path calls go through hrpatch.ipath")
+
+
+TESTS += [test_image_paths_use_posix_rules_on_every_platform, test_engine_never_uses_os_path_for_image_paths]
+
+
+# ---------------------------------------------------------------------------- Windows
+# The ONLY tests Windows may leave out, each with its reason. On Windows the terminal tool does not
+# exist: the desktop app is the only way in, and it talks to the MX5 through libusb. So everything
+# the app uses (builds, gates, debugfs quoting, the updaters, the flows) runs there, and only what
+# belongs to a terminal, to a POSIX shell or to the terminal tool's fastboot program is left out.
+# Anything else that skips on Windows is a failure, exactly like any skip on macOS and Linux.
+_TERMINAL = "terminal only: "
+_PEDAL_SH = ("runs the MX5's own shell script on this computer; that script only ever runs on the "
+             "pedal, and the macOS and Linux jobs test it")
+_FB_PROGRAM = ("drives a stand-in for Google's fastboot program (a shell script), which only the terminal "
+               "tool uses; the app's libusb route is tested with a simulated MX5 in tests/test_desktop.py")
+_POSIX_MODE = "needs POSIX file permissions to make a file or folder unreadable"
+WINDOWS_SKIPS = {
+    "test_wizard_path_parsing":          _TERMINAL + "paths dragged into a terminal (backslash-escaped spaces)",
+    "test_app_ui_prompts":               _TERMINAL + "typed prompts on a terminal (termios)",
+    "test_app_flash_sigint_pty":         _TERMINAL + "Ctrl-C (SIGINT) on a pseudo-terminal",
+    "test_app_flash_lines_pty":          _TERMINAL + "live line drawing on a pseudo-terminal",
+    "test_app_ensure_tools":             _TERMINAL + "the offer to run setup.sh",
+    "test_app_ensure_tools_runs_bash":   _TERMINAL + "running setup.sh with bash",
+    "test_ensure_tools_path_finds_all_e2fsprogs": _TERMINAL + "finding Homebrew's e2fsprogs (shell stand-ins)",
+    "test_flash_rootfs_fake_fastboot":        _FB_PROGRAM,
+    "test_app_install_restore_fake_fastboot": _FB_PROGRAM,
+    "test_app_flash_normal_lines":            _FB_PROGRAM,
+    "test_backup_gadget_readonly_and_ready":          _PEDAL_SH,
+    "test_backup_gadget_boot_luns":                   _PEDAL_SH,
+    "test_backup_gadget_boot_lun_drop":               _PEDAL_SH,
+    "test_backup_gadget_refuses_without_emmc_or_udc": _PEDAL_SH,
+    "test_backup_gadget_assert_rejects_writable_lun": _PEDAL_SH,
+    "test_az01_backup_data_unmounted":                _PEDAL_SH,
+    "test_stage0b_probe_cannot_block_disk":           _PEDAL_SH,
+    "test_sounds_backup_failed_copy":             _POSIX_MODE,
+    "test_sounds_backup_unreadable_folder_retry": _POSIX_MODE,
+}
+_unknown = sorted(set(WINDOWS_SKIPS) - {t.__name__ for t in TESTS})
+assert not _unknown, f"WINDOWS_SKIPS names tests that do not exist: {_unknown}"
+
+
+def skips_here(platform=None):
+    """{test name: reason} for the tests this platform may leave out. Empty except on Windows."""
+    return dict(WINDOWS_SKIPS) if (platform or os.name) == "nt" else {}
+
+
+def run_all(tests, allowed=None):
+    """Run every test (one failure does not hide the next) and return (passed, named_skips,
+    other_skips, failed) as lists of names. `allowed` is skips_here(): those tests are not run."""
+    import io, traceback
+    allowed = skips_here() if allowed is None else allowed
+    passed, named, other, failed = [], [], [], []
+    for t in tests:
+        name = t.__name__
+        if name in allowed:
+            print(f"SKIP (Windows) {name}: {allowed[name]}")
+            named.append(name); continue
         buf = io.StringIO()
-        _stdout = sys.stdout; sys.stdout = buf
+        _stdout, _stdin = sys.stdout, sys.stdin
+        sys.stdout = buf
         try:
             t()
+            err = None
+        except BaseException as e:                       # noqa: BLE001 - report it and go on
+            if isinstance(e, KeyboardInterrupt):
+                raise
+            err = "".join(traceback.format_exception(type(e), e, e.__traceback__))
         finally:
-            sys.stdout = _stdout
+            sys.stdout, sys.stdin = _stdout, _stdin
         out = buf.getvalue().strip()
-        print(out)
-        if "SKIP" in out:
-            skipped += 1
+        if out:
+            print(out)
+        if err is not None:
+            print(f"FAIL {name}\n{err.rstrip()}")
+            failed.append(name)
+        elif "SKIP" in out:
+            other.append(name)
         else:
-            ran += 1
+            passed.append(name)
+    return passed, named, other, failed
+
+
+if __name__ == "__main__":
+    passed, named, other, failed = run_all(TESTS)
     print("-" * 60)
-    if skipped:
-        print(f"{ran} passed, {skipped} SKIPPED (install e2fsprogs / sha256sum to run them) "
-              f"— NOT a full pass")
+    if named:
+        print(f"{len(named)} left out on Windows by name (see WINDOWS_SKIPS): " + ", ".join(named))
+    if failed:
+        print(f"{len(failed)} FAILED: " + ", ".join(failed))
+    if other:
+        print(f"{len(other)} SKIPPED (install e2fsprogs / sha256sum to run them) "
+              f"— NOT a full pass: " + ", ".join(other))
+    if failed or other:
+        print(f"{len(passed)} passed — NOT a full pass")
         raise SystemExit(1)   # a SKIP is not a pass: CI must have the tools (M4)
-    else:
-        print(f"ALL {ran} TESTS PASSED")
+    print(f"ALL {len(passed)} TESTS PASSED" + (f" ({len(named)} named Windows skips)" if named else ""))

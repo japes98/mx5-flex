@@ -39,17 +39,14 @@ def is_wsl():
 
 
 def mount_roots():
-    """Directories that hold mounted removable volumes, per platform."""
-    roots = []
-    if sys.platform == "darwin":
-        roots.append("/Volumes")
-    else:
-        roots.append("/media")
-        roots.append("/run/media")
-        # /media/<user> and /run/media/<user> are common; include one level down too.
+    """Directories that hold mounted removable volumes, per platform (see hostos)."""
+    from . import hostos
     out = []
-    for r in roots:
+    for r in hostos.volume_parents():
         out.append(r)
+        # /media/<user> and /run/media/<user> are common; include one level down too.
+        if hostos.IS_MAC:
+            continue
         try:
             for sub in sorted(os.listdir(r)):
                 p = os.path.join(r, sub)
@@ -61,8 +58,8 @@ def mount_roots():
 
 
 def _looks_like_headrush(path):
-    base = os.path.basename(path.rstrip("/\\"))
-    if NAME_MARKER not in base.lower():
+    from . import hostos
+    if NAME_MARKER not in hostos.volume_name(path).lower():
         return False
     try:
         return all(os.path.isdir(os.path.join(path, f)) for f in FOLDER_MARKERS)
@@ -72,8 +69,11 @@ def _looks_like_headrush(path):
 
 def find_headrush_drives(roots=None):
     """Return the list of mounted volumes that look like a HeadRush drive (name AND folders)."""
-    roots = roots if roots is not None else mount_roots()
-    found = []
+    direct = []
+    if roots is None:
+        from . import hostos
+        roots, direct = mount_roots(), hostos.volume_paths()    # drive letters on Windows
+    found = [p for p in direct if _looks_like_headrush(p)]
     for r in roots:
         try:
             entries = sorted(os.listdir(r))
@@ -224,7 +224,8 @@ def _manual_steps(ui):
     ui.say("    2. On this computer, open the HeadRush drive.")
     ui.say("    3. Copy everything on it into a folder somewhere safe.")
     ui.say("    4. Eject the HeadRush drive, then tap Sync on the MX5 and wait for it to finish.")
-    ans = ui.ask_word('  Type "continue" to install without an automatic backup, or "stop": ',
+    ans = ui.ask_word(ui.t('  Type "continue" to install without an automatic backup, or "stop": ',
+                           "  Continue to install without an automatic backup, or stop? "),
                       ["continue", "stop"])
     if ans == "stop":
         from .app import AppAbort
@@ -249,7 +250,8 @@ def _wait_eject_and_sync(ui, drive, *, sleep=time.sleep, now=time.time, exists=N
     ui._clear_status()
     ui.say("  Waiting for you to eject the HeadRush drive ... " + ui.green("done."))
     ui.say("  " + ui.bold("2. Tap Sync on the MX5 and wait for it to finish."))
-    ui.ask_word('  Type "synced" when it has finished: ', ["synced"])
+    ui.ask_word(ui.t('  Type "synced" when it has finished: ',
+                     '  Choose "synced" when it has finished: '), ["synced"])
 
 
 def back_up(ui, *, dest_parent=None, find=None, sleep=time.sleep, now=time.time,
@@ -295,7 +297,8 @@ def _do_backup(ui, drive, dest_parent, now):
             free_mb = free // (1024 * 1024)
             ui.say(f"  There isn't enough free space here to copy your files "
                    f"({free_mb} MB free, about {need_mb} MB needed).")
-            ans = ui.ask_word('  Free up some space, then type "retry", or "skip": ', ["retry", "skip"])
+            ans = ui.ask_word(ui.t('  Free up some space, then type "retry", or "skip": ',
+                                   "  Free up some space, then retry, or skip? "), ["retry", "skip"])
             if ans == "skip":
                 return None
             continue        # retry -> rescan the drive
@@ -345,8 +348,10 @@ def _do_backup(ui, drive, dest_parent, now):
         if len(bad) > 20:
             ui.say(f"    ... and {len(bad) - 20} more.")
         shutil.rmtree(tmp, ignore_errors=True)   # not a complete backup — don't leave a .partial
-        ans = ui.ask_word('  Type "retry" to scan the drive and copy again, or "skip" to go on '
-                          'without a complete backup: ', ["retry", "skip"])
+        ans = ui.ask_word(ui.t('  Type "retry" to scan the drive and copy again, or "skip" to go on '
+                               'without a complete backup: ',
+                               "  Retry to scan the drive and copy again, or skip to go on "
+                               "without a complete backup? "), ["retry", "skip"])
         if ans == "retry":
             continue        # rescan the whole drive
         ui.say("  No complete backup was saved.")

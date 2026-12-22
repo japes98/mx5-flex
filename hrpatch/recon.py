@@ -9,17 +9,21 @@ exposed over fastboot on this device, so the size question is answered by the
 revertible recon-rootfs step documented in docs/RECON.md.
 """
 from __future__ import annotations
-import subprocess, shutil, re, os, json, hashlib
+import subprocess, shutil, re, os, json, hashlib, time
 
 class FlashError(RuntimeError):
     """A flash was refused or a step failed. Carries the transcript gathered so far
     so the CLI can show exactly what happened (and then exit non-zero)."""
-    def __init__(self, message, transcript=None, flashed_ok=False):
+    def __init__(self, message, transcript=None, flashed_ok=False, nothing_written=False):
         super().__init__(message)
         self.transcript = transcript or []
         # True when the rootfs write SUCCEEDED but a later step (the reboot) didn't
         # confirm — so the caller must NOT report this as an aborted/failed flash.
         self.flashed_ok = flashed_ok
+        # True ONLY when the transport itself reported that flash:<part> was never sent (the
+        # image did not even reach the device's memory). Then nothing was written. False means
+        # "not proven", never "written".
+        self.nothing_written = nothing_written
 
 CANDIDATE_PARTITIONS = [
     "rootfs", "data", "kernel", "boot", "uboot", "u-boot", "misc", "splash",
@@ -163,6 +167,14 @@ def is_known_stock_rootfs(sha256: str) -> bool:
 #                                    the installer; refused outright if none is loaded)
 #   flash rootfs <image>            (the ONLY write, and only to rootfs)
 #   reboot                          (leave update mode)
+#   usb-test-download <bytes>       (the USB test: `download:` of made-up test data into the
+#                                    device's memory and NOTHING after it. Not a fastboot
+#                                    program command: only the libusb transport knows it, and
+#                                    there it runs on a session that can send getvar and
+#                                    download only. No flash, erase, oem or reboot.)
+USB_TEST_VERB = "usb-test-download"
+USB_TEST_BYTES = 448 * 1024 * 1024        # the size of the real firmware image
+
 def _assert_safe_fastboot(args):
     a = tuple(args)
     if not a:
@@ -187,6 +199,9 @@ def _assert_safe_fastboot(args):
             "value does not match the verified code). No oem command is allowed otherwise.")
     if len(a) == 3 and a[0] == "flash" and a[1] in FLASHABLE_PARTITIONS:
         return                                    # flash rootfs <image>
+    if len(a) == 2 and a[0] == USB_TEST_VERB and isinstance(a[1], str) and a[1].isascii() \
+            and a[1].isdigit() and 0 < int(a[1]) <= CONFIRMED_ROOTFS_SLOT_BYTES:
+        return                                    # download-only USB test, never larger than the slot
     raise RuntimeError(
         f"refusing fastboot command {_mask_unlock(list(a))}: the toolkit ALLOWS ONLY "
         f"`devices`, `getvar <var>`, the one verified `oem <unlock>`, "
@@ -204,6 +219,18 @@ def _fb_run(*args, serial=None, timeout=10):
     interrupted write is the one thing that can brick the unit. The front-end also installs a
     SIGINT handler for the whole flash; this is the belt to that braces."""
     _assert_safe_fastboot(args)
+    # Transport choice happens only AFTER the allow-list above has approved the command. The default
+    # is Google's fastboot program, exactly as before; "libusb" sends the same command directly.
+    from . import hostos
+    if hostos.fastboot_backend() == "libusb":
+        from . import fastboot_usb
+        try:
+            return fastboot_usb.run(args, serial=serial, timeout=timeout)
+        except Exception as e:
+            return 255, f"<error: {e}>"
+    if args and args[0] == USB_TEST_VERB:
+        # not a command of the fastboot program: never hand it one
+        return 1, "FAILED (the USB test runs over the libusb connection only)"
     fb = shutil.which("fastboot") or "fastboot"
     cmd = [fb] + (["-s", serial] if serial else []) + list(args)
     try:
@@ -357,7 +384,7 @@ def assert_backup_image_content(rootfs_img):
         want = open(os.path.join(BK.ASSETS, asset), "rb").read()
         fd, tmp = tempfile.mkstemp(prefix="hrflash-ck-"); os.close(fd)
         try:
-            subprocess.run(["debugfs", "-R", f'dump "{dst}" {tmp}', rootfs_img],
+            subprocess.run(["debugfs", "-R", f'dump "{dst}" {slim.dq(tmp)}', rootfs_img],
                            capture_output=True, text=True)
             try:
                 with open(tmp, "rb") as f:
@@ -391,6 +418,10 @@ def assert_backup_image_content(rootfs_img):
                          f"rootfs (the enable link was altered or redirected).")
 
 def have_fastboot() -> bool:
+    from . import hostos
+    if hostos.fastboot_backend() == "libusb":
+        from . import fastboot_usb
+        return fastboot_usb.available()
     return shutil.which("fastboot") is not None
 
 def devices():
@@ -499,6 +530,15 @@ def _validate_rootfs_image(rootfs_img, reference_sha256, expected_size, run_e2fs
                          f"{reference_sha256} — this is not the image you verified.")
     return size, sha
 
+# `reboot` is answered at once or not at all (a device that restarts may never send its OKAY):
+# a long wait here only keeps "don't unplug" on the screen after the device has already left.
+REBOOT_TIMEOUT = 15        # seconds for the reboot command itself
+REBOOT_GONE_WAIT = 5       # then up to this long for the device to drop out of `devices`
+
+# Set by a front-end: called once, when flash rootfs has returned OKAY (the image IS written),
+# before `reboot` is sent.
+on_written = None
+
 def flash_rootfs(rootfs_img, serial=None, do_reboot=True, *,
                  reference_sha256=None, expected_size=None, run_e2fsck=True,
                  require_bootloader="0.4", require_power="ac"):
@@ -604,6 +644,14 @@ def flash_rootfs(rootfs_img, serial=None, do_reboot=True, *,
                          transcript)
 
     rc, out = step("flash rootfs", "flash", "rootfs", rootfs_img, timeout=600)
+    _add_usb_details(transcript, "flash rootfs")
+    if not _flash_succeeded(rc, out) and _never_sent("rootfs", out):
+        # The transport says flash:rootfs was never sent: the image did not get into the
+        # device's memory (after its own retries), so the write never began.
+        raise FlashError(
+            "the image could not be sent to the device, so flash:rootfs was never sent and "
+            "NOTHING was written. NOT rebooting. The device will start as before.",
+            transcript, nothing_written=True)
     if not _flash_succeeded(rc, out):
         raise FlashError(
             "flash rootfs did not complete cleanly — NOT rebooting. The write is judged "
@@ -613,15 +661,127 @@ def flash_rootfs(rootfs_img, serial=None, do_reboot=True, *,
             "unit in update mode; the rootfs may be partially written, so re-run the flash "
             "before you power-cycle.", transcript)
 
+    # The image is written. From here nothing can harm the device: tell the front-end, so it can
+    # stop saying "don't unplug" while the restart is asked for.
+    if on_written is not None:
+        try:
+            on_written()
+        except Exception:
+            pass
     if do_reboot:
-        rc, out = step("reboot", "reboot", timeout=600)   # only reached after a clean flash
+        rc, out = step("reboot", "reboot", timeout=REBOOT_TIMEOUT)   # only reached after a clean flash
+        _add_left_behind(transcript)
         if _step_failed(rc, out):
+            # No (clean) answer to `reboot`. A device that restarts may never send its OKAY, so
+            # look whether it is still in update mode: gone means it restarted, and that is a
+            # normal end. Only a device that is still there did not restart.
+            gone, seen = _left_update_mode(serial)
+            transcript.append(("reboot: is the device still in update mode?", seen))
+            if gone:
+                return transcript
             # The rootfs IS written — don't call this a failed flash. But the reboot
             # command didn't confirm, so the caller must not print "flash complete".
             raise FlashError(
                 "flash rootfs SUCCEEDED and the rootfs IS written, but the `reboot` command "
                 "did not confirm. Power-cycle the unit manually (unplug and replug its power); "
                 "do NOT re-flash.", transcript, flashed_ok=True)
+    return transcript
+
+
+def _left_update_mode(serial, wait=None):
+    """After a `reboot` that got no clean answer: is the device `serial` gone from `devices`?
+    Looks for up to `wait` seconds, because a restarting device takes a moment to drop off USB.
+    Returns (gone, what was seen). Gone only if a `devices` listing WORKED and does not show it;
+    if the listing itself fails, nothing is known and the answer is no."""
+    end = time.time() + (REBOOT_GONE_WAIT if wait is None else wait)
+    seen = "no listing"
+    while True:
+        rc, out = _fb_run("devices", timeout=5)
+        if rc == 0 and "<error" not in out:
+            here = [l.split()[0] for l in out.splitlines() if l.strip() and "\t" in l]
+            if serial not in here:
+                return True, f"no: `devices` no longer shows it ({len(here)} other device(s)), so it restarted"
+            seen = "yes: `devices` still shows it"
+        else:
+            seen = f"unknown: `devices` could not be read (exit code {rc})"
+        if time.time() >= end:
+            return False, seen
+        time.sleep(0.5)
+
+def _never_sent(part, out):
+    """True only if the libusb transport put its own "never sent" line in the output."""
+    from . import fastboot_usb
+    return fastboot_usb.never_sent(part) in (out or "")
+
+
+def _add_left_behind(transcript):
+    """If the libusb transport had to leave a libusb call behind because it did not come back
+    (see fastboot_usb.bounded), say so in the transcript, so it is in the log."""
+    from . import hostos
+    if hostos.fastboot_backend() != "libusb":
+        return
+    from . import fastboot_usb
+    if fastboot_usb.left_behind:
+        transcript.append(("libusb calls that did not come back (left behind, the flow went on)",
+                           ", ".join(fastboot_usb.left_behind)))
+
+
+def _add_usb_details(transcript, label):
+    """What the libusb transport noted about the link during the step just run (speed, endpoints,
+    where a download stopped, each retry, libusb's debug output) goes in the transcript as its own
+    entry, so it reaches the log without being read by the OKAY/FAILED parsers."""
+    from . import hostos
+    if hostos.fastboot_backend() != "libusb":
+        return
+    from . import fastboot_usb
+    if fastboot_usb.last_details:
+        transcript.append((f"{label}: USB details", _mask_unlock("\n".join(fastboot_usb.last_details))))
+
+
+def usb_test(serial=None, size=USB_TEST_BYTES, require_bootloader="0.4"):
+    """The USB test: the same read-only queries as a flash, then ONLY a download of `size` bytes of
+    made-up test data into the device's memory, in the same chunks and with the same retries as the
+    real thing. It sends no unlock, no flash, no erase and no reboot: the only commands it can
+    issue are `getvar` and `usb-test-download` (see the allow-list), and the transport runs the
+    download on a session that can put nothing but getvar: and download: on the wire.
+
+    Returns the transcript on success; raises FlashError (with the transcript, nothing_written=True)
+    otherwise. Nothing on the device is changed either way; turning it off and on clears the test
+    data from its memory."""
+    transcript = []
+    def fail(msg):
+        return FlashError(msg, transcript, nothing_written=True)
+    from . import hostos
+    if hostos.fastboot_backend() != "libusb":
+        raise fail("the USB test runs over the libusb connection only (HRPATCH_FASTBOOT=libusb).")
+    if not have_fastboot():
+        raise fail("libusb could not be loaded.")
+    if serial is None:
+        ds = devices()
+        if len(ds) != 1:
+            raise fail(f"need exactly one device in firmware-update mode, found {len(ds)}.")
+        serial = ds[0]
+    def step(label, *args, timeout=10):
+        rc, out = _fb_run(*args, serial=serial, timeout=timeout)
+        transcript.append((label, (out + f"\n[fastboot exit code: {rc}]").strip()))
+        return rc, out
+    pre = {}
+    for v in ("version-bootloader", "power-source", "partition-type:rootfs",
+              "partition-size:rootfs", "max-download-size"):
+        _, out = step(f"getvar {v}", "getvar", v)
+        pre[v] = out
+    bl = _getvar_value(pre["version-bootloader"])
+    if require_bootloader and bl != require_bootloader:
+        raise fail(f"bootloader is {bl!r}, expected {require_bootloader!r}: this does not look like "
+                   f"an MX5 in update mode. Nothing was sent.")
+    maxdl = _parse_fastboot_size(pre.get("max-download-size", ""))
+    if maxdl is None or size > maxdl:
+        raise fail(f"the device's max-download-size ({maxdl}) does not allow a {size}-byte download. "
+                   f"Nothing was sent.")
+    rc, out = step("usb-test download", USB_TEST_VERB, str(size), timeout=600)
+    _add_usb_details(transcript, "usb-test download")
+    if rc != 0 or "usb-test:" not in out:
+        raise fail("the test download did not go through.")
     return transcript
 
 def sweep(serial=None, redact=True):

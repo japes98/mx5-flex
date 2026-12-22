@@ -31,7 +31,9 @@ proves the image is EXACTLY the backup image plus this enumerated Stage 0 change
 """
 from __future__ import annotations
 import os, re, shutil, subprocess, tempfile, lzma, hashlib
+from . import ipath
 from . import slim, neutralize, recon, backup as BK, hybrid, installer, containers as C
+from .tmpdirs import owned_work
 
 TMPFS_ROOT = "/run/az01-ovl"
 PREP_SERVICE = "az01-stage0-prep.service"
@@ -157,7 +159,7 @@ def drop_enable_links(img: str, report: dict, stem: str) -> list:
     units = {stem + suf for suf in _DROP_SUFFIXES}
     removed = []
     for p, (_u, _g, m) in meta.items():
-        if os.path.basename(p) in units and (m & 0o170000) == 0o120000 and ".wants/" in p:
+        if ipath.basename(p) in units and (m & 0o170000) == 0o120000 and ".wants/" in p:
             slim._run_debugfs_script(img, [f'rm "{p}"'])
             removed.append(p)
     report.setdefault("dropped_links", []).extend(removed)
@@ -166,13 +168,13 @@ def drop_enable_links(img: str, report: dict, stem: str) -> list:
     return removed
 
 
+@owned_work("hrflex-fx-")
 def flex_rootfs_from_installer(flex_installer: str, out_img: str, work=None) -> str:
     """Carve the Flex rootfs ext4 image out of the official Flex installer, the same way
     the MX5 backup is carved from the MX5 installer — never running anything. The Flex
     image is an AZ0x container; the rootfs PART section is an xz blob. Writes <out_img>
     and returns it."""
     slim._ensure_tools_path()
-    work = work or tempfile.mkdtemp(prefix="hrflex-fx-")
     uimg = installer.extract_update_img(flex_installer, os.path.join(work, "fx"))
     data = open(uimg, "rb").read()
     if data[:4] != C.AZ0X_MAGIC:
@@ -198,7 +200,7 @@ def drop_app_enable_link(img: str, report: dict, unit: str = STAGE0B_APP_ENABLE_
     meta = slim.capture_metadata(img)
     removed = []
     for p, (_u, _g, m) in meta.items():
-        if os.path.basename(p) == unit and (m & 0o170000) == 0o120000 and ".wants/" in p:
+        if ipath.basename(p) == unit and (m & 0o170000) == 0o120000 and ".wants/" in p:
             slim._run_debugfs_script(img, [f'rm "{p}"'])
             removed.append(p)
     report.setdefault("dropped_links", []).extend(removed)
@@ -434,7 +436,7 @@ def _shell_command_reqs(text: str):
             skip_word = True; continue
         if val in _SH_CMD_PREFIXES:   # exec/command/nohup/… — the next word is the real command
             at_cmd = True; continue
-        base = os.path.basename(val)
+        base = ipath.basename(val)
         if not re.match(r"^[A-Za-z_][\w.-]*$", base):
             continue
         if base in _SH_BUILTINS or base in funcs:
@@ -468,7 +470,7 @@ def _unit_command_reqs(text: str):
         if not words:
             continue
         exe = words[0]
-        base = os.path.basename(exe)
+        base = ipath.basename(exe)
         # `/bin/sh -c <script>` (or sh -ec …): the argument after -c IS the shell body — the
         # tokenizer has already stripped its surrounding quotes, so recurse into it as shell.
         if base in ("sh", "bash", "dash"):
@@ -566,7 +568,7 @@ def _rewrite_prefix_in_unit(img, meta, unit, old_prefix, new_prefix):
 def _dump_bytes(src_img, path):
     fd, tmp = tempfile.mkstemp(prefix="hrcopy-"); os.close(fd)
     try:
-        subprocess.run(["debugfs", "-R", f'dump "{path}" {tmp}', src_img],
+        subprocess.run(["debugfs", "-R", f'dump "{path}" {slim.dq(tmp)}', src_img],
                        capture_output=True, text=True)
         with open(tmp, "rb") as f:
             return f.read()
@@ -575,7 +577,7 @@ def _dump_bytes(src_img, path):
         except OSError: pass
 
 def _write_bytes(dst_img, path, data, mode, uid, gid):
-    parent = os.path.dirname(path)
+    parent = ipath.dirname(path)
     if parent and parent != "/" and not hybrid._exists(dst_img, parent):
         hybrid._mkdir_p(dst_img, parent)
     fd, tmp = tempfile.mkstemp(prefix="hrcopy-"); os.close(fd)
@@ -583,7 +585,7 @@ def _write_bytes(dst_img, path, data, mode, uid, gid):
         with open(tmp, "wb") as f:
             f.write(data)
         lines = ([f'rm "{path}"'] if hybrid._exists(dst_img, path) else []) + [
-            f'write {tmp} "{path}"', f'sif "{path}" mode 0{mode:o}',
+            f'write {slim.dq(tmp)} "{path}"', f'sif "{path}" mode 0{mode:o}',
             f'sif "{path}" uid {uid}', f'sif "{path}" gid {gid}']
         slim._run_debugfs_script(dst_img, lines)
     finally:
@@ -633,6 +635,7 @@ def _copy_tree_from(src_img, dst_img, root, report=None, label=None):
     return n
 
 
+@owned_work("hrstage0-")
 def build_stage0(backup_img: str, out_img: str, mode: str = "0a", work=None,
                  flex_rootfs: str | None = None) -> dict:
     """Build a Stage 0 rootfs image from a recon BACKUP image. Returns a report incl.
@@ -651,13 +654,12 @@ def build_stage0(backup_img: str, out_img: str, mode: str = "0a", work=None,
         raise ValueError("Stage 0b requires flex_rootfs (the Flex rootfs ext4 image, carved "
                          "from the official Flex installer) to lift the 6.1 kernel + modules.")
     slim._need("debugfs")
-    work = work or tempfile.mkdtemp(prefix="hrstage0-")
     shutil.copyfile(backup_img, out_img)
     report = {"mode": mode, "changes": []}
 
     meta = slim.capture_metadata(out_img)
     # 0. sanity: this must be a backup image (the backup machinery present)
-    if not any(os.path.basename(p) == "az01-backup.sh" for p in meta):
+    if not any(ipath.basename(p) == "az01-backup.sh" for p in meta):
         raise RuntimeError("Stage 0 must be built on a recon BACKUP image (az01-backup.sh is "
                            "absent). Run `hrpatch backup` first, then build Stage 0 on that.")
 
@@ -680,7 +682,7 @@ def build_stage0(backup_img: str, out_img: str, mode: str = "0a", work=None,
     # also re-point any overlay-setup helper service that mkdir's under the data mount
     overlay_setup_units = []
     for p in list(meta):
-        base = os.path.basename(p)
+        base = ipath.basename(p)
         if (meta[p][2] & 0o170000) == 0o100000 and base.startswith("overlayfs") \
            and p.endswith(".service"):
             overlay_setup_units.append(p)
@@ -715,8 +717,8 @@ def build_stage0(backup_img: str, out_img: str, mode: str = "0a", work=None,
     meta = slim.capture_metadata(out_img)
     order_after = [u for u, _o, _d in _overlay_mount_units(out_img, meta)] + overlay_setup_units
     for u in order_after:
-        dropin = f"/etc/systemd/system/{os.path.basename(u)}.d/10-az01-stage0.conf"
-        hybrid._mkdir_p(out_img, os.path.dirname(dropin))
+        dropin = f"/etc/systemd/system/{ipath.basename(u)}.d/10-az01-stage0.conf"
+        hybrid._mkdir_p(out_img, ipath.dirname(dropin))
         hybrid._write_file(out_img, dropin,
                            f"[Unit]\nAfter={PREP_SERVICE}\nRequires={PREP_SERVICE}\n")
         report["changes"].append(f"After {PREP_SERVICE}: {dropin}")
@@ -725,14 +727,14 @@ def build_stage0(backup_img: str, out_img: str, mode: str = "0a", work=None,
     meta = slim.capture_metadata(out_img)
     for stem in STAGE0_STUBS:
         for p, (_u, _g, m) in list(meta.items()):
-            if os.path.basename(p) == stem and (m & 0o170000) == 0o100000:
+            if ipath.basename(p) == stem and (m & 0o170000) == 0o100000:
                 neutralize._stub_file(out_img, p, m)
                 report["changes"].append(f"stubbed: {p}")
 
     # 4. UNMOUNT the data partition: mask its unit + strip every dependency on it so
     #    nothing pulls it back in (Stage-0a trap 1). No bind here — data stays unmounted.
     hybrid.mask_unit(out_img, unit, report)
-    hybrid.strip_dep_references(out_img, [os.path.basename(unit), mp], report, add_after=None)
+    hybrid.strip_dep_references(out_img, [ipath.basename(unit), mp], report, add_after=None)
     report["changes"].append(f"data mount masked + deps stripped: {unit}")
 
     # 5. Stage 0b ONLY: swap the Flex kernel + modules, drop the app enable link, add the
@@ -744,7 +746,7 @@ def build_stage0(backup_img: str, out_img: str, mode: str = "0a", work=None,
     rc = subprocess.run(["e2fsck", "-fy", out_img], capture_output=True, text=True).returncode
     if rc != 0:
         raise RuntimeError(f"e2fsck not clean after Stage 0 edits (rc={rc})")
-    assert_data_unmounted(out_img, mp, os.path.basename(unit))
+    assert_data_unmounted(out_img, mp, ipath.basename(unit))
     if mode == "0b":
         assert_stage0b_kernel_modules(out_img, flex_rootfs)
 
@@ -862,7 +864,7 @@ def assert_stage0b_kernel_modules(img: str, flex_rootfs: str):
     # app enable link gone (and touch-fw-update enable link gone — v6.0 review item 4)
     for p in img_paths:
         if ".wants/" in p and (img_meta[p][2] & 0o170000) == 0o120000:
-            base = os.path.basename(p)
+            base = ipath.basename(p)
             if base == STAGE0B_APP_ENABLE_LINK:
                 raise RuntimeError(f"Stage 0b: the app enable link {p} is still present — it must "
                                    f"be removed so the app can't auto-start on the untested kernel.")
@@ -944,7 +946,7 @@ def assert_stage0b_kernel_modules(img: str, flex_rootfs: str):
     if not ("/usr/bin/busybox" in img_paths or "/bin/busybox" in img_paths):
         raise RuntimeError("Stage 0b: no /usr/bin/busybox in the image — cannot run the command-"
                            "existence gate on a real 0b image; refusing (v6.3 review gap 3).")
-    items = [(os.path.basename(p), _cat(img, p), "shell") for p in
+    items = [(ipath.basename(p), _cat(img, p), "shell") for p in
              (PROBE_COLLECT_PATH, AUDIO_PROBE_PATH, "/usr/local/sbin/az01-backup.sh")
              if p in img_paths]
     for up in (collect_unit, f"/etc/systemd/system/{AUDIO_PROBE_SERVICE}",
@@ -952,7 +954,7 @@ def assert_stage0b_kernel_modules(img: str, flex_rootfs: str):
                f"/etc/systemd/system/{BACKUP_SERVICE}",
                f"/etc/systemd/system/{PREP_SERVICE}"):   # v6.3 gap 1: check the prep service too
         if up in img_paths:
-            items.append((os.path.basename(up), _cat(img, up), "unit"))
+            items.append((ipath.basename(up), _cat(img, up), "unit"))
     assert_scripts_use_only_stock_commands(img, items)
 
 
@@ -1016,8 +1018,9 @@ def assert_data_unmounted(img: str, data_mp: str, data_unit_base: str,
                                        f"mount ({s!r}) — systemd would pull it in. Strip it.")
 
 
+@owned_work("hrstage0-ref-")
 def assert_stage0_matches_stock(stage0_img: str, mx5_installer: str, mode: str = "0a",
-                                flex_installer: str | None = None):
+                                flex_installer: str | None = None, work=None):
     """Flash gate (item 6 / 0b item 9): prove the Stage 0 image is EXACTLY the recon backup
     image (stock + backup additions) PLUS this Stage 0 change set and nothing else. Rebuilds
     a reference backup from the official MX5 installer, applies the same Stage 0 transforms,
@@ -1030,7 +1033,6 @@ def assert_stage0_matches_stock(stage0_img: str, mx5_installer: str, mode: str =
         raise ValueError("assert_stage0_matches_stock(mode='0b') requires flex_installer "
                          "(the official Flex installer) so the kernel + every module can be "
                          "checked against it.")
-    work = tempfile.mkdtemp(prefix="hrstage0-ref-")
     # 1. rebuild the reference backup from the official installer (verifies the pinned
     #    stock rootfs too) and apply the same Stage 0 transforms.
     ref_backup = os.path.join(work, "ref-backup.img")

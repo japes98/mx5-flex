@@ -1,0 +1,25 @@
+[package]
+name = "mx5-flex-desktop"
+version = "0.1.0"
+description = "MX5-flex installer"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[lib]
+name = "mx5_flex_desktop"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

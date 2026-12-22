@@ -1,0 +1,332 @@
+# Builds the MX5-flex desktop app for macOS (Apple Silicon + Intel) and Windows from ONE job
+# definition. Platform differences are limited to the matrix rows and three `if:` steps.
+#
+# Runs only when started by hand or on a `desktop-v*` tag. It uploads build artifacts; it does not
+# publish a release.
+#
+# For faster test runs while fixing one platform:
+#   * on a "-test" tag the built tools come from a cache, keyed on build-tools.sh (which pins every
+#     version and hash). A release tag always builds them fresh. Either way check-tools runs them.
+#   * a failing test suite or smoke build does not stop the job: the later steps still run, so one
+#     run shows every remaining problem. The job still FAILS at the end, before any installer is
+#     uploaded, and nothing is compared or published.
+#
+# Optional secrets (the build is unsigned without them):
+#   APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
+#   APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_P8   (notarization via App Store Connect API key)
+name: desktop app
+
+on: { workflow_dispatch: {}, push: { tags: ["desktop-v*"] } }
+
+permissions:
+  contents: read
+
+env:
+  FLEX_URL: "https://cdn.inmusicbrands.com/Software/SGEE/52/HeadRush%20Flex%20Prime%205.2.0%20Firmware%20Updater%20-%20Mac.zip"
+  MX5_URL: "https://cdn.inmusicbrands.com/HeadRush/FW/Aug24_Firmware_Updates/MX5%20v2.7/MacOS%20Updater/HeadRush%20MX5%202.7%20Firmware%20Updater%20-%20Mac.zip"
+  # The Windows job builds from the WINDOWS updaters, exactly as they download (the Flex one is a
+  # .exe, the MX5 one a .zip holding a .exe), so the bundled 7-Zip is proven there on every run.
+  FLEX_WIN_URL: "https://cdn.inmusicbrands.com/Software/SGEE/52/HeadRush%20Flex%20Prime%205.2.0%20Firmware%20Updater%20-%20Win.exe"
+  MX5_WIN_URL: "https://cdn.inmusicbrands.com/HeadRush/FW/Aug24_Firmware_Updates/MX5%20v2.7/Windows%20Updater/HeadRush%20MX5%202.7%20Firmware%20Updater%20-%20Win.exe.zip"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, os: macos-15,       shell: bash }
+          - { name: macos-x64,   os: macos-15-intel, shell: bash }
+          - { name: windows-x64, os: windows-2022,   shell: bash }
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.name }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Python reads, writes and prints UTF-8 on every platform (Windows would use its code page).
+      # The frozen engine does not see this variable; desktop/engine/freeze.py builds that in.
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      # Signing only when the secrets exist. An EMPTY signing variable still makes Tauri try to
+      # sign, so the unsigned build must not see these variables at all.
+      - name: Is signing set up?
+        id: sig
+        env:
+          ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: echo "signed=$([ -n "$ID" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - uses: dtolnay/rust-toolchain@stable
+
+      # ---- bundled tools: the same script everywhere; on Windows it runs inside Cygwin
+      # Test tags reuse the tools built by an earlier run with the same build-tools.sh (versions and
+      # hashes are pinned there). Release tags never use the cache.
+      - name: Reuse the bundled tools from an earlier test run
+        id: toolcache
+        if: contains(github.ref_name, '-test')
+        uses: actions/cache@v4
+        with:
+          path: desktop/src-tauri/resources/tools
+          key: tools-${{ matrix.name }}-${{ hashFiles('desktop/tools/build-tools.sh') }}
+      - name: Install Cygwin (Windows)
+        if: runner.os == 'Windows' && steps.toolcache.outputs.cache-hit != 'true'
+        uses: cygwin/cygwin-install-action@v6
+        with:
+          # Keep Cygwin's bash OFF the PATH for later steps: it can't read GitHub's CRLF step scripts.
+          # The tools step below names its bash explicitly.
+          add-to-path: false
+          install-dir: C:\cygwin
+          packages: gcc-core make autoconf automake libtool pkg-config curl p7zip bzip2
+      - name: Build bundled tools (Windows, in Cygwin)
+        if: runner.os == 'Windows' && steps.toolcache.outputs.cache-hit != 'true'
+        shell: C:\cygwin\bin\bash.exe --login -eo pipefail -o igncr '{0}'
+        run: cd "$(cygpath -u "$GITHUB_WORKSPACE")" && bash desktop/tools/build-tools.sh
+      - name: Build bundled tools (macOS)
+        if: runner.os == 'macOS' && steps.toolcache.outputs.cache-hit != 'true'
+        run: bash desktop/tools/build-tools.sh
+
+      # ---- every bundled part must load or run HERE, under the native Python that runs the engine
+      # (on Windows that is not Cygwin, which built them). `check-tools` goes the engine's own way:
+      # ctypes loads the libusb in the tools folder by its full path and calls libusb_init
+      # (not libusb_exit: the engine keeps one context per process); debugfs, e2fsck, resize2fs, mke2fs, dumpe2fs and tune2fs are run with -V and the
+      # bundled 7-Zip with `i`. A part that is there but cannot load or run fails this step with
+      # its own error (a DLL without the "execute" right on NTFS: access denied), not a later one.
+      - name: Every bundled tool loads and runs (native Python)
+        env:
+          HRPATCH_FASTBOOT: libusb
+          HRPATCH_TOOLS_DIR: ${{ github.workspace }}/desktop/src-tauri/resources/tools
+        run: |
+          ls -la desktop/src-tauri/resources/tools
+          if [ "$RUNNER_OS" = "Windows" ]; then icacls 'desktop\src-tauri\resources\tools\libusb-1.0.dll' || true; fi
+          python -m hrpatch check-tools
+
+      # ---- engine: tests, freeze, then the no-pedal smoke test with ONLY the bundled tools
+      # All three suites always run, so one failure does not hide the others. A SKIP is a failure on
+      # macOS. On Windows only the tests NAMED in WINDOWS_SKIPS (tests/test_roundtrip.py) and
+      # WINDOWS_PART_SKIPS (tests/test_desktop.py) are left out: terminal-only behaviour, the MX5's
+      # own shell scripts, and the terminal tool's fastboot program. Any other skip fails the job.
+      - name: Unit tests
+        run: |
+          export PATH="$PWD/desktop/src-tauri/resources/tools:$PATH"
+          rc=0
+          python tests/test_roundtrip.py || rc=1
+          python tests/test_desktop.py || rc=1
+          python tests/test_spaces.py || rc=1
+          if [ $rc -ne 0 ]; then
+            # carry on, so the steps below show their problems in this same run; the job still
+            # fails at "Stop if anything above failed", before any installer is uploaded
+            echo "::error::unit tests failed (the job goes on to show later problems, then fails)"
+            echo "FAILED_STEPS=${FAILED_STEPS:-}unit-tests " >> "$GITHUB_ENV"
+          fi
+      - name: Freeze the engine
+        run: |
+          python -m pip install pyinstaller
+          python desktop/engine/freeze.py
+      - name: Fetch the two official updaters (test input only, never published)
+        run: |
+          mkdir -p "$RUNNER_TEMP/upd"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            flex_url="$FLEX_WIN_URL"; flex_file="$RUNNER_TEMP/upd/flex - Win.exe"
+            mx5_url="$MX5_WIN_URL";   mx5_file="$RUNNER_TEMP/upd/mx5 - Win.exe.zip"
+          else
+            flex_url="$FLEX_URL"; flex_file="$RUNNER_TEMP/upd/flex.zip"
+            mx5_url="$MX5_URL";   mx5_file="$RUNNER_TEMP/upd/mx5.zip"
+          fi
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o "$flex_file" "$flex_url"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o "$mx5_file" "$mx5_url"
+          echo "FLEX_FILE=$flex_file" >> "$GITHUB_ENV"
+          echo "MX5_FILE=$mx5_file" >> "$GITHUB_ENV"
+      - name: Build + unchanged gate with the frozen engine and bundled tools
+        run: |
+          python desktop/ci/smoke.py --flex "$FLEX_FILE" --mx5 "$MX5_FILE" \
+            --engine "desktop/src-tauri/resources/engine/mx5flex-engine${{ runner.os == 'Windows' && '.exe' || '' }}" \
+            --tools desktop/src-tauri/resources/tools \
+            --manifest "manifest-${{ matrix.name }}.json" || {
+            echo "::error::the smoke build failed (the job goes on to build the app, then fails)"
+            echo "FAILED_STEPS=${FAILED_STEPS:-}smoke " >> "$GITHUB_ENV"
+          }
+          if [ -f "manifest-${{ matrix.name }}.json" ]; then
+            python -c "import json,sys; m=json.load(open(sys.argv[1])); print('file tree', m['tree_sha256'], m['entries'], 'entries')" "manifest-${{ matrix.name }}.json"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: ${{ !contains(env.FAILED_STEPS, 'smoke') }}
+        with: { name: "manifest-${{ matrix.name }}", path: "manifest-*.json" }
+
+      # ---- macOS: sign what's inside the app before Tauri signs and notarizes the app itself
+      - name: Import signing certificate and sign nested binaries (macOS)
+        if: runner.os == 'macOS' && steps.sig.outputs.signed == 'true'
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          KC="$RUNNER_TEMP/sign.keychain-db"; PW="$(uuidgen)"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$PW" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$PW" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$PW" "$KC"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          bash desktop/ci/sign-macos.sh
+      - name: Write the notarization key (macOS)
+        if: runner.os == 'macOS' && steps.sig.outputs.signed == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/keys"
+          echo "${{ secrets.APPLE_API_KEY_P8 }}" > "$RUNNER_TEMP/keys/AuthKey.p8"
+          echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/keys/AuthKey.p8" >> "$GITHUB_ENV"
+
+      # ---- the app
+      - name: Install app build dependencies
+        working-directory: desktop
+        run: npm install --no-audit --no-fund
+      - name: Build the app (unsigned)
+        if: steps.sig.outputs.signed != 'true'
+        uses: tauri-apps/tauri-action@v0
+        with:
+          projectPath: desktop
+      - name: Build the app (signed and notarized)
+        if: steps.sig.outputs.signed == 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        with:
+          projectPath: desktop
+      # ---- Windows: what the INSTALLER puts on the disk must still load and run. Install it silently
+      # into a scratch folder, then ask the installed engine to check the installed tools folder.
+      - name: The installed app's tools load and run (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          if (-not $setup) { throw "no NSIS installer was built" }
+          $dir = Join-Path $env:RUNNER_TEMP "installed-app"
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList "/S", "/D=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "the installer ended with status $($p.ExitCode)" }
+          $dll = Get-ChildItem -Path $dir -Recurse -Filter libusb-1.0.dll | Select-Object -First 1
+          $engine = Get-ChildItem -Path $dir -Recurse -Filter mx5flex-engine.exe | Select-Object -First 1
+          if (-not $dll -or -not $engine) {
+            Get-ChildItem -Path $dir -Recurse | ForEach-Object { $_.FullName }
+            throw "the installed app has no tools folder with libusb-1.0.dll, or no engine"
+          }
+          icacls $dll.FullName
+          $env:HRPATCH_TOOLS_DIR = $dll.DirectoryName
+          $env:HRPATCH_FASTBOOT = "libusb"
+          & $engine.FullName check-tools
+          if ($LASTEXITCODE -ne 0) { throw "a part of the INSTALLED app does not load or run (status $LASTEXITCODE)" }
+      # The tests or the smoke build failed above: the job fails HERE, before the installer is
+      # uploaded, so a failing run never even holds an unverified installer.
+      - name: Stop if anything above failed
+        if: env.FAILED_STEPS != ''
+        run: |
+          echo "failed earlier in this job: $FAILED_STEPS"
+          exit 1
+      # NOT the download yet: an installer is only offered once `compare` has shown that all three
+      # platforms built the same file tree (the `publish` job). Until then it is held under a name
+      # that says so, and the `discard` job deletes it when the run ends, whatever happened.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "unverified-${{ matrix.name }}"
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            desktop/src-tauri/target/release/bundle/dmg/*.dmg
+            desktop/src-tauri/target/release/bundle/nsis/*.exe
+
+  # Images are not byte-identical between any two builds (docs/GATES.md), so compare what IS
+  # meant to match: every file's path, type, mode, owner and content hash.
+  #
+  # This is the check that catches a platform building a DIFFERENT firmware: the flash gate on
+  # each platform compares the build with a reference made by the same code on the same platform,
+  # so a platform-wide mistake (Windows path rules applied to a path inside the image, say) passes
+  # the gate there. It cannot pass here. So ALL of the platforms below must be present and
+  # identical, and no installer is published unless this job succeeded. If a build job failed or
+  # was cancelled, this job does not run and nothing is published.
+  compare:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      PLATFORMS: "macos-arm64 macos-x64 windows-x64"      # every row of the build matrix
+    steps:
+      - uses: actions/checkout@v4          # for the pinned known-good firmware (hrpatch/knowngood.py)
+      - uses: actions/download-artifact@v4
+        with: { pattern: "manifest-*", merge-multiple: true }
+      - name: File trees must be identical on every platform, and be the pinned known-good firmware
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, sys
+          want = sorted(os.environ["PLATFORMS"].split())
+          seen = {f[len("manifest-"):-len(".json")]: json.load(open(f)) for f in sorted(glob.glob("manifest-*.json"))}
+          for name, m in seen.items():
+              print(m["tree_sha256"], m["entries"], "entries", name)
+          problems = []
+          if sorted(seen) != want:
+              problems.append(f"expected a file tree from exactly {want}, got {sorted(seen)}")
+          if len({m["tree_sha256"] for m in seen.values()}) != 1:
+              problems.append("the platforms did not build the same file tree")
+              names = sorted(seen)
+              base = seen[names[0]]["tree"]
+              for other in names[1:]:
+                  tree = seen[other]["tree"]
+                  diff = sorted(p for p in set(base) | set(tree) if base.get(p) != tree.get(p))
+                  print(f"{len(diff)} paths differ between {names[0]} and {other}:")
+                  for p in diff[:40]:
+                      print("   ", json.dumps(p), "only in " + names[0] if p not in tree else
+                            "only in " + other if p not in base else "differs")
+          # The app reuses a finished image WITHOUT building or gating when it matches the pins
+          # in hrpatch/knowngood.py. So the pins must be exactly what every platform built here.
+          sys.path.insert(0, ".")
+          from hrpatch import knowngood
+          pin = knowngood.KNOWN_GOOD["live"]
+          print("pinned:", json.dumps(pin, sort_keys=True))
+          for name, m in seen.items():
+              for k in sorted(pin):
+                  if m.get(k) != pin[k]:
+                      problems.append(f"{name} built {k} = {m.get(k)}, but hrpatch/knowngood.py pins {pin[k]}")
+          if problems:
+              sys.exit("COMPARE FAILED: " + "; ".join(problems))
+          print("COMPARE OK: all of", ", ".join(want), "built the same file tree, and it is the pinned known-good firmware")
+          PY
+
+  # The installers become downloads only here, after compare passed for all platforms.
+  publish:
+    needs: compare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: "unverified-*", path: verified }
+      - uses: actions/upload-artifact@v4
+        with: { name: MX5-flex-macos-arm64, path: verified/unverified-macos-arm64, if-no-files-found: error }
+      - uses: actions/upload-artifact@v4
+        with: { name: MX5-flex-macos-x64, path: verified/unverified-macos-x64, if-no-files-found: error }
+      - uses: actions/upload-artifact@v4
+        with: { name: MX5-flex-windows-x64, path: verified/unverified-windows-x64, if-no-files-found: error }
+
+  # Whatever happened above (a failure or a cancel included), the held installers are deleted, so
+  # an installer that was not compared can never be picked up from this run.
+  discard:
+    needs: [build, compare, publish]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete the unverified installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          gh api "repos/$REPO/actions/runs/$RUN/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name | startswith("unverified-")) | .id' |
+          while read -r id; do
+            gh api -X DELETE "repos/$REPO/actions/artifacts/$id" && echo "deleted artifact $id"
+          done

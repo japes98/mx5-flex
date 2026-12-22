@@ -14,6 +14,7 @@ code — verification only.
 import os, sys, shutil, subprocess, tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hrpatch import build as B
+from hrpatch.slim import dq
 
 FLEX = os.environ.get("HRFLEX_FLEX"); MX5 = os.environ.get("HRFLEX_MX5")
 DIAG = os.environ.get("HRFLEX_DIAG")
@@ -39,14 +40,14 @@ def _refused(label, mutate):
 def alter_module(cand):
     # pull the module out, flip one byte, write it back at the same path
     out = os.path.join(work, "mod.ko")
-    subprocess.run(["debugfs", "-R", f'dump "{MODULE}" {out}', cand], capture_output=True, text=True)
+    subprocess.run(["debugfs", "-R", f'dump "{MODULE}" {dq(out)}', cand], capture_output=True, text=True)
     b = bytearray(open(out, "rb").read()); b[len(b)//2] ^= 0x01; open(out, "wb").write(b)
     subprocess.run(["debugfs", "-w", "-R", f'rm "{MODULE}"', cand], capture_output=True, text=True)
-    subprocess.run(["debugfs", "-w", "-R", f'write {out} "{MODULE}"', cand], capture_output=True, text=True)
+    subprocess.run(["debugfs", "-w", "-R", f'write {dq(out)} "{MODULE}"', cand], capture_output=True, text=True)
 
 def add_rbin(cand):
     rb = os.path.join(work, "x.rbin"); open(rb, "wb").write(b"\x00rbin-payload")
-    subprocess.run(["debugfs", "-w", "-R", f"write {rb} /usr/x.rbin", cand], capture_output=True, text=True)
+    subprocess.run(["debugfs", "-w", "-R", f"write {dq(rb)} /usr/x.rbin", cand], capture_output=True, text=True)
 
 print("[A] full gate refuses a one-byte-altered kernel module ...", flush=True)
 okA = _refused("altered-module", alter_module)

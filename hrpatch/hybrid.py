@@ -24,6 +24,7 @@ Data-sharing facts (v5.6 hybrid review — the overlay-remap approach FAILED):
 """
 from __future__ import annotations
 import os, re, subprocess, tempfile
+from . import ipath
 from . import slim
 
 EXPECTED_DTB = "rk3288-az05-hg04.dtb"      # ${fdtfile} on this unit (HG04)
@@ -55,14 +56,14 @@ def _exists(img, path):
     return "File not found" not in out and out.strip() != ""
 
 def _write_file(img, path, text, mode=0o100644, uid=0, gid=0):
-    parent = os.path.dirname(path)
+    parent = ipath.dirname(path)
     if parent and parent != "/" and not _exists(img, parent):
         _mkdir_p(img, parent)
-    tf = tempfile.NamedTemporaryFile("w", delete=False)
+    tf = tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8", newline="\n")
     try:
         tf.write(text); tf.close()
         lines = ([f'rm "{path}"'] if _exists(img, path) else []) + [
-            f'write {tf.name} "{path}"', f'sif "{path}" mode 0{mode:o}',
+            f'write {slim.dq(tf.name)} "{path}"', f'sif "{path}" mode 0{mode:o}',
             f'sif "{path}" uid {uid}', f'sif "{path}" gid {gid}']
         slim._run_debugfs_script(img, lines)
     finally:
@@ -110,16 +111,16 @@ def assert_hybrid_boot_layout(img: str):
 
     bad_extlinux = [p for p in paths
                     if p in ("/extlinux", "/boot/extlinux")
-                    or (os.path.basename(p) == "extlinux.conf"
-                        and os.path.dirname(p) in ("/", "/boot", "/extlinux", "/boot/extlinux"))]
+                    or (ipath.basename(p) == "extlinux.conf"
+                        and ipath.dirname(p) in ("/", "/boot", "/extlinux", "/boot/extlinux"))]
     if bad_extlinux:
         raise RuntimeError(f"hybrid boot layout: an extlinux config/dir is present ({bad_extlinux}) "
                            f"— U-Boot would boot it instead of boot.scr. Remove all extlinux entries "
                            f"from / and /boot.")
 
-    loose = [p for p in paths if os.path.dirname(p) == "/"
-             and (os.path.basename(p) in ("zImage", "boot.scr", "boot.scr.uimg")
-                  or os.path.basename(p).endswith(".dtb"))]
+    loose = [p for p in paths if ipath.dirname(p) == "/"
+             and (ipath.basename(p) in ("zImage", "boot.scr", "boot.scr.uimg")
+                  or ipath.basename(p).endswith(".dtb"))]
     if loose:
         raise RuntimeError(f"hybrid boot layout: boot file(s) present in / ({loose}) — U-Boot tries "
                            f"the '/' prefix before '/boot/', so these would shadow /boot. Keep boot "
@@ -165,9 +166,9 @@ def mask_unit(img: str, unit_path: str, report: dict):
     """systemd-mask a unit (replace with a symlink to /dev/null so nothing can start or
     pull it) and drop every .wants enable link that references it."""
     meta = slim.capture_metadata(img)
-    base = os.path.basename(unit_path)
+    base = ipath.basename(unit_path)
     for p, (_u, _g, m) in meta.items():
-        if os.path.basename(p) == base and (m & 0o170000) == 0o120000 and ".wants/" in p:
+        if ipath.basename(p) == base and (m & 0o170000) == 0o120000 and ".wants/" in p:
             slim._run_debugfs_script(img, [f'rm "{p}"'])
             report.setdefault("dropped_links", []).append(p)
     # Mask via /etc (overrides a copy in /lib); if it's already in /etc, replace it.
@@ -217,8 +218,8 @@ def strip_dep_references(img: str, needles, report: dict, add_after: str | None 
     report.setdefault("deps_stripped", []).extend(changed)
     if add_after and referenced:
         for unit in referenced:
-            dropin = f"/etc/systemd/system/{os.path.basename(unit)}.d/10-az01-hybrid.conf"
-            _mkdir_p(img, os.path.dirname(dropin))
+            dropin = f"/etc/systemd/system/{ipath.basename(unit)}.d/10-az01-hybrid.conf"
+            _mkdir_p(img, ipath.dirname(dropin))
             _write_file(img, dropin,
                         f"[Unit]\nAfter={add_after}\nRequires={add_after}\n")
             report.setdefault("dropins", []).append(dropin)
@@ -314,7 +315,7 @@ def isolate_data_partition(img: str, report: dict | None = None) -> dict:
     mask_unit(img, unit, report)
     # strip deps on the stock data mount unit + its mountpoint, re-point consumers after
     # the bind service (so overlays/Evil start only once DATA_MP is the hybrid subfolder).
-    strip_dep_references(img, [os.path.basename(unit), mp], report, add_after=BIND_SERVICE)
+    strip_dep_references(img, [ipath.basename(unit), mp], report, add_after=BIND_SERVICE)
     # v5.7 review item 5: a unit that BIND-mounts the data path (What=<DATA_MP>, e.g. Flex's
     # media-az01\\x2dinternal.mount) must run AFTER our bind, or it binds the empty folder.
     meta = slim.capture_metadata(img)
@@ -322,8 +323,8 @@ def isolate_data_partition(img: str, report: dict | None = None) -> dict:
         if (meta[u][2] & 0o170000) != 0o100000:
             continue
         if (_unit_kv(_cat(img, u)).get("What") or [""])[0] == mp:
-            dropin = f"/etc/systemd/system/{os.path.basename(u)}.d/10-az01-hybrid.conf"
-            _mkdir_p(img, os.path.dirname(dropin))
+            dropin = f"/etc/systemd/system/{ipath.basename(u)}.d/10-az01-hybrid.conf"
+            _mkdir_p(img, ipath.dirname(dropin))
             _write_file(img, dropin, f"[Unit]\nAfter={BIND_SERVICE}\nRequires={BIND_SERVICE}\n")
             report.setdefault("dropins", []).append(dropin)
     return report
