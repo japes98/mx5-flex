@@ -222,6 +222,56 @@ if [ "$data_staged" = yes ]; then
     fi
 fi
 
+# ---- room for Flex Prime's first start. The same sum the firmware's own guard does
+# (az01-hybrid-usb-guard): what a non-root user may use (df -m -P, column 4), plus what an old
+# hybrid usb.img without its flag would give back, against the floor. And what eats the space on
+# most MX5s: the STOCK usb.img, which stock 2.1+ makes 2600 MiB and fully allocated. Its size as
+# a file (ls) against what it really occupies (du) shows that. Nothing is changed, the stock
+# image least of all: firmware 2.7 needs it after a Revert.
+SPACE_FLOOR_MIB="${AZ01_FREE_FLOOR_MIB:-144}"
+SPACE_MIN_MIB=48
+SPACE_HEADROOM_MIB=128
+SPACE_CAP_MIB=256
+stock_usb_img=no; stock_usb_img_bytes=0; stock_usb_img_kb=0; usb_img_bytes=0
+data_reserved_kb=unknown; space_free_mib=unknown; space_effective_mib=unknown; space_verdict=unknown; space_usb_mib=0
+if [ "$data_staged" = yes ]; then
+    if [ -e "$DATA_STAGE/Evil/usb.img" ]; then
+        stock_usb_img=yes
+        v=$(ls -l "$DATA_STAGE/Evil/usb.img" 2>/dev/null | awk '{ print $5 }' | head -n 1 | tr -cd '0-9')
+        [ -n "$v" ] && stock_usb_img_bytes="$v"
+        v=$(du -k -s "$DATA_STAGE/Evil/usb.img" 2>/dev/null | awk '{ print $1 }' | head -n 1 | tr -cd '0-9')
+        [ -n "$v" ] && stock_usb_img_kb="$v"
+    fi
+    if [ "$usb_img" = yes ]; then
+        v=$(ls -l "$DATA_STAGE/$DATA_NS/Evil/usb.img" 2>/dev/null | awk '{ print $5 }' | head -n 1 | tr -cd '0-9')
+        [ -n "$v" ] && usb_img_bytes="$v"
+    fi
+    # what only root may use: total - used - available
+    [ "$data_total_kb" != unknown ] && data_reserved_kb=$((data_total_kb - data_used_kb - data_free_kb))
+    v=$(df -m -P "$DATA_STAGE" 2>/dev/null | awk '/\// { print $4 }' | head -n 1 | tr -cd '0-9')
+    if [ -n "$v" ]; then
+        space_free_mib="$v"
+        space_effective_mib="$v"
+        [ "$usb_img" = yes ] && [ "$usb_flag" != yes ] && space_effective_mib=$((v + usb_img_kb / 1024))
+        if [ "$usb_img" = yes ] && [ "$usb_flag" = yes ]; then
+            space_verdict=reuse
+            space_usb_mib=$((usb_img_bytes / 1048576))
+        elif [ "$space_effective_mib" -lt "$SPACE_FLOOR_MIB" ]; then
+            space_verdict=blocked
+        else
+            space_verdict=ok
+            space_usb_mib=$((space_effective_mib - SPACE_HEADROOM_MIB))
+            [ "$space_usb_mib" -gt "$SPACE_CAP_MIB" ] && space_usb_mib="$SPACE_CAP_MIB"
+            [ "$space_usb_mib" -lt "$SPACE_MIN_MIB" ] && space_usb_mib="$SPACE_MIN_MIB"
+        fi
+    fi
+fi
+space_words="unknown: the free space could not be read"
+[ "$space_verdict" = ok ] && space_words="Flex would get a $space_usb_mib MiB USB drive"
+[ "$space_verdict" = ok ] && [ "$space_usb_mib" -lt "$SPACE_CAP_MIB" ] && space_words="$space_words (smaller than $SPACE_CAP_MIB MiB: only $space_effective_mib MB free on the internal storage)"
+[ "$space_verdict" = blocked ] && space_words="blocked: $space_effective_mib MiB < $SPACE_FLOOR_MIB"
+[ "$space_verdict" = reuse ] && space_words="Flex already has its USB drive ($space_usb_mib MiB) and reuses it; no space check"
+
 failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c . 2>/dev/null)
 [ -n "$failed_units" ] || failed_units=unknown
 
@@ -246,6 +296,16 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo "result usb_img=$usb_img"
     echo "result usb_flag=$usb_flag"
     echo "result usb_img_kb=$usb_img_kb"
+    echo "result usb_img_bytes=$usb_img_bytes"
+    echo "result stock_usb_img=$stock_usb_img"
+    echo "result stock_usb_img_bytes=$stock_usb_img_bytes"
+    echo "result stock_usb_img_kb=$stock_usb_img_kb"
+    echo "result data_reserved_kb=$data_reserved_kb"
+    echo "result space_free_mib=$space_free_mib"
+    echo "result space_effective_mib=$space_effective_mib"
+    echo "result space_floor_mib=$SPACE_FLOOR_MIB"
+    echo "result space_verdict=$space_verdict"
+    echo "result space_usb_mib=$space_usb_mib"
     echo "result brev=$brev"
     echo "result brev_suffix=$brev_suffix"
     echo "result pcb=$pcb_board$suffix_word rev $rev_word"
@@ -278,7 +338,10 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo "hybrid folder $DATA_STAGE/$DATA_NS bound onto $DATA_MP: $hybrid_bind"
     echo "az01-hybrid-data.service: $hybrid_service"
     echo "space on the data partition (1K blocks): total $data_total_kb, used $data_used_kb, free $data_free_kb"
-    echo "Flex's USB transfer image in the hybrid folder: usb.img $usb_img ($usb_img_kb KiB on disk), new_usb_flag $usb_flag"
+    echo "Flex's USB transfer image in the hybrid folder: usb.img $usb_img (size as a file $usb_img_bytes bytes, $usb_img_kb KiB on disk), new_usb_flag $usb_flag"
+    echo "the STOCK firmware's usb.img ($DATA_STAGE/Evil/usb.img; never touched): $stock_usb_img (size as a file $stock_usb_img_bytes bytes, $stock_usb_img_kb KiB really on disk)"
+    echo "free for a non-root user (df -m, as the guard reads it): $space_free_mib MiB; kept for root only: $data_reserved_kb KiB"
+    echo "first start of Flex Prime (the guard's sum; floor $SPACE_FLOOR_MIB MiB = $SPACE_MIN_MIB smallest USB drive + 96 for Flex itself; drive = free - $SPACE_HEADROOM_MIB, at least $SPACE_MIN_MIB, at most $SPACE_CAP_MIB): $space_words"
     systemctl status az01-hybrid-data.service --no-pager 2>&1 | head -n 20
     echo "--- az01-hybrid-data.service journal ---"
     journalctl -u az01-hybrid-data.service -b --no-pager 2>&1 | tail -n 40
@@ -314,6 +377,7 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     ls -l "$DEV/mali0" "$DEV/fb0" 2>&1
     echo "--- $SYS/class/graphics/fb0 ---"
     cat "$SYS/class/graphics/fb0/name" "$SYS/class/graphics/fb0/virtual_size" 2>&1
+    echo "fb0 format (what the low-space message on the screen is drawn with): bits_per_pixel=$(cat "$SYS/class/graphics/fb0/bits_per_pixel" 2>/dev/null) stride=$(cat "$SYS/class/graphics/fb0/stride" 2>/dev/null) rotate=$(cat "$SYS/class/graphics/fb0/rotate" 2>/dev/null) modes=$(tr '\n' ' ' < "$SYS/class/graphics/fb0/modes" 2>/dev/null)"
     echo "--- DRM connectors (status / enabled / modes) ---"
     for c in "$SYS"/class/drm/card*-*; do
         [ -e "$c" ] || continue
@@ -392,6 +456,7 @@ PREV_JOURNAL="${AZ01_PREV_JOURNAL:-$DATA_MP/system/prev-journal}"
 PREV_BYTES="${AZ01_PREV_BYTES:-240000}"
 PREV_BOOT_BYTES="${AZ01_PREV_BOOT_BYTES:-120000}"
 prev_boots=0; prev_app=none; prev_loaded=no; prev_end=none; prev_reason=; prev_last=; prev_ids=; prev_newest=
+prev_guard=not-run; prev_guard_free_mib=unknown
 # The lines that tell what a start did, looked for in the WHOLE start (first occurrences first).
 PREV_KEY="Got versions|DFU|FW ver|Finish App Load|Requested|reboot|loader|exitCode|Close app requested|usb-guard|refusing|Failed|error"
 : > "$PROBE_PREV.boots" 2>/dev/null || true
@@ -413,6 +478,13 @@ if [ -n "$prev_newest" ]; then
     # the app said it had finished loading. The usb guard says why it refused.
     journalctl -D "$PREV_JOURNAL" -b "$prev_newest" -u evil.service -o cat --no-pager 2>/dev/null | grep -v -F "$PREV_NOISE" > "$PROBE_PREV.evil" || true
     journalctl -D "$PREV_JOURNAL" -b "$prev_newest" -u az01-hybrid-usb-guard.service -o cat --no-pager 2>/dev/null | tail -n 50 > "$PROBE_PREV.guard" || true
+    # the usb guard's own verdict in that start: its last line says allowed or refusing, and how
+    # many MiB it counted as free
+    v=$(grep "az01-hybrid-usb-guard:" "$PROBE_PREV.guard" 2>/dev/null | tail -n 1)
+    [ -n "$v" ] && prev_guard=allowed
+    printf '%s\n' "$v" | grep -q "refusing" 2>/dev/null && prev_guard=refused
+    v=$(printf '%s\n' "$v" | sed -n -e 's/.*[^0-9]\([0-9][0-9]*\) MiB effective free.*/\1/p' | head -n 1)
+    [ -n "$v" ] && prev_guard_free_mib="$v"
     prev_app=never
     n=$(grep -c -E "^(Starting|Started) " "$PROBE_PREV.evil" 2>/dev/null)
     [ "${n:-0}" -gt 0 ] 2>/dev/null && prev_app=started
@@ -436,6 +508,8 @@ fi
     echo "result prev_loaded=$prev_loaded"
     echo "result prev_end=$prev_end"
     echo "result prev_reason=$prev_reason"
+    echo "result prev_guard=$prev_guard"
+    echo "result prev_guard_free_mib=$prev_guard_free_mib"
     echo "result prev_last=$prev_last"
     if [ ! -d "$PREV_JOURNAL" ]; then
         echo "(no journal of earlier starts at $PREV_JOURNAL: Flex has not started on this MX5 since it was installed, or its journal was not kept)"
@@ -451,6 +525,9 @@ fi
             grep -- "$b" "$PROBE_PREV.boots" 2>/dev/null | head -n 1
             n=$(journalctl -D "$PREV_JOURNAL" -b "$b" -u evil.service -o cat --no-pager 2>/dev/null | grep -c -E "^(Starting|Started) " 2>/dev/null)
             if [ "${n:-0}" -gt 0 ] 2>/dev/null; then echo "reached the start of evil.service (the app): yes"; else echo "reached the start of evil.service (the app): no"; fi
+            echo "--- key lines: the usb guard in this start (allowed or refused, and the free space it counted) ---"
+            v=$(journalctl -D "$PREV_JOURNAL" -b "$b" -u az01-hybrid-usb-guard.service --no-pager --no-hostname 2>/dev/null | grep "az01-hybrid-usb-guard" | tail -n 6)
+            if [ -n "$v" ]; then printf '%s\n' "$v"; else echo "(the usb guard logged nothing in this start: it did not run)"; fi
             echo "--- key lines of the whole start (at most 120, the first ones first) ---"
             journalctl -D "$PREV_JOURNAL" -b "$b" --no-pager --no-hostname 2>&1 | grep -v -F "$PREV_NOISE" | grep -E "$PREV_KEY" | head -n 120
             echo "--- evil.service and az01-hybrid-usb-guard.service (the last lines) ---"

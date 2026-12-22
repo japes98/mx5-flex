@@ -2409,7 +2409,7 @@ def test_overlay_freshener_keeps_the_journal_across_an_image_change():
     assert r.returncode == 0 and open(os.path.join(prev, mid, "system.journal"), "rb").read() == b"JOURNAL-first"
 
     # 7. the cap: a journal bigger than it loses its OLDEST files until it fits (journald keeps
-    #    the live one at 32 MiB already; the script's own figure is the same)
+    #    the live one at 16 MiB already; the script's own figure is the same)
     shutil.rmtree(sysd); fill("big", journal=False)
     put(os.path.join(sysd, ".az01-hybrid-build-id"), b"live-aaaa\n")
     now = time.time()
@@ -2420,9 +2420,162 @@ def test_overlay_freshener_keeps_the_journal_across_an_image_change():
     r = run("diag-ffff", AZ01_PREV_JOURNAL_MAX_KIB="700")
     assert r.returncode == 0 and tree(prev) == [f"{mid}/system.journal", f"{mid}/system@3.journal"], tree(prev)
     body = open(script).read()
-    assert 'PREV_MAX_KIB="${AZ01_PREV_JOURNAL_MAX_KIB:-32768}"' in body and stage1.JOURNAL_MAX_MIB * 1024 == 32768, "the cap is the journal's own 32 MiB"
+    assert 'PREV_MAX_KIB="${AZ01_PREV_JOURNAL_MAX_KIB:-16384}"' in body and stage1.JOURNAL_MAX_MIB * 1024 == 16384, "the cap is the journal's own 16 MiB"
+    # the kept journal can never grow: it is replaced, not added to, at each image change, then trimmed
+    assert 'rm -rf "$PREV_JOURNAL"' in body and body.index('rm -rf "$PREV_JOURNAL"') < body.index('mv "$JOURNAL" "$PREV_JOURNAL"'), "the old kept journal goes first"
     assert "cp " not in body and 'mv "$JOURNAL" "$PREV_JOURNAL"' in body, "a rename, never a copy"
     print("ok   overlay_freshener_keeps_the_journal_across_an_image_change")
+
+
+def test_usb_image_size_and_guard_verdict_by_free_space():
+    """The space fix, run for real (the lines stage1 puts into create_usb_img, and the guard
+    script): USB image = min(256, max(48, free - 128)) MiB, a small drive rather than none; only
+    when fewer than 96 MiB would be left (free < 48 + 96 = 144) is no image made and the app held
+    back. The guard counts what an old image without its flag gives back. At 100, 128, 150, 200,
+    280, 400, 756 and 2000 MiB free, with and without a hybrid usb.img. When the guard blocks it
+    draws a message into the framebuffer; the picture is decoded again here."""
+    import re, subprocess
+    from hrpatch import stage1
+    if sys.platform.startswith("win"):
+        print("SKIP usb_image_size_and_guard_verdict: shell scripts that run on the MX5"); return
+    assert (stage1.USB_CAP_MIB, stage1.USB_HEADROOM_MIB, stage1.USB_MIN_MIB, stage1.USB_RESERVE_MIB, stage1.FREE_FLOOR_MIB) == (256, 128, 48, 96, 144)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    guard = os.path.join(root, "hrpatch", "assets", "az01-hybrid-usb-guard.sh")
+    work = _scratch("hrtest-space-")
+    data = os.path.join(work, "data"); os.makedirs(os.path.join(data, "Evil"))
+    img, flag = os.path.join(data, "Evil", "usb.img"), os.path.join(data, "Evil", "new_usb_flag")
+    bindir = os.path.join(work, "bin"); os.makedirs(bindir)
+    # df and du as the MX5 would answer (the test's own disk says nothing about an MX5)
+    open(os.path.join(bindir, "df"), "w").write(
+        '#!/bin/sh\necho "Filesystem 1048576-blocks Used Available Capacity Mounted on"\n'
+        'echo "/dev/mmcblk0p8 3093 2700 $FAKE_FREE_MIB 95% /data"\n')
+    open(os.path.join(bindir, "du"), "w").write('#!/bin/sh\necho "$FAKE_IMG_KIB\t/data/Evil/usb.img"\n')
+    for t in ("df", "du"):
+        os.chmod(os.path.join(bindir, t), 0o755)
+    fbsys, fbdev = os.path.join(work, "fb0"), os.path.join(work, "fb0.raw")
+    os.makedirs(fbsys)
+
+    def run_guard(free, img_kib=0, **env):
+        e = dict(os.environ, PATH=bindir + os.pathsep + os.environ["PATH"], FAKE_FREE_MIB=str(free), FAKE_IMG_KIB=str(img_kib),
+                 AZ01_DATA_MP=data, AZ01_FREE_FLOOR_MIB=str(stage1.FREE_FLOOR_MIB), AZ01_FB_SYS=fbsys, AZ01_FB_DEV=fbdev)
+        e.update(env)
+        return subprocess.run(["sh", guard], env=e, capture_output=True, text=True, timeout=60)
+
+    # the create_usb_img lines exactly as the build inserts them, after the stock line, in a file
+    # that is SOURCED as runevil sources create_usb_img
+    snippet = os.path.join(work, "create_usb_img")
+    open(snippet, "w").write("img_mb_size=$(expr $total_free - 500) # space for evil.db and /var + /etc overlays\n"
+                             + "\n".join(stage1._CAP_LINES) + '\necho "CREATE=$img_mb_size"\n')
+    def create_size(free):
+        r = subprocess.run(["sh", "-c", f'total_free={free}; . "{snippet}"; echo "RUNEVIL-GOES-ON"'], capture_output=True, text=True, timeout=30)
+        assert "RUNEVIL-GOES-ON" in r.stdout, f"create_usb_img must return to runevil, never end it: {r.stdout!r} {r.stderr!r}"
+        m = re.search(r"CREATE=(-?\d+)", r.stdout)
+        return int(m.group(1)) if m else None
+
+    # ---- no hybrid usb.img yet (the first start after an install)
+    want = {100: (False, None), 128: (False, None), 150: (True, 48), 200: (True, 72), 280: (True, 152), 400: (True, 256), 756: (True, 256), 2000: (True, 256)}
+    for free, (allowed, size) in want.items():
+        for f in (img, flag):
+            if os.path.exists(f): os.remove(f)
+        r = run_guard(free)
+        assert (r.returncode == 0) is allowed, f"{free} MiB free: guard {r.returncode} {r.stdout} {r.stderr}"
+        made = create_size(free)
+        assert made == size, f"{free} MiB free: create_usb_img would make {made} MiB, want {size}"
+        if allowed:
+            assert f"allowed: {free} MiB effective free" in r.stdout and f"(>= 144); the app may (re)create usb.img ({size} MiB)" in r.stdout, r.stdout
+            assert (f"Smaller than 256 MiB: only {free} MiB free." in r.stdout) is (size < 256), f"a smaller drive is said, with why: {r.stdout}"
+            assert size == min(256, max(48, free - 128)) and free - size >= stage1.USB_RESERVE_MIB, "at least 96 MiB must stay free"
+        else:
+            assert f"only {free} MiB effective free" in r.stderr and "(floor 144 MiB)" in r.stderr and "refusing to start the app" in r.stderr, r.stderr
+    # the edges: 143 is refused, 144 gets the smallest image and leaves exactly 96; the smallest lasts up to 176
+    assert run_guard(143).returncode == 1 and run_guard(144).returncode == 0 and create_size(144) == 48
+    assert create_size(176) == 48 and create_size(177) == 49 and create_size(383) == 255 and create_size(384) == 256
+    for free in (143, 128, 100, 0, -5):
+        assert create_size(free) is None, f"{free} MiB: no image may be made"
+    r = subprocess.run(["sh", "-c", f'total_free=; . "{snippet}"; echo "RUNEVIL-GOES-ON"'], capture_output=True, text=True)
+    assert "CREATE=" not in r.stdout and "RUNEVIL-GOES-ON" in r.stdout, "free space unreadable: no image, and runevil goes on"
+
+    # ---- a hybrid usb.img WITH its flag: reused, no check, whatever is free
+    open(img, "wb").write(b"x"); open(flag, "w").write("exfat\n")
+    for free in want:
+        r = run_guard(free, img_kib=256 * 1024)
+        assert r.returncode == 0 and "allowed:" in r.stdout and "image is reused, no space check" in r.stdout, f"{free}: {r.stdout} {r.stderr}"
+    # ---- a hybrid usb.img WITHOUT its flag: runevil deletes it first, so its space counts
+    os.remove(flag)
+    old = 100                                                # MiB the old image really occupies
+    for free, (_a, _s) in want.items():
+        r = run_guard(free, img_kib=old * 1024)
+        eff = free + old
+        assert (r.returncode == 0) is (eff >= 144), f"{free}+{old}: {r.returncode}"
+        if eff >= 144:
+            assert f"allowed: {eff} MiB effective free" in r.stdout and f"usb.img ({min(256, max(48, eff - 128))} MiB)" in r.stdout, r.stdout
+        else:
+            assert f"only {eff} MiB effective free on {data} ({free} free + {old} released by the old image)" in r.stderr, r.stderr
+    r = run_guard(30, img_kib=100 * 1024)
+    assert r.returncode == 1 and "only 130 MiB effective free" in r.stderr, r.stderr
+    os.remove(img)
+    # df unreadable: fail closed
+    r = run_guard("")
+    assert r.returncode == 1 and "could not read free space" in r.stderr, r.stderr
+    # the guard never writes on the data partition and never looks at the stock image
+    body = open(guard).read()
+    code = re.sub(r"(?m)^\s*#.*$", "", body)
+    assert "rm " not in code and "fallocate" not in code and "truncate" not in code and "mkdir" not in code and "media/az01-internal" not in code, "the guard must change nothing"
+    writes = [l.strip() for l in code.splitlines() if re.search(r"(?<![0-9&>])>>?\s*[\"/]", l.replace("2>/dev/null", ""))]
+    assert len(writes) == 1 and '> "$FB_DEV"' in writes[0], f"the only thing the guard writes is the screen: {writes}"
+
+    # ---- the message on the screen, in three framebuffer formats (nothing is assumed about the panel)
+    font = dict(re.findall(r'f\["(.)"\]="([01]{35})"', body))
+    assert len(font) == 39, f"A-Z, 0-9, '.', ',' and space: {len(font)} glyphs"
+    def decode(raw, vw, vh, bpp, stride, w, h):
+        B = bpp // 8
+        assert len(raw) == vh * stride, f"the whole framebuffer is written, no more: {len(raw)} != {vh * stride}"
+        assert set(raw) <= {0, 255}, "only black and white bytes"
+        lit = lambda x, y: raw[y * stride + x * B] == 255
+        for x in range(vw):                                  # every byte of a pixel is the same
+            for y in range(0, vh, 7):
+                px = raw[y * stride + x * B:y * stride + x * B + B]
+                assert px in (b"\x00" * B, b"\xff" * B), px
+        ys = [y for y in range(vh) if any(raw[y * stride:y * stride + vw * B])]
+        xs = [x for x in range(vw) if any(lit(x, y) for y in ys)]
+        assert ys and ys[-1] < h and xs[-1] < w, "the text is inside the visible screen"
+        k = min(w // (16 * 6 + 4), h // (10 * 9 + 4))
+        x0, y0 = (w - 16 * 6 * k) // 2, (h - 10 * 9 * k) // 2
+        lines = []
+        for i in range(10):
+            t = ""
+            for c in range(16):
+                bits = "".join("1" if lit(x0 + (c * 6 + b) * k + k // 2, y0 + (i * 9 + r) * k + k // 2) else "0" for r in range(7) for b in range(5))
+                got = [ch for ch, g in font.items() if g == bits]
+                assert got, f"line {i} column {c}: not a letter of the font: {bits}"
+                t += got[0]
+            lines.append(t.rstrip())
+        return lines, k
+    for vw, vh, bpp, stride, mode in ((800, 480, 32, 3200, "U:800x480p-60"), (480, 272, 16, 960, ""), (800, 960, 32, 3328, "U:800x480p-60"), (480, 800, 24, 1440, "")):
+        for name, val in (("virtual_size", f"{vw},{vh}"), ("bits_per_pixel", str(bpp)), ("stride", str(stride)), ("modes", mode)):
+            open(os.path.join(fbsys, name), "w").write(val + "\n")
+        open(fbdev, "wb").close()
+        r = run_guard(130)
+        assert r.returncode == 1, r.stderr
+        w, h = (int(x) for x in re.findall(r"\d+", mode)[:2]) if mode else (vw, vh)
+        lines, k = decode(open(fbdev, "rb").read(), vw, vh, bpp, stride, w, h)
+        assert lines == ["NOT ENOUGH FREE", "INTERNAL STORAGE", "FOR FLEX PRIME.", "", "130 MB FREE,", "NEEDS 144 MB.", "",
+                         "RUN THE HARDWARE", "TEST, OR GO BACK", "TO FIRMWARE 2.7."], lines
+        assert k >= 2, f"letters at least twice their 5x7 size: {k}"
+    # allowed: nothing is drawn; a framebuffer that makes no sense: nothing is drawn, the verdict stands
+    open(fbdev, "wb").close()
+    assert run_guard(400).returncode == 0 and os.path.getsize(fbdev) == 0, "an allowed start draws nothing"
+    for name, val in (("bits_per_pixel", "8"), ("virtual_size", "0,0"), ("virtual_size", "99999,99999")):
+        open(os.path.join(fbsys, "virtual_size"), "w").write("800,480\n"); open(os.path.join(fbsys, "bits_per_pixel"), "w").write("32\n")
+        open(os.path.join(fbsys, name), "w").write(val + "\n")
+        open(fbdev, "wb").close()
+        r = run_guard(130)
+        assert r.returncode == 1 and "refusing" in r.stderr and os.path.getsize(fbdev) == 0, f"{name}={val}: {os.path.getsize(fbdev)}"
+    shutil.rmtree(fbsys)
+    r = run_guard(130, AZ01_FB_DEV=os.path.join(work, "no-such-fb"))
+    assert r.returncode == 1 and "refusing" in r.stderr and not os.path.exists(os.path.join(work, "no-such-fb")), "no screen: still refused, nothing created"
+    print("OK usb_image_size_and_guard_verdict_by_free_space: 100 and 128 blocked; 150 -> 48, 200 -> 72, 280 -> 152, 400/756/2000 -> 256 MiB; "
+          "an image with its flag is reused, one without gives its space back; the blocked message is drawn and reads back")
 
 
 def _mk_stage1_flex_tree(work, name="flex1"):
@@ -2553,7 +2706,8 @@ def test_stage1_builder():
         # usb cap sits right after the stock anchor, no backup gadget in a diag? (it IS present)
         body = hybrid._cat(dimg, stage1.CREATE_USB_IMG).splitlines()
         ai = next(i for i, l in enumerate(body) if "expr $total_free - 500" in l)
-        assert "img_mb_size=256" in body[ai + 1], body[ai:ai + 2]
+        assert [l.strip() for l in body[ai + 1:ai + 5]] == list(stage1._CAP_LINES), body[ai:ai + 5]
+        assert "expr $total_free - 128" in body[ai + 2] and "img_mb_size=256" in body[ai + 3] and "-lt 48" in body[ai + 4] and "-ge 144" in body[ai + 1] and "return 0" in body[ai + 1]
         # idempotent cap
         stage1.cap_usb_img(dimg, {})
         assert hybrid._cat(dimg, stage1.CREATE_USB_IMG).count("hybrid cap") == 1
@@ -2569,10 +2723,15 @@ def test_stage1_builder():
         assert stage1.STAGE1_PROBE_PATH not in lmeta, "live must NOT ship the probe"
         assert stage1.JOURNALD_DROPIN in lmeta
         jd = hybrid._cat(limg, stage1.JOURNALD_DROPIN)
-        assert "Storage=persistent" in jd and "SystemMaxUse=32M" in jd, jd
+        assert "Storage=persistent" in jd and "SystemMaxUse=16M" in jd, jd
+        # the cap is the only limit and a hard one: no 15% keep-free (475 MiB of an MX5's data
+        # partition), small files so the cap is enforced often also with the rate limit off; and
+        # both journals at their caps fit into what create_usb_img always leaves free
+        assert "\nSystemKeepFree=8M\n" in jd and "\nSystemMaxFileSize=4M\n" in jd, jd
+        assert 2 * stage1.JOURNAL_MAX_MIB + stage1.JOURNAL_FILE_MIB + 48 <= stage1.USB_RESERVE_MIB == 96, "journals 16 + 16 + 4 MiB and 48 MiB for Flex's own files fit into the 96 MiB"
         # no rate limit (the app's start-up lines were being dropped), synced every 5 s, cap kept
         assert "\nRateLimitIntervalSec=0\n" in jd and "\nRateLimitBurst=0\n" in jd and "\nSyncIntervalSec=5s\n" in jd, jd
-        assert jd.split("[Journal]\n", 1)[1].count("=") == 7 and stage1.JOURNALD_DROPIN not in meta, "the test image's journald is left as it is"
+        assert jd.split("[Journal]\n", 1)[1].count("=") == 9 and stage1.JOURNALD_DROPIN not in meta, "the test image's journald is left as it is"
         assert "/var/log/journal" in lmeta
         # build-ids differ between modes (item 6: the freshener wipes on the diag->live change)
         assert stage1.build_id_for("diag", "f"*64) != stage1.build_id_for("live", "f"*64)
@@ -4232,6 +4391,7 @@ TESTS = [
     test_stage0b_probe_cannot_block_disk,
     test_scripts_use_only_stock_commands,
     test_overlay_freshener_keeps_the_journal_across_an_image_change,
+    test_usb_image_size_and_guard_verdict_by_free_space,
     test_az01_backup_data_unmounted, test_verify_image,
     test_flash_rootfs_rejects_junk, test_flash_rootfs_fake_fastboot,
     test_verify_damaged_images, test_verify_pair_and_boot_area,

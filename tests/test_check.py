@@ -231,7 +231,7 @@ def _prev_journal(folder, boots):
 
 
 def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, env=b"default", env_by="sysfs", data=True, bound=True,
-               prev=None, probe_env=None, brev=None, brev_suffix=None):
+               prev=None, probe_env=None, brev=None, brev_suffix=None, free_mib=None, stock_usb=None, hybrid_usb=None):
     """Run the real probe script with sh against a made-up /proc, /sys and /dev."""
     proc, sysd, dev, out = (os.path.join(work, n) for n in ("proc", "sys", "dev", "out"))
     shutil.rmtree(work, ignore_errors=True)
@@ -293,6 +293,22 @@ def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, 
     tpl = os.path.join(work, "template.img"); open(tpl, "wb").write(fatimg.template())
     had_env = env is not None
     extra_env = dict(probe_env or {})
+    if stock_usb is not None and data:                      # the ORIGINAL firmware's USB drive file: (size as a file, bytes really written)
+        with open(os.path.join(stage, "Evil", "usb.img"), "wb") as f:
+            f.write(b"\x55" * stock_usb[1]); f.truncate(stock_usb[0])
+    if hybrid_usb is not None and data:                     # Flex's own: (size or None for no file, flag there?)
+        os.remove(os.path.join(stage, "hybrid", "Evil", "usb.img"))
+        if hybrid_usb[0] is not None:
+            with open(os.path.join(stage, "hybrid", "Evil", "usb.img"), "wb") as f:
+                f.write(b"\x55" * 8192); f.truncate(hybrid_usb[0])
+        if hybrid_usb[1]:
+            put(os.path.join(stage, "hybrid", "Evil", "new_usb_flag"), "exfat\n")
+    if free_mib is not None:                                # df as an MX5 answers: 3.1 GB, a root reserve, this much free
+        put(os.path.join(work, "bin", "df"), "#!/bin/sh\nunit=1024\ncase \"$*\" in *-m*) unit=1048576;; esac\n"
+            f"free={free_mib}\n" 'echo "Filesystem blocks Used Available Capacity Mounted on"\n'
+            '[ -n "$free" ] && echo "/dev/mmcblk0p8 $((3168108 * 1024 / unit)) $(((3168108 - 181248 - free * 1024) * 1024 / unit)) $((free * 1048576 / unit)) 90% /mnt/az01-data"\n')
+        os.chmod(os.path.join(work, "bin", "df"), 0o755)
+        extra_env.update(PATH=os.path.join(work, "bin") + os.pathsep + os.environ.get("PATH", ""))
     if prev is not None:                                    # the journal of the earlier Flex starts, where the freshener puts it
         if prev != "none":
             _prev_journal(os.path.join(stage, "hybrid", "system", "prev-journal"), prev)
@@ -498,9 +514,15 @@ def test_probe_reports_leftovers_on_the_data_partition_and_in_the_uboot_env():
 
 
 B1, B2, B3, B4 = ("1" * 32, "2" * 31 + "a", "3" * 31 + "b", "4" * 31 + "c")
-GUARD_REFUSED = ("az01-hybrid-usb-guard.sh", "az01-hybrid-usb-guard: only 612 MiB effective free on /data (612 free + 0 released by the old image) and "
-                 "create_usb_img will (re)create usb.img (floor 756 MiB) — refusing to start the app so create_usb_img does not spin in the losetup retry loop.")
-GUARD_OK = ("az01-hybrid-usb-guard.sh", "az01-hybrid-usb-guard: 2900 MiB effective free on /data (>= 756); the app may (re)create usb.img.")
+GUARD_REFUSED = ("az01-hybrid-usb-guard.sh", "az01-hybrid-usb-guard: only 112 MiB effective free on /data (112 free + 0 released by the old image) and "
+                 "create_usb_img will (re)create usb.img (floor 144 MiB) — refusing to start the app so it does not spin in the losetup retry loop.")
+GUARD_OK = ("az01-hybrid-usb-guard.sh", "az01-hybrid-usb-guard: allowed: 2900 MiB effective free on /data (>= 144); the app may (re)create usb.img (256 MiB).")
+GUARD_SMALL = ("az01-hybrid-usb-guard.sh", "az01-hybrid-usb-guard: allowed: 280 MiB effective free on /data (>= 144); the app may (re)create usb.img (152 MiB). "
+               "Smaller than 256 MiB: only 280 MiB free.")
+# as the firmware before the space fix wrote them (test16 and earlier): still read
+GUARD_REFUSED_OLD = ("az01-hybrid-usb-guard.sh", "az01-hybrid-usb-guard: only 280 MiB effective free on /data (280 free + 0 released by the old image) and "
+                     "create_usb_img will (re)create usb.img (floor 756 MiB) — refusing to start the app so create_usb_img does not spin in the losetup retry loop.")
+GUARD_OK_OLD = ("az01-hybrid-usb-guard.sh", "az01-hybrid-usb-guard: 2900 MiB effective free on /data (>= 756); the app may (re)create usb.img.")
 
 def _boot(evil=(), guard=(GUARD_OK,), pid1=(), kernel=(), tag=""):
     return {"evil.service": list(evil), "az01-hybrid-usb-guard.service": list(guard),
@@ -552,7 +574,7 @@ def test_probe_reports_the_previous_flex_starts_from_the_kept_journal():
         rep = D.Report(D.report_bytes(disk)); t = rep.text
         ok(r.returncode == 0 and rep.state == "pass", f"the probe finishes: {r.stderr[-300:]}")
         ok(rep.results["prev_boots"] == "4" and rep.results["prev_app"] == "never", f"four starts, app never started: {rep.results.get('prev_boots')} {rep.results.get('prev_app')}")
-        ok(rep.prev_words() == "previous Flex starts: 4 found, app never started: usb guard refused (612 MiB free)", f"the summary line: {rep.prev_words()}")
+        ok(rep.prev_words() == "previous Flex starts: 4 found, app never started: usb guard refused (112 MiB free)", f"the summary line: {rep.prev_words()}")
         sec = t[t.index("=== previous Flex starts"):t.index("=== DATA PARTITION: space")]
         ok(t.index("=== evil.service journal") < t.index("=== previous Flex starts") < t.index("=== DATA PARTITION: space") < t.index("=== kernel log (FULL"),
            "the section sits after the results and before the data listing and the full kernel log")
@@ -573,7 +595,7 @@ def test_probe_reports_the_previous_flex_starts_from_the_kept_journal():
         ok("PRIVATEHOSTNAME" not in t, "no host name (journalctl --no-hostname)")
         ok("USBSER12345" not in t and "HR0123456789" not in t and "SerialNumber: <masked>" in sec and "androidboot.serialno=<masked>" in sec, "serial-like values are masked on the MX5")
         shown = D.shareable_text(_Scrub(), rep, "")
-        ok("USBSER12345" not in shown and "HR0123456789" not in shown and "previous Flex starts: 4 found, app never started: usb guard refused (612 MiB free)" in shown,
+        ok("USBSER12345" not in shown and "HR0123456789" not in shown and "previous Flex starts: 4 found, app never started: usb guard refused (112 MiB free)" in shown,
            "the saved report has the line and went through the sanitizer")
         # read-only
         calls = open(os.path.join(w, "journalctl.calls")).read().splitlines()
@@ -696,8 +718,8 @@ def test_previous_flex_starts_line_in_words():
     ok(words(prev_boots="0", prev_app="none") == "previous Flex starts: none found", "none found")
     ok(words(prev_boots="x", prev_app="never") == "previous Flex starts: none found" and words(prev_boots="2", prev_app="none") == "previous Flex starts: none found",
        "a count that is not a number, or no verdict: none found")
-    ok(words(prev_boots="3", prev_app="never", prev_reason="usb guard refused (612 MiB free)") ==
-       "previous Flex starts: 3 found, app never started: usb guard refused (612 MiB free)", "JP's example")
+    ok(words(prev_boots="3", prev_app="never", prev_reason="usb guard refused (112 MiB free)") ==
+       "previous Flex starts: 3 found, app never started: usb guard refused (112 MiB free)", "JP's example")
     ok(words(prev_boots="3", prev_app="never", prev_reason="") == "previous Flex starts: 3 found, app never started", "no reason given")
     ok(words(prev_boots="2", prev_app="started", prev_loaded="yes", prev_end="Requested reboot to loader", prev_last="x") ==
        "previous Flex starts: 2 found, app started, finished loading, ended with: Requested reboot to loader", "started, loaded, and how it ended")
@@ -715,55 +737,216 @@ def test_previous_flex_starts_line_in_words():
         green = red = staticmethod(lambda t: t)
         def t(self, a, b): return b
     ui = Ui()
-    rep = D.Report(_report(extra="result prev_boots=3\nresult prev_app=never\nresult prev_reason=usb guard refused (612 MiB free)\nresult prev_last=\n"))
+    rep = D.Report(_report(extra="result prev_boots=3\nresult prev_app=never\nresult prev_reason=usb guard refused (112 MiB free)\nresult prev_last=\n"))
     D._show_report(ui, rep)
     shown = [l.strip() for l in ui.lines]
-    ok("previous Flex starts: 3 found, app never started: usb guard refused (612 MiB free)" in shown
-       and shown.index("previous Flex starts: 3 found, app never started: usb guard refused (612 MiB free)") == shown.index(rep.data_words()) + 1,
+    ok("previous Flex starts: 3 found, app never started: usb guard refused (112 MiB free)" in shown
+       and shown.index("previous Flex starts: 3 found, app never started: usb guard refused (112 MiB free)") == shown.index(rep.space_words()) + 1 == shown.index(rep.data_words()) + 2,
        "the results on screen have the line, right after the data drive line")
     saved = D.shareable_text(_Scrub(), rep, "the log")
-    ok("  previous Flex starts: 3 found, app never started: usb guard refused (612 MiB free)" in saved.split("=== the MX5's report ===")[0], "and so does the saved report's summary")
+    ok("  previous Flex starts: 3 found, app never started: usb guard refused (112 MiB free)" in saved.split("=== the MX5's report ===")[0], "and so does the saved report's summary")
     long = words(prev_boots="1", prev_app="exited", prev_last="z" * 2000 + "\x1b[31m")
     ok(len(long) < 420 and "\x1b" not in long, "a long or odd last line is cut and cleaned")
 
 
 def test_data_drive_line_and_the_free_space_warning():
     from hrpatch import stage1 as S1
-    ok(D.FIRST_BOOT_FREE_MIB == S1.FREE_FLOOR_MIB == S1.USB_CAP_MIB + 500 == 756,
-       "the need is the firmware's own: its guard's floor = the 256 MiB image cap + the 500 MiB Flex's script keeps in reserve")
+    ok(D.FIRST_BOOT_FREE_MIB == S1.FREE_FLOOR_MIB == S1.USB_MIN_MIB + S1.USB_RESERVE_MIB == 144 and D.USB_CAP_MIB == S1.USB_CAP_MIB == 256
+       and D.USB_HEADROOM_MIB == S1.USB_HEADROOM_MIB == 128 and D.USB_MIN_MIB == S1.USB_MIN_MIB == 48,
+       "the need is the firmware's own: the smallest USB drive (48 MiB) + the 96 MiB Flex keeps for itself")
     guard = open(os.path.join(ROOT, "hrpatch", "assets", "az01-hybrid-usb-guard.sh"), encoding="utf-8").read()
-    ok('FLOOR_MIB="${AZ01_FREE_FLOOR_MIB:-756}"' in guard and "effective_mib=$((free_mib + release_mib))" in guard, "and the guard counts as the summary does")
+    probe = open(os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh"), encoding="utf-8").read()
+    ok('FLOOR_MIB="${AZ01_FREE_FLOOR_MIB:-144}"' in guard and 'MIN_MIB="${AZ01_USB_MIN_MIB:-48}"' in guard and 'HEADROOM_MIB="${AZ01_USB_HEADROOM_MIB:-128}"' in guard
+       and 'CAP_MIB="${AZ01_USB_CAP_MIB:-256}"' in guard and "effective_mib=$((free_mib + release_mib))" in guard, "the guard counts as the summary does")
+    ok('SPACE_FLOOR_MIB="${AZ01_FREE_FLOOR_MIB:-144}"' in probe and "SPACE_MIN_MIB=48\n" in probe and "SPACE_HEADROOM_MIB=128\n" in probe and "SPACE_CAP_MIB=256\n" in probe,
+       "and so does the hardware test")
     MB = 1024
-    rep = D.Report(_report(data=(3250586, 491520)))
-    ok(rep.data_words() == "data drive: 3.1 GB, 480 MB free", f"the plain line: {rep.data_words()}")
-    ok(rep.data_low() and rep.data_warning()[0].startswith("Warning: the data drive has less free space than Flex Prime needs at its first start (756 MB:")
-       and "stays on its logo" in " ".join(rep.data_warning()), "480 MB free: the warning, with what is needed and why")
-    for free, usb, low, why in ((756 * MB, ("no", "no", 0), False, "exactly enough"), (756 * MB - 1, ("no", "no", 0), True, "one KiB short"),
-                                (600 * MB, ("yes", "no", 256 * MB), False, "an old image gives its space back"),
-                                (400 * MB, ("yes", "no", 256 * MB), True, "even with the old image's space"),
-                                (10 * MB, ("yes", "yes", 256 * MB), False, "the image and its flag are there: nothing is needed"),
-                                (10 * MB, ("no", "yes", 0), True, "a flag without the image does not count"), (5 * 1024 * MB, ("no", "no", 0), False, "plenty")):
-        rep = D.Report(_report(data=(7 * 1024 * MB, free), usb=usb))
-        ok(rep.data_low() is low and bool(rep.data_warning()) is low, f"{why}: warning {low}")
+    rep = D.Report(_report(data=(3250586, 112 * MB)))
+    ok(rep.data_words() == "data drive: 3.1 GB, 112 MB free", f"the plain line: {rep.data_words()}")
+    ok(rep.space_words() == "Too little free space: 112 MB (needs 144 MB)", f"too little, in one plain line: {rep.space_words()}")
+    warn = " ".join(rep.data_warning())
+    ok(rep.data_low() and "Flex Prime needs 144 MB free on the MX5's internal storage at its first start: 48 MB for the smallest USB drive it can make, plus 96 MB for its own files." in warn
+       and "its app is not started" in warn and "not enough free internal storage" in warn, f"with a short explanation: {warn}")
+    # a report without the hardware test's own verdict: the same sum from its free-space numbers
+    for free, usb, want, why in (
+            (100 * MB, ("no", "no", 0), "Too little free space: 100 MB (needs 144 MB)", "100"),
+            (128 * MB, ("no", "no", 0), "Too little free space: 128 MB (needs 144 MB)", "128: only 80 MB would be left"),
+            (144 * MB - 1, ("no", "no", 0), "Too little free space: 143 MB (needs 144 MB)", "one KiB short"),
+            (144 * MB, ("no", "no", 0), "Space for Flex Prime: OK (USB drive 48 MB, smaller than the usual 256 MB: only 144 MB free on the internal storage)", "exactly enough"),
+            (150 * MB, ("no", "no", 0), "Space for Flex Prime: OK (USB drive 48 MB, smaller than the usual 256 MB: only 150 MB free on the internal storage)", "150"),
+            (200 * MB, ("no", "no", 0), "Space for Flex Prime: OK (USB drive 72 MB, smaller than the usual 256 MB: only 200 MB free on the internal storage)", "200"),
+            (280 * MB, ("no", "no", 0), "Space for Flex Prime: OK (USB drive 152 MB, smaller than the usual 256 MB: only 280 MB free on the internal storage)", "280: the stock USB drive file fills the rest"),
+            (400 * MB, ("no", "no", 0), "Space for Flex Prime: OK (USB drive 256 MB)", "400"),
+            (756 * MB, ("no", "no", 0), "Space for Flex Prime: OK (USB drive 256 MB)", "756"),
+            (2000 * MB, ("no", "no", 0), "Space for Flex Prime: OK (USB drive 256 MB)", "2000"),
+            (100 * MB, ("yes", "no", 100 * MB), "Space for Flex Prime: OK (USB drive 72 MB, smaller than the usual 256 MB: only 200 MB free on the internal storage)", "an old image gives its space back"),
+            (30 * MB, ("yes", "no", 100 * MB), "Too little free space: 130 MB (needs 144 MB)", "even with the old image's space"),
+            (10 * MB, ("yes", "yes", 256 * MB), "Space for Flex Prime: OK (its USB drive is already there, 256 MB)", "the image and its flag are there: nothing is needed"),
+            (10 * MB, ("yes", "yes", 72 * MB), "Space for Flex Prime: OK (its USB drive is already there, 72 MB: made smaller than the usual 256 MB because the internal storage had little free space)",
+             "a small drive that is already there"),
+            (10 * MB, ("no", "yes", 0), "Too little free space: 10 MB (needs 144 MB)", "a flag without the image does not count")):
+        rep = D.Report(_report(data=(3250586, free), usb=usb))
+        low = want.startswith("Too little")
+        ok(rep.space_words() == want and rep.data_low() is low and bool(rep.data_warning()) is low, f"{why}: {rep.space_words()}")
+    # the hardware test's own verdict (its guard sum, done on the MX5) is what counts when it is there
+    def verdict(v, eff, usbmib, **kw):
+        return D.Report(_report(extra=f"result space_verdict={v}\nresult space_effective_mib={eff}\nresult space_usb_mib={usbmib}\nresult space_floor_mib=144\n", **kw))
+    ok(verdict("ok", 280, 152).space_words() == "Space for Flex Prime: OK (USB drive 152 MB, smaller than the usual 256 MB: only 280 MB free on the internal storage)"
+       and verdict("ok", 2000, 256).space_words() == "Space for Flex Prime: OK (USB drive 256 MB)"
+       and verdict("blocked", 120, 0).space_words() == "Too little free space: 120 MB (needs 144 MB)" and verdict("blocked", 120, 0).data_low()
+       and verdict("reuse", 12, 256).space_words() == "Space for Flex Prime: OK (its USB drive is already there, 256 MB)", "the four verdicts in words")
+    ok(verdict("blocked", 120, 0, data=(3250586, 2000 * MB)).data_low() and not verdict("ok", 280, 152, data=(3250586, 1 * MB)).data_low(),
+       "the MX5's own sum wins over the app's (it reads what only root may use)")
+    for bad in ("unknown", "", "-5", "9" * 20, "1e3", "12 34"):
+        rep = verdict("ok", bad, 152)
+        ok(rep.space_words() is None and not rep.data_low() and rep.data_warning() == [], f"a number that is none: nothing is made up: {bad!r}")
+    ok(verdict("unknown", "unknown", 0).space_words() is None and verdict("HACKED\x1b[31m", 5, 5).space_words() is None, "an unknown verdict: no line")
+    # the stock USB drive file is named when it is what takes the space
+    rep = D.Report(_report(data=(3168108, 100 * MB), extra="result stock_usb_img=yes\nresult stock_usb_img_bytes=2726297600\nresult stock_usb_img_kb=2662400\n"))
+    warn = " ".join(rep.data_warning())
+    ok("the original firmware's own USB drive file takes 2.5 GB of the 3.0 GB" in warn and "MX5-flex never changes that file, because the original firmware needs it." in warn,
+       f"what takes the space, and that it is left alone: {warn}")
+    ok("Please save the report and share it before you install Flex Prime." in warn, "and what to do")
     ok(D.Report(_report(data=(7168 * MB, 5 * 1024 * MB))).data_words() == "data drive: 7.0 GB, 5.0 GB free" and D._size_words(999 * MB) == "999 MB"
        and D._size_words(1000 * MB) == "1.0 GB" and D._size_words(0) == "0 MB", "sizes in words")
     rep = D.Report(_report(data=None))
-    ok(rep.data_words() is None and not rep.data_low() and rep.data_warning() == [], "an older report: no line, no warning")
+    ok(rep.data_words() is None and rep.space_words() is None and not rep.data_low() and rep.data_warning() == [], "an older report: no line, no warning")
     rep = D.Report(_report(data=("unknown", "unknown")))
-    ok(rep.data_words() == "data drive: unreadable" and not rep.data_low(), "unreadable numbers: said, and no warning is made up")
+    ok(rep.data_words() == "data drive: unreadable" and rep.space_words() is None and not rep.data_low(), "unreadable numbers: said, and no warning is made up")
     for bad in ("-5", "1e9", "12 34", "9" * 20, ""):
         ok(D.Report(_report(data=(7168 * MB, bad))).data_words() == "data drive: unreadable", f"not a number: {bad!r}")
-    # in the flow: the line in the summary; the warning in place of "good to install"
+    # in the flow: the line in the summary; the explanation in place of "good to install"
     with _Flow() as f:
-        rc, ev, text = f.run(["TEST", D.SAVE_WORD, D.RESTORE_WORD, "FLASH"], report=_report(data=(3250586, 491520)))
+        rc, ev, text = f.run(["TEST", D.SAVE_WORD, D.RESTORE_WORD, "FLASH"], report=_report(data=(3250586, 112 * MB)))
         flat = " ".join(text.split())
-        ok(rc == 0 and "data drive: 3.1 GB, 480 MB free" in text and "Warning: the data drive has less free space than Flex Prime needs at its first start "
-           "(756 MB: 256 MB for its USB transfer image plus the 500 MB its own script keeps in reserve)." in flat, "the line and the warning on screen")
+        ok(rc == 0 and "data drive: 3.1 GB, 112 MB free" in text and "Too little free space: 112 MB (needs 144 MB)" in text
+           and "Flex Prime needs 144 MB free on the MX5's internal storage at its first start" in flat, "the lines and the explanation on screen")
+        ok(text.index("data drive: 3.1 GB") < text.index("Too little free space: 112 MB"), "the space line follows the data drive line")
         ok("Everything the MX5 needs for Flex Prime is there." in text and "You're good to install." not in text, "and it no longer says good to install")
         saved = open(f.saved_reports()[0], encoding="utf-8").read()
-        ok("  data drive: 3.1 GB, 480 MB free" in saved and "Warning: the data drive has less free space" in saved, "both are in the saved report")
+        ok("  data drive: 3.1 GB, 112 MB free" in saved and "  Too little free space: 112 MB (needs 144 MB)" in saved and "Flex Prime needs 144 MB free" in saved, "all of it is in the saved report")
+        rc, ev, text = f.run(["TEST", D.RESTORE_WORD, "FLASH"], report=_report(data=(3250586, 280 * MB)))
+        ok("Space for Flex Prime: OK (USB drive 152 MB, smaller than the usual 256 MB: only 280 MB free on the internal storage)" in " ".join(text.split())
+           and "You're good to install." in text and "Too little" not in text, "280 MB free: a smaller USB drive, said with why, and good to install")
         rc, ev, text = f.run(["TEST", D.RESTORE_WORD, "FLASH"], report=_report(data=(7168 * MB, 5 * 1024 * MB)))
-        ok("data drive: 7.0 GB, 5.0 GB free" in text and "Warning" not in text and "You're good to install." in text, "enough space: the line, no warning")
+        ok("data drive: 7.0 GB, 5.0 GB free" in text and "Space for Flex Prime: OK (USB drive 256 MB)" in text and "Too little" not in text and "You're good to install." in text,
+           "enough space: the lines, no warning")
+
+
+def test_probe_reports_the_space_for_flex_and_the_stock_usb_drive_file():
+    """The hardware test on a made-up MX5 whose df says what JP's estimate says (3.1 GB, a root
+    reserve, N MiB free): the stock usb.img's size against what it occupies, the hybrid one, the
+    reserve, and the guard's verdict for a first start, at each of the sizes asked for."""
+    if not sys.platform.startswith("linux"):
+        print("     SKIP: the probe is a Linux shell script (it runs on the MX5); it is run on the Linux leg only")
+        return
+    work = tempfile.mkdtemp(prefix="hrtest-space-")
+    try:
+        STOCK = (2600 * 1048576, 3 * 1048576)               # 2600 MiB as a file; the test writes 3 MiB of it
+        want = {100: ("blocked", 0, "blocked: 100 MiB < 144"), 128: ("blocked", 0, "blocked: 128 MiB < 144"),
+                150: ("ok", 48, "Flex would get a 48 MiB USB drive (smaller than 256 MiB: only 150 MB free on the internal storage)"),
+                200: ("ok", 72, "Flex would get a 72 MiB USB drive (smaller than 256 MiB: only 200 MB free on the internal storage)"),
+                280: ("ok", 152, "Flex would get a 152 MiB USB drive (smaller than 256 MiB: only 280 MB free on the internal storage)"),
+                400: ("ok", 256, "Flex would get a 256 MiB USB drive"), 756: ("ok", 256, "Flex would get a 256 MiB USB drive"),
+                2000: ("ok", 256, "Flex would get a 256 MiB USB drive")}
+        stock_file = None
+        for free, (verdict, usb, words) in want.items():
+            # ---- no hybrid usb.img yet: the first start after an install
+            w = os.path.join(work, f"n{free}")
+            r, disk = _run_probe(w, free_mib=free, stock_usb=STOCK, hybrid_usb=(None, False))
+            rep = D.Report(D.report_bytes(disk)); res = rep.results; t = rep.text
+            ok(r.returncode == 0 and rep.state == "pass", f"{free} MiB: the probe finishes: {r.stderr[-300:]}")
+            ok((res["space_verdict"], res["space_usb_mib"], res["space_free_mib"], res["space_effective_mib"], res["space_floor_mib"]) == (verdict, str(usb), str(free), str(free), "144"),
+               f"{free} MiB free, no hybrid image: {verdict}, {usb} MiB: {[res.get(k) for k in ('space_verdict', 'space_usb_mib', 'space_free_mib', 'space_effective_mib')]}")
+            ok(f"): {words}\n" in t and "first start of Flex Prime (the guard's sum; floor 144 MiB = 48 smallest USB drive + 96 for Flex itself" in t, f"and in words: {words}")
+            ok(rep.space()[0] == verdict and rep.data_low() is (verdict == "blocked")
+               and (rep.space_words() == f"Too little free space: {free} MB (needs 144 MB)" if verdict == "blocked" else f"USB drive {usb} MB" in rep.space_words())
+               and (("smaller than the usual 256 MB: only %d MB free on the internal storage" % free) in rep.space_words()) is (verdict == "ok" and usb < 256),
+               f"the app's line: {rep.space_words()}")
+            stock_file = os.path.join(w, "mnt", "az01-data", "Evil", "usb.img")
+            # ---- a hybrid usb.img with its flag: reused, whatever is free
+            r, disk = _run_probe(os.path.join(work, f"r{free}"), free_mib=free, stock_usb=STOCK, hybrid_usb=(256 * 1048576, True))
+            rep = D.Report(D.report_bytes(disk)); res = rep.results
+            ok(res["space_verdict"] == "reuse" and res["space_usb_mib"] == "256" and res["usb_img_bytes"] == str(256 * 1048576) and not rep.data_low()
+               and "Flex already has its USB drive (256 MiB) and reuses it; no space check" in rep.text
+               and rep.space_words() == "Space for Flex Prime: OK (its USB drive is already there, 256 MB)", f"{free} MiB free, image and flag: reused: {rep.space_words()}")
+        # ---- a hybrid usb.img without its flag gives back what it really occupies (8 KiB here: nothing)
+        r, disk = _run_probe(os.path.join(work, "noflag"), free_mib=130, stock_usb=STOCK, hybrid_usb=(256 * 1048576, False))
+        res = D.Report(D.report_bytes(disk)).results
+        ok(res["space_verdict"] == "blocked" and res["space_effective_mib"] == "130" and res["usb_flag"] == "no", "an image without its flag: its real space counts, not its size as a file")
+        # ---- the stock usb.img: size as a file against what it occupies; the root reserve; never touched
+        w = os.path.join(work, "n280")
+        rep = D.Report(D.report_bytes(open(os.path.join(w, "out", "probe.img"), "rb").read())); res = rep.results; t = rep.text
+        ok(res["stock_usb_img"] == "yes" and res["stock_usb_img_bytes"] == str(2600 * 1048576) and 3 * 1024 <= int(res["stock_usb_img_kb"]) < 4 * 1024,
+           f"the stock USB drive file: 2600 MiB as a file, about 3 MiB really there: {res.get('stock_usb_img_bytes')} {res.get('stock_usb_img_kb')}")
+        ok(res["usb_img"] == "no" and res["usb_img_bytes"] == "0" and res["data_reserved_kb"] == "181248" and res["data_total_kb"] == "3168108" and res["data_free_kb"] == str(280 * 1024),
+           f"the hybrid one is not there; the root reserve is total - used - free: {res.get('data_reserved_kb')}")
+        ok("the STOCK firmware's usb.img (" in t and "never touched" in t and "kept for root only: 181248 KiB" in t and "free for a non-root user (df -m, as the guard reads it): 280 MiB" in t,
+           "all of it is in the report's text too")
+        st = os.stat(os.path.join(w, "mnt", "az01-data", "Evil", "usb.img"))
+        ok(st.st_size == STOCK[0] and 3 * 2048 <= st.st_blocks < 4 * 2048, "the stock USB drive file is as it was: same size, same allocation")
+        # ---- no stock image at all (a unit that never ran 2.1+), and df that says nothing
+        r, disk = _run_probe(os.path.join(work, "nostock"), free_mib=2000)
+        res = D.Report(D.report_bytes(disk)).results
+        ok(res["stock_usb_img"] == "no" and res["stock_usb_img_bytes"] == "0" and res["stock_usb_img_kb"] == "0", "no stock USB drive file: said")
+        r, disk = _run_probe(os.path.join(work, "nodf"), free_mib="", stock_usb=STOCK)
+        rep = D.Report(D.report_bytes(disk))
+        ok(r.returncode == 0 and rep.results["space_verdict"] == "unknown" and rep.results["space_free_mib"] == "unknown" and rep.space_words() is None and not rep.data_low()
+           and "unknown: the free space could not be read" in rep.text, "df unreadable: unknown, and nothing is made up")
+        # the probe changes nothing on the data partition: no command of it writes there
+        code = "\n".join(l for l in open(os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh"), encoding="utf-8").read().splitlines() if not l.lstrip().startswith("#"))
+        ok(not re.search(r">>?\s*\"?\$(DATA_STAGE|DATA_MP|PREV_JOURNAL)", code) and not re.search(r"\b(rm|mv|cp|truncate|fallocate|touch|mkdir)\b[^\n|]*\$(DATA_STAGE|DATA_MP)", code),
+           "nothing is written, moved or removed under the data partition")
+        # the screen's format is reported, for the guard's on-screen message
+        ok("fb0 format (" in t and "bits_per_pixel=" in t and "stride=" in t, "the framebuffer's format is in the report")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_probe_reports_what_the_usb_guard_did_in_each_previous_start():
+    if not sys.platform.startswith("linux"):
+        print("     SKIP: the probe is a Linux shell script (it runs on the MX5); it is run on the Linux leg only")
+        return
+    work = tempfile.mkdtemp(prefix="hrtest-pguard-")
+    try:
+        starting, started = ("systemd[1]", "Starting evil.service - HeadRush app..."), ("systemd[1]", "Started evil.service - HeadRush app.")
+        dep = ("systemd[1]", "Dependency failed for evil.service - HeadRush app.")
+        def run(name, boots):
+            r, disk = _run_probe(os.path.join(work, name), prev=boots)
+            rep = D.Report(D.report_bytes(disk))
+            ok(r.returncode == 0 and rep.state == "pass", f"{name}: the probe finishes: {r.stderr[-300:]}")
+            return rep
+        def guard_part(rep, boot):
+            sec = rep.text.split(f"=== previous Flex start, boot {boot} ===")[1]
+            return sec.split("--- key lines: the usb guard in this start")[1].split("--- key lines of the whole start")[0].splitlines()[1:]
+        # the newest start decides the result lines; every start shows its own guard lines
+        rep = run("a", [(B1, _boot(evil=[starting, started], guard=[GUARD_OK])), (B2, _boot(evil=[starting, started], guard=[GUARD_SMALL])),
+                        (B3, _boot(evil=[dep], guard=[GUARD_REFUSED]))])
+        ok(rep.results["prev_guard"] == "refused" and rep.results["prev_guard_free_mib"] == "112", f"newest start: refused at 112 MiB: {rep.results.get('prev_guard')} {rep.results.get('prev_guard_free_mib')}")
+        g1, g2, g3 = (guard_part(rep, b) for b in (B1, B2, B3))
+        ok(len(g1) == 1 and "allowed: 2900 MiB effective free" in g1[0] and len(g2) == 1 and "usb.img (152 MiB). Smaller than 256 MiB: only 280 MiB free." in g2[0]
+           and len(g3) == 1 and "only 112 MiB effective free" in g3[0] and "refusing to start the app" in g3[0], f"each start's guard line, in its key lines: {g1} {g2} {g3}")
+        rep = run("b", [(B1, _boot(evil=[dep], guard=[GUARD_REFUSED])), (B2, _boot(evil=[starting, started], guard=[GUARD_SMALL]))])
+        ok(rep.results["prev_guard"] == "allowed" and rep.results["prev_guard_free_mib"] == "280", f"newest start: allowed at 280 MiB: {rep.results.get('prev_guard_free_mib')}")
+        # the guard did not run at all (the start never got that far): said, per start and in the result
+        rep = run("c", [(B1, _boot(evil=[starting, started], guard=[GUARD_OK])), (B2, _boot(evil=[], guard=[]))])
+        ok(rep.results["prev_guard"] == "not-run" and rep.results["prev_guard_free_mib"] == "unknown", f"not run: {rep.results.get('prev_guard')}")
+        ok(guard_part(rep, B2) == ["(the usb guard logged nothing in this start: it did not run)"] and "allowed: 2900" in guard_part(rep, B1)[0], "and said in that start's key lines")
+        # the lines of the firmware before the space fix are read too
+        rep = run("d", [(B1, _boot(evil=[starting, started], guard=[GUARD_OK_OLD])), (B2, _boot(evil=[dep], guard=[GUARD_REFUSED_OLD]))])
+        ok(rep.results["prev_guard"] == "refused" and rep.results["prev_guard_free_mib"] == "280" and rep.results["prev_reason"] == "usb guard refused (280 MiB free)",
+           f"an older firmware's refusal (floor 756): {rep.results.get('prev_guard')} {rep.results.get('prev_guard_free_mib')}")
+        rep = run("e", [(B1, _boot(evil=[starting, started], guard=[GUARD_OK_OLD]))])
+        ok(rep.results["prev_guard"] == "allowed" and rep.results["prev_guard_free_mib"] == "2900", "and its go-ahead")
+        # the guard could not read the free space
+        rep = run("f", [(B1, _boot(evil=[dep], guard=[("az01-hybrid-usb-guard.sh", "az01-hybrid-usb-guard: could not read free space on /data (got '') — refusing to start the app.")]))])
+        ok(rep.results["prev_guard"] == "refused" and rep.results["prev_guard_free_mib"] == "unknown", "refused without a number: unknown, not a made-up one")
+        # no kept journal: not-run
+        r, disk = _run_probe(os.path.join(work, "g"), prev="none")
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.results["prev_guard"] == "not-run" and rep.results["prev_guard_free_mib"] == "unknown", "no earlier start: not-run")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def test_test_suites_leave_no_scratch_folders_in_the_temp_folder():

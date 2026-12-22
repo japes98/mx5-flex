@@ -31,10 +31,28 @@ the toolkit — you do those steps yourself.
   level deep (never contents), whether the hybrid folder was bound, and from the U-Boot
   environment the variable names plus the values of the seven boot variables. The summary says
   "env keys: same as the tested unit" or lists the extra and missing names.
-  The summary also has a plain line such as "data drive: 3.1 GB, 480 MB free" and warns when
-  free space is below the 756 MB that Flex Prime's first start needs (its 256 MB USB transfer
-  image plus the 500 MB its own script keeps in reserve; below that the firmware's guard holds
-  the app back and the MX5 stays on its logo).
+  The summary also has a plain line such as "data drive: 3.1 GB, 480 MB free" and a line on
+  the space for Flex Prime's first start (see the next entry).
+- **Flex Prime now starts on an MX5 with little free internal storage.** The original firmware
+  (2.1 and later) keeps its own USB drive in a 2600 MiB file that is fully allocated, which
+  leaves about 280 MiB free on the 3.1 GB data partition. Flex's own script wanted 500 MiB on
+  top of its USB drive, the firmware's guard therefore asked for 756 MiB, and on such a unit
+  the app was never started: the MX5 sat on its logo and said nothing. Now the firmware makes
+  Flex's USB drive `min(256, max(48, free - 128))` MiB: a smaller drive rather than none. Only
+  when fewer than 96 MiB would be left (under 144 MiB free) is the app held back, and then the
+  MX5 says so on its screen ("Not enough free internal storage for Flex Prime: N MB free,
+  needs 144 MB. Run the hardware test, or go back to firmware 2.7."). The original firmware's
+  USB drive file is never changed: firmware 2.7 needs it after a Revert. The 48 MiB minimum
+  holds what Flex puts on a new USB drive (about 26 MiB of presets, impulse responses and the
+  practice track) with room to spare. The journal's cap goes from 32 to 16 MiB, for the live
+  journal and for the kept one alike, with small files and no 15% keep-free rule, so that both
+  fit into those 96 MiB. (This changes both pins.)
+  The hardware test reports the original USB drive file's size against what it occupies,
+  Flex's own USB drive, what is free and what is kept for root, and the guard's verdict for a
+  first start; each previous start shows what the guard did (`prev_guard`,
+  `prev_guard_free_mib`). The app's summary has one line: "Space for Flex Prime: OK (USB drive
+  152 MB, smaller than the usual 256 MB: only 280 MB free on the internal storage)" or "Too
+  little free space: 112 MB (needs 144 MB)" with a short explanation.
 - **A Mac now recognises the hardware test's report disk.** A real Mac reports none of the
   "removable" flags for it, so the app waited five minutes and said no report came back,
   although Finder had mounted `MX5REPORT`. Read-only media now counts as removable on a Mac
@@ -46,7 +64,7 @@ the toolkit — you do those steps yourself.
   recognised, and to copy `REPORT.TXT` from the `MX5REPORT` drive.
 - **Flex Prime's journal no longer drops the app's start-up lines.** journald's rate limit
   suppressed tens of thousands of lines from the app. The firmware's journald settings now have
-  no rate limit and sync every 5 seconds; the 32 MiB cap stays. (This changes the firmware's pin.)
+  no rate limit and sync every 5 seconds; the size cap stays. (This changes the firmware's pin.)
 - Hardware test report, "previous Flex starts": a "key lines" part for each start, taken from
   the whole start (versions, DFU, "Finish App Load", requests to reboot or power off, failures);
   the repeated Qt line "QCoreApplication::postEvent: Unexpected null receiver" is left out; and
@@ -65,7 +83,7 @@ the toolkit — you do those steps yourself.
   keeps a journal on the data partition, in its `/var` overlay, and the step that wipes the
   overlays when another image starts (`az01-hybrid-overlay-fresh`) used to delete it just before
   the hardware test could read it. It now moves the journal folder to `system/prev-journal`
-  first (a rename, replacing an older one, kept within the journal's own 32 MiB cap), and wipes
+  first (a rename, replacing an older one, kept within the journal's own size cap), and wipes
   the rest as before. The hardware test's own journal is not kept. The test reads it read-only
   and its report has a section "previous Flex starts": the list of starts and, for the last
   three, the app's and the USB guard's lines, the data bind's and the freshener's lines, failed

@@ -313,7 +313,7 @@ def _stage1_caveats(mode, report, ctx):
         f"matches stock. 256-byte inodes REMAIN (stock/0b were 128) — U-Boot mounted and booted a "
         f"256-byte-inode rootfs on the real MX5 (2026-12-20), so this is now PROVEN on hardware; "
         f"recovery is still footswitch 1+2 + a stock reflash.",
-        f"usb.img CAP {_stage1.USB_CAP_MIB} MiB; free-space START GATE refuses the app when "
+        f"usb.img SIZE min({_stage1.USB_CAP_MIB}, max({_stage1.USB_MIN_MIB}, free - {_stage1.USB_HEADROOM_MIB})) MiB; free-space START GATE refuses the app when "
         f"create_usb_img would (re)create usb.img and (free + released) < {_stage1.FREE_FLOOR_MIB} "
         f"MiB; OVERLAY FRESHENER wipes stale /etc,/var overlays on a build-id change.",
         "CONTROLLER-FLASH BLOCKED: no *.rbin; az01-update / az01-data-mkfs / az01config stubbed.",

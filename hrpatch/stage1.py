@@ -6,10 +6,10 @@ non-root; the base is the proven slim + neutralise + boot-inject + data-isolate 
 6.1 kernel + HG04 DTB), with the one extra ext4 feature stripped to match stock's layout.
 
 Shared (both images):
-  * usb.img 256 MiB CAP in /usr/Evil/Scripts/create_usb_img (groundwork §5).
+  * usb.img SIZE min(256, max(48, free - 128)) MiB in /usr/Evil/Scripts/create_usb_img (groundwork §5).
   * FREE-SPACE START GATE az01-hybrid-usb-guard (groundwork §5/flag 4): refuses to start the app
     when create_usb_img would (re)create usb.img and (free + space the old image would release)
-    < 756 MiB — so it can't spin in the losetup loop. It accounts for runevil deleting usb.img
+    < 144 MiB — so it can't spin in the losetup loop — and says so on the MX5's screen. It accounts for runevil deleting usb.img
     when new_usb_flag is missing (v7.0 review item 4).
   * OVERLAY FRESHENER az01-hybrid-overlay-fresh: wipes the /etc,/var overlay upper/work dirs when
     the image's build-id changes, so the diagnostic boot's overlays can't bleed into the live
@@ -62,16 +62,46 @@ def is_known_flex_rootfs(sha256: str) -> bool:
 
 # --- usb.img cap --------------------------------------------------------------------
 CREATE_USB_IMG = "/usr/Evil/Scripts/create_usb_img"
+# Flex's own script sizes its USB transfer image as (free - 500 MiB), which an MX5 whose STOCK
+# usb.img is fully allocated (2600 MiB of a 3.1 GB data partition: about 280 MiB left) can never
+# satisfy. The hybrid's image is sized to what is there instead, and a small USB drive is
+# preferred over not starting at all:
+#     size = min(USB_CAP_MIB, max(USB_MIN_MIB, free - USB_HEADROOM_MIB))
+#     no image (and the guard holds the app back) only when free - size < USB_RESERVE_MIB,
+#     i.e. when free < FREE_FLOOR_MIB = USB_MIN_MIB + USB_RESERVE_MIB
+# "free" is df -m -P column 4 (what a non-root user may use), as in the stock line.
+# USB_MIN_MIB: what Flex 2.1.0's own start puts on a new USB drive is about 26.2 MiB in the 1 KiB
+# clusters create_usb_img formats with: the preset archives /usr/Evil/Content/*.tar.xz unpacked
+# (1227 files, 8.2 MiB; runevil's unpack_presets_once), the Practice Tool track (10.1 MiB;
+# copy_file_once), the factory Impulse Responses (364 files, 7.8 MiB; restored by the app) and
+# the lock screen logo. exFAT itself takes 3 MiB of the image (1 MiB before the partition, 2 MiB
+# before the first cluster): a 32 MiB image holds 29.0 MiB, which would leave under 3 MiB for
+# the user's own rigs; a 48 MiB image holds 45.0 MiB.
+# USB_RESERVE_MIB: what Flex keeps on the data partition besides the image: /data/Evil (evil.db
+# 2.5 MiB as shipped, spicecache, settings; about 10 MB measured), the /etc and /var overlays
+# (about 33 MB measured, journal included), the live journal (capped at JOURNAL_MAX_MIB) and the
+# kept journal of earlier starts (capped at the same).
+# The STOCK usb.img (outside the hybrid folder) is never touched: 2.7 needs it after a Revert.
 USB_CAP_MIB = 256
+USB_HEADROOM_MIB = 128
+USB_MIN_MIB = 48
+USB_RESERVE_MIB = 96
+FREE_FLOOR_MIB = USB_MIN_MIB + USB_RESERVE_MIB          # 144: below it the app is held back, visibly
 _CAP_ANCHOR_RE = re.compile(r"^\s*img_mb_size=\$\(expr\s+\$total_free\s*-\s*500\)")
-_CAP_LINE = f'[ "$img_mb_size" -gt {USB_CAP_MIB} ] && img_mb_size={USB_CAP_MIB}   # hybrid cap (hrpatch Stage 1)'
+_CAP_LINES = (
+    # this file is SOURCED by runevil, so it must `return`, never `exit` (that would end runevil)
+    f'[ "$total_free" -ge {FREE_FLOOR_MIB} ] 2>/dev/null || {{ echo "create_usb_img: $total_free MiB free is too little for a USB image '
+    f'({USB_MIN_MIB} MiB + {USB_RESERVE_MIB} MiB for Flex itself); not creating one"; return 0 2>/dev/null || exit 0; }}   # hybrid floor (hrpatch Stage 1)',
+    f'img_mb_size=$(expr $total_free - {USB_HEADROOM_MIB})   # hybrid headroom (hrpatch Stage 1): keep {USB_HEADROOM_MIB} MiB free, not 500',
+    f'[ "$img_mb_size" -gt {USB_CAP_MIB} ] && img_mb_size={USB_CAP_MIB}   # hybrid cap (hrpatch Stage 1)',
+    f'[ "$img_mb_size" -lt {USB_MIN_MIB} ] && img_mb_size={USB_MIN_MIB}   # hybrid minimum (hrpatch Stage 1): a small USB drive rather than none',
+)
 _CAP_MARK = f"img_mb_size={USB_CAP_MIB}   # hybrid cap"
 
 # --- free-space start gate ----------------------------------------------------------
 USB_GUARD_PATH = "/usr/local/sbin/az01-hybrid-usb-guard.sh"
 USB_GUARD_ASSET = "az01-hybrid-usb-guard.sh"
 USB_GUARD_SERVICE = "az01-hybrid-usb-guard.service"
-FREE_FLOOR_MIB = 756
 APP_UNIT = "evil.service"
 GUARD_DROPIN = f"/etc/systemd/system/{APP_UNIT}.d/10-az01-usb-guard.conf"
 
@@ -95,7 +125,9 @@ REPORT_TEMPLATE_PATH = "/usr/lib/az01/report-template.img"
 
 # --- live persistent journal --------------------------------------------------------
 JOURNALD_DROPIN = "/etc/systemd/journald.conf.d/10-az01-stage1.conf"
-JOURNAL_MAX_MIB = 32
+JOURNAL_MAX_MIB = 16
+JOURNAL_KEEP_FREE_MIB = 8
+JOURNAL_FILE_MIB = 4
 _JOURNALD_DROPIN_BODY = (
     "# Stage 1 LIVE: keep a persistent, size-capped journal so a hung app / black screen still\n"
     "# leaves a record. Read it by flashing the diagnostic image back (its read-only backup\n"
@@ -103,6 +135,14 @@ _JOURNALD_DROPIN_BODY = (
     "[Journal]\n"
     "Storage=persistent\n"
     f"SystemMaxUse={JOURNAL_MAX_MIB}M\n"
+    # The cap must be the ONLY limit, and a hard one. journald also keeps SystemKeepFree free
+    # (15% of the filesystem by default, about 475 MiB of the data partition): on an MX5 with
+    # little free space that would leave it almost nothing to write to, on exactly the units whose
+    # journal is needed. The space is accounted for instead: the journal's cap is part of the
+    # USB_RESERVE_MIB that create_usb_img always leaves free. Small files, so rotation (where the cap
+    # is enforced) happens often, also with the rate limit off.
+    f"SystemKeepFree={JOURNAL_KEEP_FREE_MIB}M\n"
+    f"SystemMaxFileSize={JOURNAL_FILE_MIB}M\n"
     "RuntimeMaxUse=16M\n"
     "MaxRetentionSec=0\n"
     # The app logs thousands of lines while it starts, and journald's default rate limit then
@@ -140,7 +180,7 @@ def cap_usb_img(img: str, report: dict, cap_mib: int = USB_CAP_MIB):
         out.append(line)
         if not inserted and _CAP_ANCHOR_RE.match(line):
             indent = line[:len(line) - len(line.lstrip())]
-            out.append(indent + _CAP_LINE)
+            out.extend(indent + l for l in _CAP_LINES)
             inserted = True
     if not inserted:
         raise RuntimeError(f"usb.img cap: could not find the `img_mb_size=$(expr $total_free - 500)` "
@@ -148,7 +188,8 @@ def cap_usb_img(img: str, report: dict, cap_mib: int = USB_CAP_MIB):
     meta = slim.capture_metadata(img)
     uid, gid, mode = meta[CREATE_USB_IMG]
     hybrid._write_file(img, CREATE_USB_IMG, "\n".join(out) + "\n", mode=mode, uid=uid, gid=gid)
-    report.setdefault("changes", []).append(f"usb.img cap: {cap_mib} MiB added to {CREATE_USB_IMG}")
+    report.setdefault("changes", []).append(
+        f"usb.img size: min({cap_mib}, max({USB_MIN_MIB}, free - {USB_HEADROOM_MIB})) MiB, none below {FREE_FLOOR_MIB} free, added to {CREATE_USB_IMG}")
     report["usb_cap_mib"] = cap_mib
 
 
@@ -157,18 +198,17 @@ def assert_usb_img_capped(img: str, cap_mib: int = USB_CAP_MIB):
     lines = body.splitlines()
     for i, line in enumerate(lines):
         if _CAP_ANCHOR_RE.match(line):
-            tail = "\n".join(lines[i + 1:i + 3])
-            if f"-gt {cap_mib}" in tail and f"img_mb_size={cap_mib}" in tail:
+            if [l.strip() for l in lines[i + 1:i + 1 + len(_CAP_LINES)]] == list(_CAP_LINES) and cap_mib == USB_CAP_MIB:
                 return
-            raise RuntimeError(f"usb.img cap: the cap line (img_mb_size capped at {cap_mib}) does not "
-                               f"follow the $total_free-500 line in {CREATE_USB_IMG}.")
+            raise RuntimeError(f"usb.img cap: the size lines (free - {USB_HEADROOM_MIB}, at most {cap_mib}, at least "
+                               f"{USB_MIN_MIB}, none below {FREE_FLOOR_MIB} free) do not follow the $total_free-500 line in {CREATE_USB_IMG}.")
     raise RuntimeError(f"usb.img cap: the $total_free-500 anchor is missing from {CREATE_USB_IMG}.")
 
 
 # ---------------------------------------------------------------- free-space start gate
 _GUARD_SERVICE_BODY = (
     "[Unit]\n"
-    "Description=Stage 1: refuse to start the app when create_usb_img would (re)create usb.img and free space is below the floor\n"
+    "Description=Stage 1: hold the app back when there is no room for its USB image, and say so on the screen\n"
     "DefaultDependencies=no\n"
     f"After={hybrid.BIND_SERVICE} local-fs.target\n"
     f"Before={APP_UNIT}\n"
@@ -180,7 +220,7 @@ _GUARD_SERVICE_BODY = (
     "Environment=AZ01_USB_FLAG={usb_flag}\n"
     f"Environment=AZ01_FREE_FLOOR_MIB={FREE_FLOOR_MIB}\n"
     f"ExecStart={USB_GUARD_PATH}\n"
-    "TimeoutStartSec=20\n"
+    "TimeoutStartSec=60\n"
     "TimeoutStopSec=5\n"
 )
 _GUARD_DROPIN_BODY = (
@@ -532,6 +572,11 @@ def assert_live(img: str):
     jd = hybrid._cat(img, JOURNALD_DROPIN)
     if "Storage=persistent" not in jd or f"SystemMaxUse={JOURNAL_MAX_MIB}M" not in jd:
         raise RuntimeError("Stage 1 live: the journal is not persistent + size-capped.")
+    if 2 * JOURNAL_MAX_MIB + JOURNAL_FILE_MIB + 48 > USB_RESERVE_MIB or f"SystemMaxFileSize={JOURNAL_FILE_MIB}M" not in jd \
+       or f"SystemKeepFree={JOURNAL_KEEP_FREE_MIB}M" not in jd:
+        # live journal + the kept journal of earlier starts (same cap) + one file of overshoot +
+        # 48 MiB for evil.db, /data/Evil and the overlays (about 43 MB measured) must fit
+        raise RuntimeError("Stage 1 live: the journal caps do not fit inside the headroom create_usb_img leaves free.")
     if "RateLimitIntervalSec=0" not in jd or "SyncIntervalSec=5s" not in jd:
         raise RuntimeError("Stage 1 live: the journal would drop the app's start-up lines (rate limit) or sync too rarely.")
     for dst, _a, _m in backup.ADDED_FILES:

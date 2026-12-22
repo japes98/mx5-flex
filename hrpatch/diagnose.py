@@ -61,13 +61,16 @@ SEEN_NOT_RECOGNISED_LINES = (
 BOARD_WORDS = {"az01": "az01 (original)", "az01b": "az01b (revised)"}      # board_name in the U-Boot environment
 EMMC_DT_NODE = "/dwmmc@ff0f0000"
 # What Flex Prime's first start needs free on the data drive, in MiB. Not measured on a device:
-# it is read from the firmware itself. Flex's own /usr/Evil/Scripts/create_usb_img makes its USB
-# transfer image as large as (free space - 500 MiB), "space for evil.db and /var + /etc overlays";
-# MX5-flex caps that image at 256 MiB (stage1.USB_CAP_MIB); and the installed firmware's guard
-# (az01-hybrid-usb-guard) holds the Flex Prime app back below 256 + 500 = 756 MiB
-# (stage1.FREE_FLOOR_MIB), which leaves the MX5 on its logo. The guard counts the space an old
-# image would give back, and asks for nothing when the image and its flag are both there.
-FIRST_BOOT_FREE_MIB = 756
+# it is the firmware's own rule (stage1.USB_CAP_MIB, USB_HEADROOM_MIB, USB_MIN_MIB,
+# FREE_FLOOR_MIB; a test holds the numbers here to those). The installed firmware sizes Flex's
+# USB drive as min(256, max(48, free - 128)) MiB: a small drive rather than none. Only below
+# 48 + 96 = 144 MiB free does its guard (az01-hybrid-usb-guard) hold the Flex Prime app back, and
+# it says so on the MX5's screen. The guard counts the space an old image would give back, and
+# asks for nothing when the image and its flag are both there. What usually takes the space is
+# the ORIGINAL firmware's own USB drive file (2600 MiB, fully allocated), which MX5-flex never
+# changes: firmware 2.7 needs it after a Revert.
+FIRST_BOOT_FREE_MIB = 144
+USB_HEADROOM_MIB, USB_CAP_MIB, USB_MIN_MIB = 128, 256, 48
 
 # The names of the U-Boot environment's variables on the unit MX5-flex was tested on (JP's az01
 # on stock 2.7). HeadRush's updater rewrites only the system, so a variable an earlier firmware
@@ -791,21 +794,63 @@ class Report:
             words = "app started and was still running at the last line" + (f": {last}" if last else "")
         return f"previous Flex starts: {int(n)} found, {words}"
 
+    def space(self):
+        """(verdict, free MiB as the guard counts it, USB drive MiB) for Flex Prime's first start:
+        "ok", "reuse" (its USB drive is already there), "blocked", or None when the report says
+        nothing usable. The probe does the guard's own sum on the MX5; a report without those
+        lines gets the same sum from its free-space numbers."""
+        r = self.results
+        def num(key):
+            v = r.get(key) or ""
+            return int(v) if v.isdigit() and len(v) < 12 else None
+        verdict = r.get("space_verdict")
+        if verdict in ("ok", "reuse", "blocked"):
+            free = num("space_effective_mib")
+            if verdict == "reuse" or free is not None:
+                return verdict, free, num("space_usb_mib") or 0
+        if "space_verdict" in r or self.data_free_kb is None:
+            return None, None, 0
+        if self.usb_ready:
+            return "reuse", self.data_free_kb // 1024, self.usb_img_kb // 1024
+        free = (self.data_free_kb + self.usb_img_kb) // 1024
+        if free < FIRST_BOOT_FREE_MIB:
+            return "blocked", free, 0
+        return "ok", free, min(USB_CAP_MIB, max(USB_MIN_MIB, free - USB_HEADROOM_MIB))
+
+    def space_words(self):
+        """One plain line: is there room for Flex Prime's first start? None when unknown."""
+        verdict, free, usb = self.space()
+        if verdict == "ok":
+            if usb < USB_CAP_MIB:
+                return (f"Space for Flex Prime: OK (USB drive {usb} MB, smaller than the usual {USB_CAP_MIB} MB: "
+                        f"only {free} MB free on the internal storage)")
+            return f"Space for Flex Prime: OK (USB drive {usb} MB)"
+        if verdict == "reuse":
+            if 0 < usb < USB_CAP_MIB:
+                return (f"Space for Flex Prime: OK (its USB drive is already there, {usb} MB: made smaller than the usual "
+                        f"{USB_CAP_MIB} MB because the internal storage had little free space)")
+            return "Space for Flex Prime: OK (its USB drive is already there" + (f", {usb} MB)" if usb else ")")
+        if verdict == "blocked":
+            return f"Too little free space: {free} MB (needs {FIRST_BOOT_FREE_MIB} MB)"
+        return None
+
     def data_low(self):
-        """True when free space is below what Flex Prime's first start needs. Same sum as the
-        firmware's own guard: free space plus what an old image gives back, against 756 MiB;
-        nothing is needed when the image and its flag are already there."""
-        if self.data_free_kb is None or self.usb_ready:
-            return False
-        return (self.data_free_kb + self.usb_img_kb) // 1024 < FIRST_BOOT_FREE_MIB
+        """True when free space is below what Flex Prime's first start needs (the guard's sum)."""
+        return self.space()[0] == "blocked"
 
     def data_warning(self):
         if not self.data_low():
             return []
-        return [f"Warning: the data drive has less free space than Flex Prime needs at its first start ({FIRST_BOOT_FREE_MIB} MB:",
-                "256 MB for its USB transfer image plus the 500 MB its own script keeps in reserve). With less,",
-                "the Flex Prime app is held back and the MX5 stays on its logo. Free up space on the MX5",
-                "(with the original firmware) before you install Flex Prime."]
+        lines = [f"Flex Prime needs {FIRST_BOOT_FREE_MIB} MB free on the MX5's internal storage at its first start: {USB_MIN_MIB} MB for the",
+                 f"smallest USB drive it can make, plus {FIRST_BOOT_FREE_MIB - USB_MIN_MIB} MB for its own files. With less, its app is not",
+                 "started: the MX5 shows \"not enough free internal storage\" instead and goes no further."]
+        r = self.results
+        kb = r.get("stock_usb_img_kb") or ""
+        if r.get("stock_usb_img") == "yes" and kb.isdigit() and self.data_total_kb:
+            lines += [f"On this MX5 the original firmware's own USB drive file takes {_size_words(int(kb))} of the {_size_words(self.data_total_kb)}.",
+                      "MX5-flex never changes that file, because the original firmware needs it."]
+        lines.append("Please save the report and share it before you install Flex Prime.")
+        return lines
 
     def board_lines(self):
         lines = [f"board_name: {self.board_words()}", f"board: {self.pcb_words()}"]
@@ -1136,13 +1181,15 @@ def _show_report(ui, report):
             ui.say(f"    internal storage running as: {report.emmc_timing}")
         if report.data_words():
             ui.say(f"    {report.data_words()}")
+        if report.space_words():
+            ui.say("    " + (ui.red(report.space_words()) if report.data_low() else report.space_words()))
         if report.prev_words():
             ui.say(f"    {report.prev_words()}")
         if report.failed_units not in (None, "0", "unknown"):
             ui.say(f"    {report.failed_units} system service(s) didn't start (details are in the report)")
     ui.say("")
-    for i, line in enumerate(report.data_warning()):
-        ui.say("  " + (ui.red(line) if i == 0 else line))
+    for line in report.data_warning():
+        ui.say("  " + line)
     if report.data_warning():
         ui.say("")
     if report.all_ok():
@@ -1258,6 +1305,7 @@ def shareable_text(logger, report, log_text, seen=False):
             for key, label in PARTS:
                 out.append(f"  {label:<9} {'OK' if getattr(report, key) else 'not found'}")
             out += [f"  {line}" for line in report.board_lines() + ([report.data_words()] if report.data_words() else [])
+                    + ([report.space_words()] if report.space_words() else [])
                     + ([report.prev_words()] if report.prev_words() else []) + report.raw_lines()]
             out += report.data_warning()
             if report.emmc_timing:

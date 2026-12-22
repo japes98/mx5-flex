@@ -29,7 +29,7 @@ MARKER="$DATA_MP/system/.az01-hybrid-build-id"
 # the overlay upper/work dirs, as /etc/az01/overlayfs.conf lays them out on the data mountpoint
 JOURNAL="$DATA_MP/system/var/overlay/log/journal"
 PREV_JOURNAL="$DATA_MP/system/prev-journal"
-PREV_MAX_KIB="${AZ01_PREV_JOURNAL_MAX_KIB:-32768}"   # = the live journal's SystemMaxUse (32 MiB)
+PREV_MAX_KIB="${AZ01_PREV_JOURNAL_MAX_KIB:-16384}"   # = the live journal's SystemMaxUse (16 MiB)
 
 id_now=$(cat "$BUILD_ID_FILE" 2>/dev/null || echo "unknown")
 id_old=$(cat "$MARKER" 2>/dev/null || echo "none")
