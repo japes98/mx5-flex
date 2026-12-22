@@ -179,6 +179,12 @@ seconds). If it's identical to the known-good firmware, it asks whether to **use
 1. **Unplug USB** and **turn the MX5 off**.
 2. **Hold footswitches 1 and 2** while you turn it back on. Keep holding until you see the
    **update screen**.
+
+   <img src="images/mx5-update-screen.jpg" alt="The MX5's update screen" width="500">
+
+   The update screen is the red **MX5** logo with an **UPDATE** tab at the bottom. Whatever was
+   on the screen before can still show faintly behind it; that's normal.
+
 3. **Plug USB** into your computer. The app says **Waiting for your MX5 … found.**
 4. Type **FLASH** and click **FLASH**. This is the only step that changes your MX5.
 
