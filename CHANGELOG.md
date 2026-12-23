@@ -3,7 +3,7 @@
 Unofficial. Tested on one HeadRush MX5. Nothing is flashed, pushed or published by
 the toolkit — you do those steps yourself.
 
-## Unreleased — board overlay fix, "Install Hardware Test", and no personal details in logs
+## v7.9 — fixes the hang on the MX5 logo, "Install Hardware Test", and no personal details in logs
 - **The az01b board overlay is now in the image.** The MX5 2.7 `/boot` has four files; the
   build copied three and left out `rk3288-az01b.dtbo`. The MX5 boot script applies that overlay
   when `board_name` is `az01b` (the revised main board), and it is what sets `mmc-hs200-1_8v`
