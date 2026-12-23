@@ -3,6 +3,32 @@
 Unofficial. Tested on one HeadRush MX5. Nothing is flashed, pushed or published by
 the toolkit — you do those steps yourself.
 
+## Unreleased
+- **The USB test now unlocks before it sends.** The MX5's bootloader (0.4) answers a download
+  with "permission denied" until it has had its unlock code, so the USB test failed on a real
+  MX5. It now sends the one verified unlock first and the test download after it, the same
+  order as an install. For that it asks for the MX5 2.7 updater, which is where the code is
+  read from and verified; without a verified code nothing is sent. It still sends no flash,
+  no erase and no restart, and writes nothing.
+- Hardware test report, "previous Flex starts": a start in which Flex was reset (footswitches
+  2+3) no longer reads "app never started". The reset deletes the journal files of the running
+  start, so systemd's own start entry for the app is gone; the app's own lines ("Finish App
+  Load!" and others) now count as started as well, the end reasons are looked for in the whole
+  start, "Requested Factory Reset" is an end reason next to "Requested Power Off", and the
+  report and the summary say when the journal was wiped while the start ran (`prev_reset`,
+  `prev_journal_wiped`). (This changes the hardware test's pin; the firmware's is unchanged.)
+
+- Hardware test report: **how full the original firmware's USB drive is.** The test reads
+  `Evil/usb.img` straight from its FAT, strictly read-only (the file is only ever read with
+  `dd`; nothing mounts, checks or writes it) and without a single file or folder name: partition
+  table or bare FAT, the FAT type, total / used / free, the number of files and folders, where
+  the highest used cluster ends, what a shrink to 512, 1024 or 1536 MiB would have to move, and
+  what punching holes could free, whether the drive is marked dirty, whether its two FATs
+  match, and whether a file `FLEX/flex.img` is on it (its size and in how many pieces it lies;
+  these two fixed names are the only ones compared). If there is no image or no FAT in it, the report says so and
+  goes on. The app's summary has one line: "Stock MX5 drive: 412 MB used of 2600 MB". (Part of
+  the same change to the hardware test's pin.)
+
 ## v7.9 — fixes the hang on the MX5 logo, "Install Hardware Test", and no personal details in logs
 - **The az01b board overlay is now in the image.** The MX5 2.7 `/boot` has four files; the
   build copied three and left out `rk3288-az01b.dtbo`. The MX5 boot script applies that overlay

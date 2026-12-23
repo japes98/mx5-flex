@@ -40,7 +40,7 @@ KNOWN_GOOD = {
     "diag": {
         "size": 469762048,                         # 448 MiB
         "entries": 7957,
-        "tree_sha256": "9b31e1bd1af048bb37c4f469af804a52888cc3b200f8105926cd6e21f7c3c896",
+        "tree_sha256": "63948f9255ecd66237bb4ce92389b35f9b61719ae843c11136417607536dedce",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
 }

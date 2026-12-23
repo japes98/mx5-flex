@@ -86,7 +86,7 @@ stderr stdin stdout vendor""".split())
 # neither "extra" when present nor "missing" when absent.
 OPTIONAL_ENV_KEYS = frozenset(("fastboot.partition-type:data", "fastboot.partition-type:rootfs"))
 ENV_KEY_RE = r"^[A-Za-z0-9_.:#+-]{1,64}$"              # names may hold '.', ':' and '#'
-PREV_ENDS = ("Requested reboot to loader", "Requested Power Off", "Requested reboot")    # runevil's own words
+PREV_ENDS = ("Requested reboot to loader", "Requested Power Off", "Requested Factory Reset", "Requested reboot")    # the app's start script's own words
 PARTS = (("screen", "Screen"), ("graphics", "Graphics"), ("sound", "Sound"), ("controls", "Controls"))
 
 
@@ -787,7 +787,9 @@ class Report:
             end = end if end in PREV_ENDS else ""
             words = ("app started" + (", finished loading" if r.get("prev_loaded") == "yes" else ", did not finish loading")
                      + (f", ended with: {end}" if end else ", end reason: none (the start never ended cleanly)")
-                     + (f"; last lines: {last}" if last and not end else ""))
+                     + (f"; last lines: {last}" if last and not end else "")
+                     + ("; a factory reset was asked for in this start" if r.get("prev_reset") == "yes" and end != "Requested Factory Reset" else "")
+                     + ("; the journal was wiped while it ran, so its first part is missing" if r.get("prev_journal_wiped") == "yes" else ""))
         elif app == "exited":
             words = "app started then exited" + (f": {last}" if last else "")
         else:
@@ -816,6 +818,27 @@ class Report:
         if free < FIRST_BOOT_FREE_MIB:
             return "blocked", free, 0
         return "ok", free, min(USB_CAP_MIB, max(USB_MIN_MIB, free - USB_HEADROOM_MIB))
+
+    def stock_drive_words(self):
+        """"Stock MX5 drive: 412 MB used of 2600 MB": how full the ORIGINAL firmware's own USB
+        drive is, from the hardware test's read-only look at its FAT. None when the report has no
+        such lines (an older test system)."""
+        r = self.results
+        state = r.get("stock_fs")
+        if state is None:
+            return None
+        def num(key):
+            v = r.get(key) or ""
+            return int(v) if v.isdigit() and len(v) < 14 else None
+        if state == "missing":
+            return "Stock MX5 drive: none on this MX5"
+        used, total, size = num("stock_fs_used_kib"), num("stock_fs_total_kib"), num("stock_usb_img_bytes")
+        if state != "ok" or used is None or total is None:
+            why = {"not-parsed": "it is exFAT, which the test does not read", "no-fat": "no FAT filesystem was found in it",
+                   "fat-unreadable": "its FAT could not be read whole"}.get(state, "it could not be read")
+            return f"Stock MX5 drive: not measured ({why})"
+        whole = size // 1048576 if size else total // 1024      # the drive as the MX5 shows it: the image file's size
+        return f"Stock MX5 drive: {used // 1024} MB used of {whole} MB"
 
     def space_words(self):
         """One plain line: is there room for Flex Prime's first start? None when unknown."""
@@ -1183,6 +1206,8 @@ def _show_report(ui, report):
             ui.say(f"    {report.data_words()}")
         if report.space_words():
             ui.say("    " + (ui.red(report.space_words()) if report.data_low() else report.space_words()))
+        if report.stock_drive_words():
+            ui.say(f"    {report.stock_drive_words()}")
         if report.prev_words():
             ui.say(f"    {report.prev_words()}")
         if report.failed_units not in (None, "0", "unknown"):
@@ -1306,6 +1331,7 @@ def shareable_text(logger, report, log_text, seen=False):
                 out.append(f"  {label:<9} {'OK' if getattr(report, key) else 'not found'}")
             out += [f"  {line}" for line in report.board_lines() + ([report.data_words()] if report.data_words() else [])
                     + ([report.space_words()] if report.space_words() else [])
+                    + ([report.stock_drive_words()] if report.stock_drive_words() else [])
                     + ([report.prev_words()] if report.prev_words() else []) + report.raw_lines()]
             out += report.data_warning()
             if report.emmc_timing:

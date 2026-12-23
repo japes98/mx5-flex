@@ -242,8 +242,10 @@ class Session:
 
 
 class DownloadOnlySession(Session):
-    """The session of the USB test. It can put ONLY getvar: and download: on the wire, whatever
-    the code above it does: there is no flash, erase, oem or reboot in this object."""
+    """The session of the USB test's download. It can put ONLY getvar: and download: on the wire,
+    whatever the code above it does: there is no flash, erase, oem or reboot in this object. (The
+    unlock that has to come before the download is its own command, sent by recon.usb_test through
+    the allow-list before this session exists.)"""
     ALLOWED = ("getvar:", "download:")
 
     def _command(self, cmd, timeout):

@@ -204,7 +204,7 @@ def test_headrush_drive_detection_unchanged_for_folder_volumes():
 class FakeMX5:
     """A simulated fastboot device speaking the wire protocol, recording every command."""
     def __init__(self, max_download=0x70000000, fail_flash=False, info=("unlocking",), *,
-                 fail_oem=False, fail_reboot=False, serial="SER0001", **vars_override):
+                 fail_oem=False, fail_reboot=False, serial="SER0001", locked=False, **vars_override):
         self.vars = {"version-bootloader": "0.4", "power-source": "ac",
                      "max-download-size": f"0x{max_download:08x}", "partition-type:rootfs": "ext4"}
         for k, v in vars_override.items():              # e.g. bootloader="0.3"; None = not implemented
@@ -215,6 +215,9 @@ class FakeMX5:
         self.cmds, self.replies, self.expect, self.data = [], [], 0, b""
         self.flashed, self.fail_flash, self.info = None, fail_flash, info
         self.fail_oem, self.fail_reboot, self.serial = fail_oem, fail_reboot, serial
+        # locked: as the MX5's bootloader 0.4 is after power-on: download: and flash: are answered
+        # with "permission denied" until the unlock (any accepted oem command) has been received.
+        self.locked = locked
         # USB faults, for the download tests. stall = {n: times}: the n-th data write of a download
         # (1-based, counted per download) fails `times` times with LIBUSB_ERROR_PIPE; "command" fails
         # the download: command itself. stall_always: every data write fails. die_on_flash_reply:
@@ -278,6 +281,8 @@ class FakeMX5:
         if cmd.startswith("getvar:"):
             v = cmd[7:]
             self.replies.append(b"OKAY" + self.vars[v].encode() if v in self.vars else b"FAILVariable not implemented")
+        elif cmd.startswith(("download:", "flash:")) and self.locked:
+            self.replies.append(b"FAILpermission denied")
         elif cmd.startswith("download:"):
             self.expect = int(cmd[9:], 16); self.data = bytearray(); self.n_data = 0; self.downloads += 1
             self.replies.append(b"DATA" + cmd[9:].encode())
@@ -294,6 +299,7 @@ class FakeMX5:
             if self.fail_oem:
                 self.replies.append(b"FAILdenied")
             else:
+                self.locked = False
                 self.replies += [b"INFO" + i.encode() for i in self.info] + [b"OKAY"]
         elif cmd == "reboot":
             if self.leaves_on_reboot and self in _FakeUsb.plugged:
@@ -1385,8 +1391,8 @@ def test_successful_flash_puts_the_same_bytes_on_the_wire_as_before():
        f"sizes and timeouts of every write: {[(n, t) for n, t, _ in seen]}")
     ok(F.CHUNK == 1024 * 1024, "1 MiB pieces, as HeadRush's own updater sends")
 
-# --------------------------------------------------------------------------- the USB test: download only
-def test_usb_test_can_only_send_getvar_and_download():
+# --------------------------------------------------------------------------- the USB test: unlock, then download only
+def test_usb_test_can_only_send_getvar_the_unlock_and_download():
     import ast, inspect, subprocess
     # 1. the allow-list: exactly this one new shape
     for good in (("usb-test-download", "1"), ("usb-test-download", str(R.USB_TEST_BYTES)), ("usb-test-download", str(R.CONFIRMED_ROOTFS_SLOT_BYTES))):
@@ -1415,7 +1421,7 @@ def test_usb_test_can_only_send_getvar_and_download():
             ok(e.nothing_written and calls == [], "and recon.usb_test stops before anything")
     finally:
         subprocess.run = real_run; os.environ.clear(); os.environ.update(old)
-    # 3. the session of the test cannot put anything else on the wire
+    # 3. the session of the test's download cannot put anything else on the wire
     dev = FakeMX5()
     s = F.DownloadOnlySession(dev)
     for cmd in ("flash:rootfs", "erase:rootfs", "reboot", "reboot-bootloader", "oem x", "boot", "continue", "set_active:a", "upload"):
@@ -1424,9 +1430,41 @@ def test_usb_test_can_only_send_getvar_and_download():
         except F.TransportError:
             ok(True, "refused")
     ok(dev.cmds == [], "none of them reached the device")
-    # 4. whatever happens during the test, the device only ever sees getvar and download (and
-    #    zeros while a failed download is finished); never flash, erase, oem or reboot
+    # 4. the order. The MX5's bootloader (0.4) answers a download with "permission denied" until
+    #    it has had the unlock, so the unlock goes FIRST, then the download: the order of a flash.
     size = 2 * F.CHUNK + 4096
+    unlock = f"oem {_TEST_UNLOCK.decode()}"
+    with _LibusbRoute():
+        # as it was sent before (no unlock): the device refuses, exactly as in the field
+        dev = FakeMX5(locked=True)
+        rc, out = F.run_on_session(F.Session(dev), ["usb-test-download", str(size)], 5)
+        ok(rc != 0 and "FAILED (remote: 'permission denied')" in out and dev.data == b"", "a locked MX5 refuses a download that comes before the unlock: " + out.splitlines()[0])
+        # without a loaded, verified code nothing at all is sent
+        dev = FakeMX5(locked=True); _FakeUsb.plugged = [dev]
+        R.clear_oem_unlock()
+        try:
+            R.usb_test(size=size); ok(False, "usb_test ran without an unlock code")
+        except R.FlashError as e:
+            ok(e.nothing_written and dev.cmds == [] and "no verified unlock code is loaded" in str(e), "no verified code loaded: nothing is sent, not even a query")
+        # with it: queries, the unlock once, then the download, and nothing else
+        R._loaded_oem_unlock = _TEST_UNLOCK.decode()
+        dev = FakeMX5(locked=True); _FakeUsb.plugged = [dev]
+        tr = R.usb_test(size=size)
+        i_oem, i_dl = dev.cmds.index(unlock), next(i for i, c in enumerate(dev.cmds) if c.startswith("download:"))
+        ok(dev.cmds.count(unlock) == 1 and i_oem < i_dl and all(c.startswith("getvar:") for c in dev.cmds[:i_oem]),
+           f"the queries, then the one verified unlock, then the download: {dev.verbs()}")
+        ok(len(dev.data) == size and dev.data[:17] == b"MX5-FLEX USB TEST" and dev.flashed is None and not dev.locked, "the locked MX5 took the whole test download, and nothing was written")
+        labels = [l for l, _o in tr if not l.endswith("USB details")]
+        ok(labels[-2:] == ["oem <unlock>", "usb-test download"] and _TEST_UNLOCK.decode() not in repr(tr), f"the transcript has the steps in that order, the code masked: {labels[-2:]}")
+        # an unlock the MX5 refuses: no download after it
+        dev = FakeMX5(locked=True, fail_oem=True); _FakeUsb.plugged = [dev]
+        try:
+            R.usb_test(size=size); ok(False, "a refused unlock was ignored")
+        except R.FlashError as e:
+            ok(e.nothing_written and "download" not in dev.verbs() and dev.cmds.count(unlock) == 1 and "the unlock step failed" in str(e)
+               and _TEST_UNLOCK.decode() not in str(e) + repr(e.transcript), "a refused unlock: no download is sent, and the code is not shown")
+    # 5. whatever happens during the test, the device only ever sees getvar, the one unlock and
+    #    download (and zeros while a failed download is finished); never flash, erase or reboot
     def faults(d, kind):
         if kind == "stall once": d.stall = {2: 1}
         if kind == "stall once, reset works": d.stall = {1: 1}; d.reset_works = True
@@ -1435,13 +1473,15 @@ def test_usb_test_can_only_send_getvar_and_download():
         return d
     for kind in ("clean", "stall once", "stall once, reset works", "always", "command"):
         with _LibusbRoute():
-            dev = faults(FakeMX5(), kind); _FakeUsb.plugged = [dev]
+            R._loaded_oem_unlock = _TEST_UNLOCK.decode()
+            dev = faults(FakeMX5(locked=True), kind); _FakeUsb.plugged = [dev]
             try:
                 tr = R.usb_test(size=size); failed = None
             except R.FlashError as e:
                 tr, failed = e.transcript, e
-            ok(set(dev.verbs()) <= {"getvar", "download", "<zeros>"}, f"{kind}: only getvar and download reached the device: {sorted(set(dev.verbs()))}")
-            ok(dev.flashed is None and not any(c.startswith(("flash", "erase", "oem", "reboot")) for c in dev.cmds), f"{kind}: nothing written, no unlock, no restart")
+            ok(set(dev.verbs()) <= {"getvar", "oem", "download", "<zeros>"}, f"{kind}: only getvar, the unlock and download reached the device: {sorted(set(dev.verbs()))}")
+            ok(dev.flashed is None and not any(c.startswith(("flash", "erase", "reboot")) for c in dev.cmds)
+               and [c for c in dev.cmds if c.startswith("oem")] == [unlock], f"{kind}: nothing written, no restart, the one unlock once")
             ok((failed is None) == (kind != "always"), f"{kind}: {'fails' if kind == 'always' else 'succeeds'}: {failed}")
             if failed is None:
                 last = [o for l, o in tr if not l.endswith("USB details")][-1]
@@ -1450,41 +1490,52 @@ def test_usb_test_can_only_send_getvar_and_download():
             else:
                 ok(failed.nothing_written and any("LIBUSB_ERROR_PIPE" in o for _l, o in tr), "the error is in the transcript in full")
             ok(any(l.endswith("USB details") and "device: simulated MX5" in o for l, o in tr), f"{kind}: the USB details are in the transcript")
-    # an MX5 that is not an MX5, or that cannot take the size: nothing is sent at all
+    # an MX5 that is not an MX5, or that cannot take the size: neither unlock nor download is sent
     with _LibusbRoute():
+        R._loaded_oem_unlock = _TEST_UNLOCK.decode()
         dev = FakeMX5(bootloader="0.3"); _FakeUsb.plugged = [dev]
         try:
             R.usb_test(size=size); ok(False, "wrong bootloader accepted")
         except R.FlashError:
-            ok("download" not in dev.verbs(), "wrong bootloader: no download")
+            ok(set(dev.verbs()) == {"getvar"}, "wrong bootloader: no unlock, no download")
         dev = FakeMX5(max_download=4096); _FakeUsb.plugged = [dev]
         try:
             R.usb_test(size=size); ok(False, "too large accepted")
         except R.FlashError:
-            ok("download" not in dev.verbs(), "larger than max-download-size: no download")
-    # 5. statically: recon.usb_test only ever issues getvar and the test verb; the test flow of the
-    #    app calls nothing of recon but usb_test (no flash_rootfs, no unlock)
+            ok(set(dev.verbs()) == {"getvar"}, "larger than max-download-size: no unlock, no download")
+    # 6. statically: recon.usb_test issues getvar, the loaded unlock and the test verb, in that
+    #    order and nothing else; the app's test flow uses nothing of recon but usb_test, and reads
+    #    the unlock code the one way an install does (no flash)
     tree = ast.parse(inspect.getsource(R.usb_test))
     verbs = []
     called = [getattr(n.func, "id", getattr(n.func, "attr", "")) for n in ast.walk(tree) if isinstance(n, ast.Call)]
     for n in ast.walk(tree):
         if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "step":
-            verbs.append(ast.unparse(n.args[1]))
-    ok(not set(called) & {"flash_rootfs", "load_oem_unlock", "register_known_oem_unlock", "_fb"}, f"no flash or unlock call in usb_test: {sorted(set(called))}")
-    ok(sorted(set(verbs)) == ["'getvar'", "USB_TEST_VERB"], f"usb_test issues only: {verbs}")
+            verbs.append((n.lineno, ast.unparse(n.args[1]), ast.unparse(n.args[2]) if len(n.args) > 2 else ""))
+    ok(not set(called) & {"flash_rootfs", "load_oem_unlock", "register_known_oem_unlock", "_fb"}, f"no flash and no reading of a code in usb_test: {sorted(set(called))}")
+    ok([v for _l, v, _a in sorted(verbs)] == ["'getvar'", "'oem'", "USB_TEST_VERB"] and [a for _l, v, a in verbs if v == "'oem'"] == ["_loaded_oem_unlock"],
+       f"usb_test issues getvar, then the loaded unlock, then the download: {sorted(verbs)}")
     src = inspect.getsource(A.usb_test)
     used = sorted(set(n.attr for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Attribute) and getattr(n.value, "id", "") == "R"))
     ok(used == ["FlashError", "usb_test"], f"the app's USB test uses only this of recon: {used}")
-    ok("_load_unlock" not in src and "_flash_with_timer" not in src, "and neither the unlock read nor the flash")
+    ok(src.count("_load_unlock(ui, mx5)") == 1 and src.index("_wait_for_mx5(ui)") < src.index("_load_unlock(ui, mx5)") < src.index("R.usb_test()")
+       and "_flash_with_timer" not in src, "the code is read and verified before the test starts; there is no flash")
 
 def test_usb_test_flow_in_the_app_and_from_the_command_line():
     from hrpatch import cli
     saved_bytes = R.USB_TEST_BYTES
     saved_default = R.usb_test.__defaults__
+    saved_get = A._get_installer
     R.usb_test.__defaults__ = (None, 2 * F.CHUNK + 4096, "0.4")          # a small one: the flow is the same
     try:
         with _LibusbRoute() as work:
-            dev = FakeMX5(); _FakeUsb.plugged = [dev]
+            # the MX5 updater is stood in for by a file that holds the (made-up) verified code;
+            # reading and verifying the code from it stays REAL
+            mx5file = os.path.join(work, "mx5.bin"); open(mx5file, "wb").write(b"pad" + _TEST_UNLOCK + b"pad")
+            asked = []
+            A._get_installer = lambda ui, want, prompt: (asked.append((want, prompt)), (mx5file, None))[1]
+            unlock = f"oem {_TEST_UNLOCK.decode()}"
+            dev = FakeMX5(locked=True); _FakeUsb.plugged = [dev]
             out = io.StringIO(); sys.stdin = io.StringIO(""); sys.stdout = out
             try:
                 rc = cli.main(["usb-test", "--json", "--build-dir", work])
@@ -1492,21 +1543,45 @@ def test_usb_test_flow_in_the_app_and_from_the_command_line():
                 sys.stdout = sys.__stdout__
             ev = [json.loads(l) for l in out.getvalue().splitlines() if l.strip()]
             text = "\n".join(e.get("text", "") for e in ev)
-            ok(rc == 0 and "The USB connection works" in text and "MB/s" in text, "`hrpatch usb-test --json` reports the speed:\n" + text[-900:])
+            ok(rc == 0 and "The USB connection works" in text and "MB/s" in text, "`hrpatch usb-test --json` reports the speed on a locked MX5:\n" + text[-900:])
             ok("Nothing was written to your MX5." in text and "it starts as before" in text, "and says nothing was written")
+            ok(len(asked) == 1 and asked[0][0] == "mx5" and "1 of 2 - Your MX5 updater" in text and "2 of 2 - USB test" in text
+               and "You'll need the MX5 2.7 updater" in text and "unlock code, which is read from your own updater" in " ".join(text.split()),
+               "it asks for the MX5 2.7 updater once, and says why")
             ok(not any(e.get("event") == "prompt" for e in ev) and not any(e.get("event") == "critical" for e in ev),
-               "it asks nothing (no FLASH word) and never locks Stop")
-            ok(set(dev.verbs()) == {"getvar", "download"} and _terminal_words_in(ev) == [], f"device saw {sorted(set(dev.verbs()))}")
-            ok(_TEST_UNLOCK.decode() not in json.dumps(ev), "no unlock anywhere")
+               "it asks for no word (no FLASH) and never locks Stop")
+            ok(set(dev.verbs()) == {"getvar", "oem", "download"} and dev.cmds.count(unlock) == 1
+               and dev.cmds.index(unlock) < next(i for i, c in enumerate(dev.cmds) if c.startswith("download:")) and _terminal_words_in(ev) == [],
+               f"device saw the unlock, then the download: {dev.verbs()}")
+            ok(_TEST_UNLOCK.decode() not in json.dumps(ev), "the unlock code is nowhere on the app's wire")
+            logs = "".join(open(os.path.join(r, f), encoding="utf-8", errors="replace").read() for r, _d, fs in os.walk(os.path.join(work, "logs")) for f in fs)
+            ok("$ fastboot oem <unlock>" in logs and _TEST_UNLOCK.decode() not in logs and logs.index("$ fastboot oem <unlock>") < logs.index("$ fastboot usb-test download"),
+               "the log has the unlock step before the download, with the code masked")
+            # an updater the code cannot be read from: said, and nothing is sent to the MX5
+            badfile = os.path.join(work, "bad.bin"); open(badfile, "wb").write(b"no code in here")
+            A._get_installer = lambda ui, want, prompt: (badfile, None)
+            dev = FakeMX5(locked=True); _FakeUsb.plugged = [dev]
+            rc, ev = _run_app_flow(A.usb_test, ["--build-dir", work], [])
+            text = "\n".join(e.get("text", "") for e in ev)
+            ok(rc == 1 and "I couldn't read the unlock code from your MX5 installer." in text and not set(dev.verbs()) & {"oem", "download"},
+               "no code: the test stops before the unlock and the download")
+            A._get_installer = lambda ui, want, prompt: (mx5file, None)
+            # an MX5 that refuses the unlock: said as the MX5's own refusal, no download
+            dev = FakeMX5(locked=True, fail_oem=True); _FakeUsb.plugged = [dev]
+            rc, ev = _run_app_flow(A.usb_test, ["--build-dir", work], [])
+            text = "\n".join(e.get("text", "") for e in ev)
+            ok(rc == 1 and "the USB test failed: FAILED (remote: 'denied')" in text and "The MX5 itself refused this step." in text
+               and "Nothing was written to your MX5. It will start as before." in text and "download" not in dev.verbs() and _TEST_UNLOCK.decode() not in json.dumps(ev),
+               "a refused unlock:\n" + text[-700:])
             # a link that fails once: says so, and that the port is not reliable
-            dev = FakeMX5(); dev.stall = {1: 1}; dev.reset_works = True; _FakeUsb.plugged = [dev]
+            dev = FakeMX5(locked=True); dev.stall = {1: 1}; dev.reset_works = True; _FakeUsb.plugged = [dev]
             rc, ev = _run_app_flow(A.usb_test, ["--build-dir", work], [])
             text = "\n".join(e.get("text", "") for e in ev)
             ok(rc == 0 and "download attempt 1 of 3 FAILED" in text and "LIBUSB_ERROR_PIPE" in text and "It needed 2 tries" in text,
                "a retry is shown with its error:\n" + text[-900:])
             # a link that never works: the error in full, nothing written, what to try
             for windows in (False, True):
-                dev = FakeMX5(); dev.stall_always = True; _FakeUsb.plugged = [dev]
+                dev = FakeMX5(locked=True); dev.stall_always = True; _FakeUsb.plugged = [dev]
                 saved_win = H.IS_WINDOWS; H.IS_WINDOWS = windows
                 try:
                     rc, ev = _run_app_flow(A.usb_test, ["--build-dir", work], [])
@@ -1518,10 +1593,11 @@ def test_usb_test_flow_in_the_app_and_from_the_command_line():
                 ok("Nothing was written to your MX5. It will start as before." in text and "MAY have been changed" not in text, "nothing written")
                 ok(("USB 2.0 hub" in text) == windows and ("a USB port on the back of the computer, no hub, another cable" in text) != windows,
                    f"what to try next ({'Windows' if windows else 'elsewhere'})")
-                ok(set(dev.verbs()) <= {"getvar", "download", "<zeros>"}, "still only getvar and download")
+                ok(set(dev.verbs()) <= {"getvar", "oem", "download", "<zeros>"}, "still only getvar, the unlock and download")
                 ok(_terminal_words_in(ev) == [], f"app wording: {_terminal_words_in(ev)}")
     finally:
         R.usb_test.__defaults__ = saved_default
+        A._get_installer = saved_get
     ok(R.USB_TEST_BYTES == saved_bytes, "size untouched")
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     html = open(os.path.join(root, "desktop", "ui", "index.html"), encoding="utf-8").read()
@@ -2007,11 +2083,14 @@ def test_one_libusb_context_per_process_and_no_libusb_call_can_hang_the_flow():
                "the tools check and the device search: still the one context, not shut down")
             saved_default = R.usb_test.__defaults__
             R.usb_test.__defaults__ = (None, F.CHUNK + 4096, "0.4")
+            saved_get = A._get_installer
+            A._get_installer = lambda ui, want, prompt: (mx5file, None)      # the USB test reads the unlock code from it
             try:
-                dev = FakeMX5(); _FakeUsb.plugged = [dev]
+                dev = FakeMX5(locked=True); _FakeUsb.plugged = [dev]
                 rc, ev = _run_app_flow(A.usb_test, ["--build-dir", work], [])
             finally:
                 R.usb_test.__defaults__ = saved_default
+                A._get_installer = saved_get
             ok(rc == 0 and _FakeUsb.made == 1 and _FakeUsb.closed == 0, "the USB test too")
 
             # ---- 2. closing the device never comes back once it restarts: the install still ends, with success

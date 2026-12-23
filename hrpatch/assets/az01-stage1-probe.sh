@@ -228,6 +228,229 @@ fi
 # most MX5s: the STOCK usb.img, which stock 2.1+ makes 2600 MiB and fully allocated. Its size as
 # a file (ls) against what it really occupies (du) shows that. Nothing is changed, the stock
 # image least of all: firmware 2.7 needs it after a Revert.
+# ---- how full the STOCK firmware's USB drive is, read from its FAT. STRICTLY READ-ONLY: the
+# image file is only ever opened by dd for reading (if=), never mounted, never checked by fsck,
+# never written. No file or folder NAME is read into the report: counts and sizes only.
+# Everything is one awk program that reads sectors through `dd | od` (decimal bytes, a fixed
+# number per line: od -A n -v -t u1 -w N, which the MX5's BusyBox od and GNU od both have).
+# The definitions, as the result lines use them (all sizes from the FAT itself):
+#   layout          mbr (a partition table; the first partition is used) | bare (the FAT starts
+#                   at byte 0) | none (neither was found)
+#   part_type       the partition's type byte in hex (0c = FAT32 LBA), part_start_kib its start
+#   type            FAT12 | FAT16 | FAT32 by the cluster count (the FAT specification's rule),
+#                   exFAT (recognised, not parsed), unknown
+#   cluster_bytes, clusters      the size of a cluster and how many data clusters there are
+#   total_kib       clusters x cluster size (what the filesystem can hold)
+#   used_kib        clusters whose FAT entry is not 0 (free) and not the bad-cluster mark
+#   free_kib        clusters whose FAT entry is 0
+#   meta_kib        everything before the first data cluster, from the start of the DRIVE (the
+#                   image file): partition offset, reserved sectors, the FATs, a FAT16 root folder
+#   high_mib        where the highest used cluster ENDS, as an offset from the start of the drive,
+#                   rounded up to a MiB: a shrink to that size moves nothing. 0 when nothing is used
+#   move_N_mib      used clusters that end beyond N MiB from the start of the drive (N = 512,
+#                   1024, 1536): what a shrink of the drive to N MiB would have to move
+#   move_N_files    files that have at least one cluster there (folders are not counted here;
+#                   their clusters are in move_N_mib)
+#   files, folders  directory entries that are files / folders ("." and ".." , deleted entries,
+#                   long-name entries and the volume label are not counted)
+#   walk            complete | partial (a limit was reached or a chain was broken: the counts are
+#                   a lower bound) | none (the folders could not be read)
+#   punch_kib       allocated on disk (du) - used_kib - meta_kib, not below 0: the most that
+#                   punching holes into every free cluster could give back
+#   dirty           yes when either dirty mark is set, else no. dirty_boot: bit 0 of the state
+#                   byte in the boot sector (offset 37 on FAT12/16, 65 on FAT32), which Linux sets
+#                   while the drive is mounted for writing and fsck.vfat reports as "dirty bit".
+#                   dirty_fat: the "clean shutdown" bit of FAT entry 1 is cleared (FAT16 bit 15,
+#                   FAT32 bit 27; FAT12 has none: no). fat_hard_error: the "no disk error" bit
+#                   next to it is cleared (FAT16 bit 14, FAT32 bit 26)
+#   fats            how many copies of the FAT there are (1 or 2)
+#   fats_match      yes | no: the second FAT is byte for byte the first, over every sector that
+#                   holds an entry of a cluster of this drive. single when there is one FAT only
+#   flex_img        yes | no | no-folder: is there a file FLEX/flex.img (a folder FLEX in the top
+#                   folder, a file flex.img in it; the names are compared in their 8.3 form,
+#                   upper or lower case, and never printed). These two fixed names are the only
+#                   ones the scan compares. With yes:
+#   flex_img_bytes  its size from its directory entry
+#   flex_img_clusters  how many clusters its chain in the FAT has
+#   flex_img_pieces how many unbroken runs of clusters that chain is made of (1 = in one piece)
+#   flex_img_chain  ok (the chain has exactly the clusters the size needs and ends with an
+#                   end mark) | broken
+stock_drive_scan() {
+    AZ01_FATIMG="$1" LC_ALL=C awk -v alloc_kib="$2" '
+    function fl(x) { return x - (x % 1) }
+    function ceil(x) { return (x % 1) ? fl(x) + 1 : x }
+    function rd(sec, cnt, per) {
+        return "dd if=\"$AZ01_FATIMG\" bs=512 skip=" sprintf("%.0f", sec) " count=" sprintf("%.0f", cnt) " 2>/dev/null | od -A n -v -t u1 -w" per
+    }
+    function sector(sec, b,    cmd, n, i, k, a) {
+        cmd = rd(sec, 1, 16); n = 0
+        while ((cmd | getline line) > 0) { k = split(line, a, " "); for (i = 1; i <= k; i++) b[n++] = a[i] + 0 }
+        close(cmd)
+        return n
+    }
+    function le16(b, o) { return b[o] + 256 * b[o + 1] }
+    function le32(b, o) { return b[o] + 256 * b[o + 1] + 65536 * b[o + 2] + 16777216 * b[o + 3] }
+    function pow2(x) { return x == 1 || x == 2 || x == 4 || x == 8 || x == 16 || x == 32 || x == 64 || x == 128 }
+    function isexfat(b) { return b[3] == 69 && b[4] == 88 && b[5] == 70 && b[6] == 65 && b[7] == 84 && b[8] == 32 }
+    function isfat(b,    bps) {
+        bps = le16(b, 11)
+        return b[510] == 85 && b[511] == 170 && (b[0] == 235 || b[0] == 233) && (bps == 512 || bps == 1024 || bps == 2048 || bps == 4096) \
+            && pow2(b[13]) && le16(b, 14) >= 1 && (b[16] == 1 || b[16] == 2)
+    }
+    function out(k, v) { print k "=" v }
+    function num(k, v) { printf "%s=%.0f\n", k, v }
+    function endsec(c) { return data512 + (c - 1) * spc512 }        # where cluster c ends, in 512-byte sectors from the start of the drive
+    function stop(why) { out("status", why); exit }
+    BEGIN {
+        ncut = split("512 1024 1536", cut, " ")
+        if (sector(0, s0) < 512) stop("unreadable")
+        start = 0; layout = "none"
+        if (isexfat(s0)) { out("layout", "bare"); out("type", "exFAT"); stop("not-parsed") }
+        if (isfat(s0)) { layout = "bare"; for (i = 0; i < 512; i++) bs[i] = s0[i] }
+        else if (s0[510] == 85 && s0[511] == 170 && s0[450] != 0 && le32(s0, 454) > 0) {
+            layout = "mbr"; start = le32(s0, 454)
+            out("layout", layout); printf "part_type=%02x\n", s0[450]; num("part_start_kib", start / 2)
+            if (sector(start, bs) < 512) stop("unreadable")
+            if (isexfat(bs)) { out("type", "exFAT"); stop("not-parsed") }
+            if (!isfat(bs)) { out("type", "unknown"); stop("no-fat") }
+        }
+        if (layout == "none") { out("layout", "none"); out("type", "unknown"); stop("no-fat") }
+        if (layout == "bare") out("layout", layout)
+        bps = le16(bs, 11); spc = bs[13]; rsvd = le16(bs, 14); nfats = bs[16]; rootent = le16(bs, 17)
+        totsec = le16(bs, 19); if (totsec == 0) totsec = le32(bs, 32)
+        fatsz = le16(bs, 22); if (fatsz == 0) fatsz = le32(bs, 36)
+        rootsec = fl((rootent * 32 + bps - 1) / bps)
+        firstdata = rsvd + nfats * fatsz + rootsec
+        if (fatsz < 1 || totsec <= firstdata) { out("type", "unknown"); stop("no-fat") }
+        nclus = fl((totsec - firstdata) / spc)
+        type = nclus < 4085 ? "FAT12" : (nclus < 65525 ? "FAT16" : "FAT32")
+        per = type == "FAT32" ? 4 : (type == "FAT16" ? 2 : 3)
+        bad = type == "FAT32" ? 268435447 : (type == "FAT16" ? 65527 : 4087)
+        eoc = type == "FAT32" ? 268435448 : (type == "FAT16" ? 65528 : 4088)
+        sp = bps / 512; spc512 = spc * sp; clus = bps * spc
+        data512 = start + firstdata * sp
+        out("type", type); num("cluster_bytes", clus); num("clusters", nclus)
+        # ---- the first FAT, whole (FAT12: two entries in three bytes)
+        want = nclus + 2
+        bytes = type == "FAT12" ? ceil(want * 1.5) : want * per
+        cnt = ceil(bytes / 512); if (cnt > fatsz * sp) cnt = fatsz * sp
+        cmd = rd(start + rsvd * sp, cnt, 1536); c = 0; used = 0; free = 0; nbad = 0; high = 0      # 1536 bytes a line: whole entries of every FAT type
+        fmatch = 1; fat1 = -1
+        if (nfats == 2) cmd2 = rd(start + (rsvd + fatsz) * sp, cnt, 1536)                             # the second FAT, the same sectors, line against line
+        while (c < want && (cmd | getline line) > 0) {
+            if (nfats == 2 && fmatch && ((cmd2 | getline line2) <= 0 || line2 != line)) fmatch = 0
+            k = split(line, a, " ")
+            if (line !~ /[1-9]/) { c += type == "FAT12" ? fl(k / 3) * 2 : fl(k / per); continue }     # a line of free entries only
+            for (o = 1; o + per - 1 <= k && c < want; o += per) {
+                if (type == "FAT12") { nv = 2; v[1] = a[o] + 256 * (a[o + 1] % 16); v[2] = fl(a[o + 1] / 16) + 16 * a[o + 2] }
+                else if (type == "FAT16") { nv = 1; v[1] = a[o] + 256 * a[o + 1] }
+                else { nv = 1; v[1] = a[o] + 256 * a[o + 1] + 65536 * a[o + 2] + 16777216 * (a[o + 3] % 16) }
+                for (j = 1; j <= nv && c < want; j++) {
+                    x = v[j]
+                    if (c == 1) fat1 = x
+                    if (c >= 2 && x != 0) {
+                        if (x == bad) nbad++
+                        else {
+                            used++; nxt[c] = x; if (c > high) high = c
+                            e = endsec(c)
+                            for (i = 1; i <= ncut; i++) if (e > cut[i] * 2048) beyond[i]++
+                        }
+                    }
+                    c++
+                }
+            }
+        }
+        free = nclus - used - nbad                           # every entry that is neither in use nor marked bad is 0
+        close(cmd)
+        if (nfats == 2) close(cmd2)
+        if (c < want) stop("fat-unreadable")
+        num("total_kib", nclus * clus / 1024); num("used_kib", used * clus / 1024); num("free_kib", free * clus / 1024)
+        num("bad_clusters", nbad); num("meta_kib", data512 / 2)
+        num("high_mib", high ? ceil(endsec(high) / 2048) : 0)
+        for (i = 1; i <= ncut; i++) num("move_" cut[i] "_mib", ceil(beyond[i] * clus / 1048576))
+        p = alloc_kib - used * clus / 1024 - data512 / 2; if (alloc_kib == "" || p < 0) p = 0
+        num("punch_kib", p)
+        db = (bs[type == "FAT32" ? 65 : 37] % 2 == 1) ? "yes" : "no"
+        df = "no"; he = "no"
+        if (type == "FAT32") { if (fl(fat1 / 134217728) % 2 == 0) df = "yes"; if (fl(fat1 / 67108864) % 2 == 0) he = "yes" }
+        if (type == "FAT16") { if (fl(fat1 / 32768) % 2 == 0) df = "yes"; if (fl(fat1 / 16384) % 2 == 0) he = "yes" }
+        out("dirty", (db == "yes" || df == "yes") ? "yes" : "no"); out("dirty_boot", db); out("dirty_fat", df); out("fat_hard_error", he)
+        num("fats", nfats); out("fats_match", nfats == 2 ? (fmatch ? "yes" : "no") : "single")
+        # ---- the folders: counts only. A queue of folders; each is read cluster run by cluster run
+        walk = "complete"; files = 0; folders = 0; qn = 0; qi = 0; ndirs = 0; nent = 0
+        flexdir = -1; fx = "no-folder"
+        if (type == "FAT32") { rc = le32(bs, 44); if (rc >= 2 && rc < want) { queue[qn++] = rc; seen[rc] = 1 } else walk = "none" }
+        else queue[qn++] = 0                                 # the fixed root folder of FAT12 / FAT16
+        while (qi < qn && walk != "none") {
+            d = queue[qi++]
+            if (++ndirs > 20000) { walk = "partial"; break }
+            nrun = 0
+            if (d == 0) { nrun = 1; rs[1] = start + (rsvd + nfats * fatsz) * sp; rl[1] = rootsec * sp }
+            else {
+                steps = 0; cc = d
+                while (cc >= 2 && cc < want) {
+                    if (++steps > 65536 || stamp[cc] == ndirs) { walk = "partial"; break }      # too long, or a chain that loops
+                    stamp[cc] = ndirs
+                    so = data512 + (cc - 2) * spc512
+                    if (nrun && rs[nrun] + rl[nrun] == so && rl[nrun] < 2048) rl[nrun] += spc512
+                    else { nrun++; rs[nrun] = so; rl[nrun] = spc512 }
+                    if (!(cc in nxt)) { walk = "partial"; break }
+                    cc = nxt[cc]
+                }
+                if (cc < eoc && !(cc >= 2 && cc < want)) walk = "partial"      # a chain that ends in nothing
+            }
+            done = 0
+            for (r = 1; r <= nrun && !done; r++) {
+                cmd = rd(rs[r], rl[r], 32)
+                while ((cmd | getline line) > 0) {
+                    if (split(line, f, " ") < 32) continue
+                    if (f[1] == 0) { done = 1; break }               # the end of this folder
+                    if (f[1] == 229) continue                        # a deleted entry
+                    at = f[12]
+                    if (at % 64 == 15) continue                      # a long-name entry
+                    if (fl(at / 8) % 2 == 1) continue                # the volume label
+                    if (++nent > 500000) { walk = "partial"; done = 1; break }
+                    first = f[27] + 256 * f[28]; if (type == "FAT32") first += 65536 * (f[21] + 256 * f[22])
+                    if (fl(at / 16) % 2 == 1) {                      # a folder
+                        if (f[1] == 46) continue                     # "." and ".."
+                        folders++
+                        # the folder FLEX in the top folder: "FLEX" and seven spaces, compared, never printed
+                        if (qi == 1 && flexdir < 0 && f[1] == 70 && f[2] == 76 && f[3] == 69 && f[4] == 88 && f[5] == 32 && f[6] == 32 && f[7] == 32 && f[8] == 32 && f[9] == 32 && f[10] == 32 && f[11] == 32) { flexdir = first; fx = "no" }
+                        if (first >= 2 && first < want && !(first in seen)) { seen[first] = 1; queue[qn++] = first }
+                        else if (first != 0) walk = "partial"
+                        continue
+                    }
+                    files++
+                    size = f[29] + 256 * f[30] + 65536 * f[31] + 16777216 * f[32]
+                    # the file flex.img in that folder: "FLEX    IMG"
+                    if (d == flexdir && d >= 2 && fx == "no" && f[1] == 70 && f[2] == 76 && f[3] == 69 && f[4] == 88 && f[5] == 32 && f[6] == 32 && f[7] == 32 && f[8] == 32 && f[9] == 73 && f[10] == 77 && f[11] == 71) {
+                        fx = "yes"; fxsize = size; fxn = 0; fxp = 0; fxok = 0
+                        need = ceil(size / clus); cc = first; prev = -2
+                        while (cc >= 2 && cc < want && fxn <= need) {
+                            fxn++; if (cc != prev + 1) fxp++
+                            prev = cc
+                            if (!(cc in nxt)) { cc = 0; break }
+                            cc = nxt[cc]
+                        }
+                        if (fxn == need && cc >= eoc) fxok = 1
+                    }
+                    if (size == 0 || first < 2 || first >= want) continue
+                    lim = ceil(size / clus) + 1; steps = 0; cc = first; top = 0
+                    while (cc >= 2 && cc < want && steps++ < lim) { if (cc > top) top = cc; if (!(cc in nxt)) { walk = "partial"; break }; cc = nxt[cc] }
+                    e = endsec(top)
+                    for (i = 1; i <= ncut; i++) if (e > cut[i] * 2048) mf[i]++
+                }
+                close(cmd)
+            }
+        }
+        if (qi < qn && walk == "complete") walk = "partial"
+        num("files", files); num("folders", folders); out("walk", walk)
+        for (i = 1; i <= ncut; i++) num("move_" cut[i] "_files", mf[i])
+        out("flex_img", fx)
+        if (fx == "yes") { num("flex_img_bytes", fxsize); num("flex_img_clusters", fxn); num("flex_img_pieces", fxp); out("flex_img_chain", fxok ? "ok" : "broken") }
+        out("status", "ok")
+    }' 2>/dev/null
+}
 SPACE_FLOOR_MIB="${AZ01_FREE_FLOOR_MIB:-144}"
 SPACE_MIN_MIB=48
 SPACE_HEADROOM_MIB=128
@@ -456,9 +679,34 @@ PREV_JOURNAL="${AZ01_PREV_JOURNAL:-$DATA_MP/system/prev-journal}"
 PREV_BYTES="${AZ01_PREV_BYTES:-240000}"
 PREV_BOOT_BYTES="${AZ01_PREV_BOOT_BYTES:-120000}"
 prev_boots=0; prev_app=none; prev_loaded=no; prev_end=none; prev_reason=; prev_last=; prev_ids=; prev_newest=
-prev_guard=not-run; prev_guard_free_mib=unknown
+prev_guard=not-run; prev_guard_free_mib=unknown; prev_reset=no; prev_journal_wiped=no
 # The lines that tell what a start did, looked for in the WHOLE start (first occurrences first).
 PREV_KEY="Got versions|DFU|FW ver|Finish App Load|Requested|reboot|loader|exitCode|Close app requested|usb-guard|refusing|Failed|error"
+# The app's OWN lines, and how a start ends in the words of its start script (/usr/Evil/Scripts/evil).
+# They are looked for in the whole start, not only under evil.service: the end reasons are written
+# by a short-lived `logger`, which the journal does not always file under the unit; and after a
+# Flex reset (footswitches 2+3) the journal files of the running start are deleted, so systemd's
+# own "Starting" / "Started" entries for the app are gone while the app's later lines are there.
+PREV_APP="Finish App Load|Evil start done|Got versions: from json|Close app requested"
+PREV_END="Requested reboot to loader|Requested Power Off|Requested Factory Reset|Requested reboot"
+# prev_scan BOOT: what one start did. Sets pf_entry (systemd logged the app's start), pf_started
+# (that, or the app's own lines are there), pf_wiped (the app's lines without the start entry: the
+# first part of this start's journal is gone), pf_loaded, pf_reset and pf_end (the LAST end reason).
+prev_scan() {
+    pf_entry=no; pf_started=no; pf_wiped=no; pf_loaded=no; pf_reset=no; pf_end=none
+    journalctl -D "$PREV_JOURNAL" -b "$1" -u evil.service -o cat --no-pager 2>/dev/null | grep -v -F "$PREV_NOISE" > "$PROBE_PREV.evil" || true
+    journalctl -D "$PREV_JOURNAL" -b "$1" -o cat --no-pager 2>/dev/null | grep -v -F "$PREV_NOISE" | grep -E "$PREV_APP|$PREV_END" > "$PROBE_PREV.app" || true
+    pf_n=$(grep -c -E "^(Starting|Started) " "$PROBE_PREV.evil" 2>/dev/null)
+    [ "${pf_n:-0}" -gt 0 ] 2>/dev/null && pf_entry=yes
+    [ "$pf_entry" = yes ] && pf_started=yes
+    [ -s "$PROBE_PREV.app" ] && pf_started=yes
+    [ "$pf_started" = yes ] && [ "$pf_entry" = no ] && pf_wiped=yes
+    grep -q -F "Finish App Load" "$PROBE_PREV.app" 2>/dev/null && pf_loaded=yes
+    grep -q -F "Requested Factory Reset" "$PROBE_PREV.app" 2>/dev/null && pf_reset=yes
+    pf_v=$(grep -o -E "$PREV_END" "$PROBE_PREV.app" 2>/dev/null | tail -n 1)
+    [ -n "$pf_v" ] && pf_end="$pf_v"
+    return 0
+}
 : > "$PROBE_PREV.boots" 2>/dev/null || true
 if [ -d "$PREV_JOURNAL" ]; then
     journalctl -D "$PREV_JOURNAL" --list-boots --no-pager > "$PROBE_PREV.boots" 2>/dev/null || true
@@ -471,12 +719,13 @@ if [ -d "$PREV_JOURNAL" ]; then
     prev_newest=$(printf '%s\n' "$prev_ids" | head -n 1)
 fi
 if [ -n "$prev_newest" ]; then
-    # The one-line answer, from the newest start, taken from the WHOLE of that start's lines for
-    # the app's unit (never a tail: the app logs tens of thousands of lines, and "Starting" is
-    # the first of them). The same test as the per-start line below: systemd's own "Starting" /
-    # "Started" for evil.service. Then how the start ended, in runevil's own words, and whether
-    # the app said it had finished loading. The usb guard says why it refused.
-    journalctl -D "$PREV_JOURNAL" -b "$prev_newest" -u evil.service -o cat --no-pager 2>/dev/null | grep -v -F "$PREV_NOISE" > "$PROBE_PREV.evil" || true
+    # The one-line answer, from the newest start, taken from the WHOLE of that start's lines
+    # (never a tail: the app logs tens of thousands of lines, and "Starting" is the first of
+    # them). The same test as the per-start lines below (prev_scan): systemd's own "Starting" /
+    # "Started" for evil.service, or the app's own lines. Then how the start ended, in the words
+    # of the app's start script, and whether the app said it had finished loading. The usb guard
+    # says why it refused.
+    prev_scan "$prev_newest"
     journalctl -D "$PREV_JOURNAL" -b "$prev_newest" -u az01-hybrid-usb-guard.service -o cat --no-pager 2>/dev/null | tail -n 50 > "$PROBE_PREV.guard" || true
     # the usb guard's own verdict in that start: its last line says allowed or refusing, and how
     # many MiB it counted as free
@@ -486,11 +735,8 @@ if [ -n "$prev_newest" ]; then
     v=$(printf '%s\n' "$v" | sed -n -e 's/.*[^0-9]\([0-9][0-9]*\) MiB effective free.*/\1/p' | head -n 1)
     [ -n "$v" ] && prev_guard_free_mib="$v"
     prev_app=never
-    n=$(grep -c -E "^(Starting|Started) " "$PROBE_PREV.evil" 2>/dev/null)
-    [ "${n:-0}" -gt 0 ] 2>/dev/null && prev_app=started
-    grep -q -F "Finish App Load" "$PROBE_PREV.evil" 2>/dev/null && prev_loaded=yes
-    v=$(grep -o -E "Requested reboot to loader|Requested Power Off|Requested reboot" "$PROBE_PREV.evil" 2>/dev/null | tail -n 1)
-    [ -n "$v" ] && prev_end="$v"
+    [ "$pf_started" = yes ] && prev_app=started
+    prev_loaded="$pf_loaded"; prev_end="$pf_end"; prev_reset="$pf_reset"; prev_journal_wiped="$pf_wiped"
     prev_last=$(grep . "$PROBE_PREV.evil" 2>/dev/null | tail -n 2 | cut -c 1-160 | tr '\n' '|' | sed -e 's/|$//' -e 's/|/ | /g')
     if [ "$prev_app" = never ]; then
         v=$(sed -n -e 's/.*only \([0-9][0-9]*\) MiB effective free.*refusing.*/\1/p' "$PROBE_PREV.guard" 2>/dev/null | tail -n 1)
@@ -507,6 +753,8 @@ fi
     echo "result prev_app=$prev_app"
     echo "result prev_loaded=$prev_loaded"
     echo "result prev_end=$prev_end"
+    echo "result prev_reset=$prev_reset"
+    echo "result prev_journal_wiped=$prev_journal_wiped"
     echo "result prev_reason=$prev_reason"
     echo "result prev_guard=$prev_guard"
     echo "result prev_guard_free_mib=$prev_guard_free_mib"
@@ -523,8 +771,10 @@ fi
             echo
             echo "=== previous Flex start, boot $b ==="
             grep -- "$b" "$PROBE_PREV.boots" 2>/dev/null | head -n 1
-            n=$(journalctl -D "$PREV_JOURNAL" -b "$b" -u evil.service -o cat --no-pager 2>/dev/null | grep -c -E "^(Starting|Started) " 2>/dev/null)
-            if [ "${n:-0}" -gt 0 ] 2>/dev/null; then echo "reached the start of evil.service (the app): yes"; else echo "reached the start of evil.service (the app): no"; fi
+            prev_scan "$b"
+            echo "reached the start of evil.service (the app): $pf_started"
+            echo "the app said it finished loading: $pf_loaded; end reason (the last one): $pf_end; factory reset asked for in this start: $pf_reset"
+            [ "$pf_wiped" = yes ] && echo "NOTE: the journal was wiped while this start ran: systemd's start entry for the app is gone, but the app's own later lines are there. A Flex reset (footswitches 2+3) does that; the lines from before it are lost."
             echo "--- key lines: the usb guard in this start (allowed or refused, and the free space it counted) ---"
             v=$(journalctl -D "$PREV_JOURNAL" -b "$b" -u az01-hybrid-usb-guard.service --no-pager --no-hostname 2>/dev/null | grep "az01-hybrid-usb-guard" | tail -n 6)
             if [ -n "$v" ]; then printf '%s\n' "$v"; else echo "(the usb guard logged nothing in this start: it did not run)"; fi
@@ -543,7 +793,7 @@ fi
     echo
 } 2>&1 | head -c "$PREV_BYTES" > "$PROBE_PREV" 2>/dev/null || true
 echo >> "$PROBE_PREV" 2>/dev/null || true
-rm -f "$PROBE_PREV.boots" "$PROBE_PREV.evil" "$PROBE_PREV.guard" 2>/dev/null || true
+rm -f "$PROBE_PREV.boots" "$PROBE_PREV.evil" "$PROBE_PREV.guard" "$PROBE_PREV.app" 2>/dev/null || true
 publish "$PROBE_HEAD" "$PROBE_PREV" "$PROBE_TAIL"
 
 # ---- THEN the data partition: space, and NAMES ONE LEVEL DEEP of four folders. Read-only: df
@@ -565,6 +815,43 @@ publish "$PROBE_HEAD" "$PROBE_PREV" "$PROBE_TAIL"
     echo
 } > "$PROBE_DATA" 2>&1 || true
 publish "$PROBE_HEAD" "$PROBE_PREV" "$PROBE_DATA" "$PROBE_TAIL"
-rm -f "$PROBE_HEAD" "$PROBE_PREV" "$PROBE_DATA" "$PROBE_TAIL" 2>/dev/null || true
+
+# ---- LAST, how full the stock USB drive is (stock_drive_scan, above: read-only, from its FAT).
+# It comes last because a full 2600 MiB drive takes this awk a while, and the report as it stood
+# is already on the disk if systemd ends the unit first. The scan prints key=value lines; only
+# keys with plain numbers or words are let through.
+PROBE_FS="$PROBE_DIR/probe.fs"
+{
+    stock_fs=missing
+    : > "$PROBE_FS.kv" 2>/dev/null || true
+    if [ "$stock_usb_img" = yes ]; then
+        stock_fs=unreadable
+        stock_drive_scan "$DATA_STAGE/Evil/usb.img" "$stock_usb_img_kb" | grep -E "^[a-z_0-9]+=[A-Za-z0-9-]+$" | head -n 40 > "$PROBE_FS.kv" 2>/dev/null || true
+        v=$(sed -n -e 's/^status=//p' "$PROBE_FS.kv" 2>/dev/null | tail -n 1)
+        [ -n "$v" ] && stock_fs="$v"
+    fi
+    echo "=== STOCK USB DRIVE: how full it is, read from its FAT (read-only; counts and sizes, never a name) ==="
+    echo "the file: $DATA_STAGE/Evil/usb.img (the original firmware's own USB drive; never changed): $stock_usb_img, size as a file $stock_usb_img_bytes bytes, $stock_usb_img_kb KiB really on disk"
+    echo "result stock_fs=$stock_fs"
+    [ "$stock_fs" = missing ] && echo "(there is no stock usb.img on this MX5)"
+    [ "$stock_fs" = unreadable ] && echo "(the image could not be read)"
+    [ "$stock_fs" = no-fat ] && echo "(no FAT filesystem was found in it: neither at its start nor in its first partition)"
+    [ "$stock_fs" = not-parsed ] && echo "(it is exFAT, which this test does not parse)"
+    [ "$stock_fs" = fat-unreadable ] && echo "(the FAT table could not be read whole)"
+    grep -v "^status=" "$PROBE_FS.kv" 2>/dev/null | sed -e 's/^/result stock_fs_/'
+    echo "--- what the lines mean ---"
+    echo "layout: mbr = a partition table (the first partition is read), bare = the FAT starts at byte 0. part_type: the partition's type byte (0c = FAT32)."
+    echo "total_kib / used_kib / free_kib: data clusters x cluster size / clusters in use / free clusters, from the FAT itself. meta_kib: everything before the first data cluster."
+    echo "files, folders: counts of directory entries. walk: complete, or partial (a limit or a broken chain: the counts are a lower bound)."
+    echo "high_mib: where the highest used cluster ends, in MiB from the start of the drive: a shrink to that size moves nothing."
+    echo "move_N_mib / move_N_files: used clusters that end beyond N MiB from the start of the drive, and the files that have one there: what a shrink to N MiB would move."
+    echo "punch_kib: KiB really on disk - used_kib - meta_kib: the most that punching holes into every free cluster could free."
+    echo "dirty: yes when the boot sector's dirty bit is set (dirty_boot) or FAT entry 1 lacks its clean-shutdown bit (dirty_fat). fat_hard_error: FAT entry 1 lacks its no-disk-error bit."
+    echo "fats / fats_match: how many copies of the FAT there are, and whether the second is byte for byte the first (single = there is only one)."
+    echo "flex_img: is there a file flex.img in a folder FLEX at the top of the drive (yes, no, no-folder). With yes: its size (flex_img_bytes), the clusters of its chain, in how many unbroken pieces they lie (flex_img_pieces), and whether the chain fits the size (flex_img_chain)."
+    echo
+} > "$PROBE_FS" 2>&1 || true
+publish "$PROBE_HEAD" "$PROBE_PREV" "$PROBE_FS" "$PROBE_DATA" "$PROBE_TAIL"
+rm -f "$PROBE_HEAD" "$PROBE_PREV" "$PROBE_DATA" "$PROBE_TAIL" "$PROBE_FS" "$PROBE_FS.kv" 2>/dev/null || true
 
 exit 0

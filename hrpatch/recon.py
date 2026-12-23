@@ -172,7 +172,11 @@ def is_known_stock_rootfs(sha256: str) -> bool:
 #                                    device's memory and NOTHING after it. Not a fastboot
 #                                    program command: only the libusb transport knows it, and
 #                                    there it runs on a session that can send getvar and
-#                                    download only. No flash, erase, oem or reboot.)
+#                                    download only. No flash, erase, oem or reboot. The USB
+#                                    test sends the one verified `oem <unlock>` BEFORE it, as
+#                                    its own command through this same allow-list: bootloader
+#                                    0.4 answers a download with "permission denied" until it
+#                                    has had the unlock.)
 USB_TEST_VERB = "usb-test-download"
 USB_TEST_BYTES = 448 * 1024 * 1024        # the size of the real firmware image
 
@@ -740,11 +744,15 @@ def _add_usb_details(transcript, label):
 
 
 def usb_test(serial=None, size=USB_TEST_BYTES, require_bootloader="0.4"):
-    """The USB test: the same read-only queries as a flash, then ONLY a download of `size` bytes of
-    made-up test data into the device's memory, in the same chunks and with the same retries as the
-    real thing. It sends no unlock, no flash, no erase and no reboot: the only commands it can
-    issue are `getvar` and `usb-test-download` (see the allow-list), and the transport runs the
-    download on a session that can put nothing but getvar: and download: on the wire.
+    """The USB test: the same read-only queries as a flash, the one verified unlock, then ONLY a
+    download of `size` bytes of made-up test data into the device's memory, in the same chunks and
+    with the same retries as the real thing. The unlock comes FIRST: the MX5's bootloader (0.4)
+    refuses a download with "permission denied" until it has had it, exactly as before a flash.
+    It sends no flash, no erase and no reboot: the only commands it can issue are `getvar`, the
+    one loaded and verified `oem <unlock>` and `usb-test-download` (see the allow-list), and the
+    transport runs the download on a session that can put nothing but getvar: and download: on
+    the wire. The unlock code must have been loaded and verified from the user's own MX5 updater
+    (load_oem_unlock) before this is called; without it nothing at all is sent.
 
     Returns the transcript on success; raises FlashError (with the transcript, nothing_written=True)
     otherwise. Nothing on the device is changed either way; turning it off and on clears the test
@@ -757,6 +765,9 @@ def usb_test(serial=None, size=USB_TEST_BYTES, require_bootloader="0.4"):
         raise fail("the USB test runs over the libusb connection only (HRPATCH_FASTBOOT=libusb).")
     if not have_fastboot():
         raise fail("libusb could not be loaded.")
+    if _loaded_oem_unlock is None:
+        raise fail("no verified unlock code is loaded: the MX5 refuses a download without it. The code is "
+                   "read from the MX5 updater and verified first; nothing was sent to the device.")
     if serial is None:
         ds = devices()
         if len(ds) != 1:
@@ -779,6 +790,11 @@ def usb_test(serial=None, size=USB_TEST_BYTES, require_bootloader="0.4"):
     if maxdl is None or size > maxdl:
         raise fail(f"the device's max-download-size ({maxdl}) does not allow a {size}-byte download. "
                    f"Nothing was sent.")
+    # the unlock FIRST, then the download (the order of a flash). The label is masked; the code
+    # never appears in output. Stop at the first failure: no download after a failed unlock.
+    rc, out = step("oem <unlock>", "oem", _loaded_oem_unlock, timeout=600)
+    if _step_failed(rc, out):
+        raise fail("the unlock step failed, so the test download was not sent. Nothing was written.")
     rc, out = step("usb-test download", USB_TEST_VERB, str(size), timeout=600)
     _add_usb_details(transcript, "usb-test download")
     if rc != 0 or "usb-test:" not in out:

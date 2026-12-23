@@ -231,7 +231,7 @@ def _prev_journal(folder, boots):
 
 
 def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, env=b"default", env_by="sysfs", data=True, bound=True,
-               prev=None, probe_env=None, brev=None, brev_suffix=None, free_mib=None, stock_usb=None, hybrid_usb=None):
+               prev=None, probe_env=None, brev=None, brev_suffix=None, free_mib=None, stock_usb=None, hybrid_usb=None, stock_build=None):
     """Run the real probe script with sh against a made-up /proc, /sys and /dev."""
     proc, sysd, dev, out = (os.path.join(work, n) for n in ("proc", "sys", "dev", "out"))
     shutil.rmtree(work, ignore_errors=True)
@@ -296,6 +296,8 @@ def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, 
     if stock_usb is not None and data:                      # the ORIGINAL firmware's USB drive file: (size as a file, bytes really written)
         with open(os.path.join(stage, "Evil", "usb.img"), "wb") as f:
             f.write(b"\x55" * stock_usb[1]); f.truncate(stock_usb[0])
+    if stock_build is not None and data:                    # the ORIGINAL firmware's USB drive file, made by the caller
+        stock_build(os.path.join(stage, "Evil", "usb.img"))
     if hybrid_usb is not None and data:                     # Flex's own: (size or None for no file, flag there?)
         os.remove(os.path.join(stage, "hybrid", "Evil", "usb.img"))
         if hybrid_usb[0] is not None:
@@ -575,7 +577,7 @@ def test_probe_reports_the_previous_flex_starts_from_the_kept_journal():
         ok(r.returncode == 0 and rep.state == "pass", f"the probe finishes: {r.stderr[-300:]}")
         ok(rep.results["prev_boots"] == "4" and rep.results["prev_app"] == "never", f"four starts, app never started: {rep.results.get('prev_boots')} {rep.results.get('prev_app')}")
         ok(rep.prev_words() == "previous Flex starts: 4 found, app never started: usb guard refused (112 MiB free)", f"the summary line: {rep.prev_words()}")
-        sec = t[t.index("=== previous Flex starts"):t.index("=== DATA PARTITION: space")]
+        sec = t[t.index("=== previous Flex starts"):t.index("=== STOCK USB DRIVE")]
         ok(t.index("=== evil.service journal") < t.index("=== previous Flex starts") < t.index("=== DATA PARTITION: space") < t.index("=== kernel log (FULL"),
            "the section sits after the results and before the data listing and the full kernel log")
         ok(all(b in sec.split("=== previous Flex start, boot")[0] for b in (B1, B2, B3, B4)), "the list of starts has all four")
@@ -700,7 +702,7 @@ def test_probe_reports_the_previous_flex_starts_from_the_kept_journal():
         boots = [(B1, _boot(kernel=long("OLDEST"), evil=[dep])), (B2, _boot(kernel=long("MIDDLE"), evil=[dep])), (B3, _boot(kernel=long("NEWEST"), evil=[dep]))]
         r, disk = _run_probe(os.path.join(work, "h"), prev=boots, probe_env={"AZ01_PREV_BYTES": "40000", "AZ01_PREV_BOOT_BYTES": "20000"})
         rep = D.Report(D.report_bytes(disk)); t = rep.text
-        sec = t[t.index("=== previous Flex starts"):t.index("=== DATA PARTITION: space")]
+        sec = t[t.index("=== previous Flex starts"):t.index("=== STOCK USB DRIVE")]
         ok(len(sec) <= 40000 + 2 and sec.count("NEWEST w") == 150 and sec.count("MIDDLE w") == 150 and 0 < sec.count("OLDEST w") < 150,
            f"cut to the cap, oldest first: {len(sec)} bytes, {sec.count('NEWEST w')}/{sec.count('MIDDLE w')}/{sec.count('OLDEST w')} lines")
         ok(rep.state == "pass" and rep.results["prev_boots"] == "3" and "=== end of Stage 1 probe ===" in t and "=== DATA PARTITION: space" in t,
@@ -727,8 +729,8 @@ def test_previous_flex_starts_line_in_words():
        "previous Flex starts: 2 found, app started, did not finish loading, ended with: Requested reboot", "started, not loaded")
     ok(words(prev_boots="2", prev_app="started", prev_loaded="yes", prev_end="none", prev_last="a | b") ==
        "previous Flex starts: 2 found, app started, finished loading, end reason: none (the start never ended cleanly); last lines: a | b", "no end reason: none, with the last lines")
-    ok("$(reboot)" not in words(prev_boots="2", prev_app="started", prev_loaded="yes", prev_end="$(reboot)", prev_last=""), "an end reason that is not one of runevil's three is not shown")
-    ok(D.PREV_ENDS == ("Requested reboot to loader", "Requested Power Off", "Requested reboot"), "runevil's three end reasons")
+    ok("$(reboot)" not in words(prev_boots="2", prev_app="started", prev_loaded="yes", prev_end="$(reboot)", prev_last=""), "an end reason that is not one of the start script's four is not shown")
+    ok(D.PREV_ENDS == ("Requested reboot to loader", "Requested Power Off", "Requested Factory Reset", "Requested reboot"), "the four end reasons of the app's start script")
     ok(words(prev_boots="1", prev_app="exited", prev_last="a | b") == "previous Flex starts: 1 found, app started then exited: a | b", "exited, with the last lines")
     ok(words(prev_boots="1", prev_app="running", prev_last="") == "previous Flex starts: 1 found, app started and was still running at the last line", "still running")
     class Ui:
@@ -899,6 +901,357 @@ def test_probe_reports_the_space_for_flex_and_the_stock_usb_drive_file():
            "nothing is written, moved or removed under the data partition")
         # the screen's format is reported, for the guard's on-screen message
         ok("fb0 format (" in t and "bits_per_pixel=" in t and "stride=" in t, "the framebuffer's format is in the report")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_previous_start_after_a_flex_reset_that_wiped_the_journal():
+    """A Flex reset (footswitches 2+3) restarts the app in the same start and deletes the journal
+    files. What is left of that start: no "Starting" / "Started" entry of systemd for the app, the
+    app's own later lines, and the end reasons its start script writes with `logger` (which the
+    journal does not always file under evil.service). The summary must still say the app started,
+    finished loading and how it ended, and that the journal was wiped."""
+    if not sys.platform.startswith("linux"):
+        print("     SKIP: the probe is a Linux shell script (it runs on the MX5); it is run on the Linux leg only")
+        return
+    work = tempfile.mkdtemp(prefix="hrtest-reset-")
+    try:
+        starting, started = ("systemd[1]", "Starting evil.service - HeadRush app..."), ("systemd[1]", "Started evil.service - HeadRush app.")
+        def run(name, boots):
+            r, disk = _run_probe(os.path.join(work, name), prev=boots)
+            rep = D.Report(D.report_bytes(disk))
+            ok(r.returncode == 0 and rep.state == "pass", f"{name}: the probe finishes: {r.stderr[-300:]}")
+            return rep
+        # the pattern from the field: the one start in the journal, its first part gone
+        wiped = _boot(evil=[("Evil[900]", "EvilGUI: _checkDFUUpdates() FW ver 1.2.0"), ("Evil[900]", "Finish App Load!"), ("Evil[900]", "some chatter after the reset")], guard=[])
+        wiped["no-unit"] = [("evil[880]", "Requested Factory Reset"), ("evil[880]", "Requested Power Off")]      # logger lines, filed under no unit
+        rep = run("a", [(B1, wiped)]); res = rep.results; t = rep.text
+        ok((res["prev_boots"], res["prev_app"], res["prev_loaded"], res["prev_end"], res["prev_reset"], res["prev_journal_wiped"])
+           == ("1", "started", "yes", "Requested Power Off", "yes", "yes"),
+           f"started, loaded, ended with Power Off, reset seen, journal wiped: {[res.get(k) for k in ('prev_app', 'prev_loaded', 'prev_end', 'prev_reset', 'prev_journal_wiped')]}")
+        ok(rep.prev_words() == "previous Flex starts: 1 found, app started, finished loading, ended with: Requested Power Off; a factory reset was asked for in this start; "
+           "the journal was wiped while it ran, so its first part is missing", f"the summary line: {rep.prev_words()}")
+        sec = t.split(f"=== previous Flex start, boot {B1} ===")[1]
+        ok("reached the start of evil.service (the app): yes" in sec
+           and "the app said it finished loading: yes; end reason (the last one): Requested Power Off; factory reset asked for in this start: yes" in sec
+           and "NOTE: the journal was wiped while this start ran" in sec and "A Flex reset (footswitches 2+3) does that" in sec, "the start's own lines agree, and the report notes the wiped journal")
+        key = sec.split("--- key lines of the whole start")[1].split("--- evil.service and az01-hybrid-usb-guard.service")[0]
+        ok(all(x in key for x in ("Finish App Load!", "Requested Factory Reset", "Requested Power Off")), "the key lines are the ones the summary is made from")
+        ok(res["prev_guard"] == "not-run", "the usb guard's lines went with the wiped part: not-run, not a made-up verdict")
+        # the reset as the last thing in the start: it is the end reason, said once
+        only_reset = _boot(evil=[("Evil[900]", "Finish App Load!")], guard=[])
+        only_reset["no-unit"] = [("evil[880]", "Requested Factory Reset")]
+        rep = run("b", [(B1, only_reset)])
+        ok(rep.results["prev_end"] == "Requested Factory Reset" and rep.results["prev_reset"] == "yes"
+           and rep.prev_words() == "previous Flex starts: 1 found, app started, finished loading, ended with: Requested Factory Reset; "
+           "the journal was wiped while it ran, so its first part is missing", f"Factory Reset as the end reason: {rep.prev_words()}")
+        # an end reason filed under no unit in a start whose journal is whole: found, and no wipe is claimed
+        whole = _boot(evil=[starting, started, ("Evil[400]", "Finish App Load!")])
+        whole["no-unit"] = [("evil[380]", "Requested Power Off")]
+        rep = run("c", [(B1, wiped), (B2, whole)])
+        ok((rep.results["prev_app"], rep.results["prev_end"], rep.results["prev_reset"], rep.results["prev_journal_wiped"]) == ("started", "Requested Power Off", "no", "no")
+           and rep.prev_words() == "previous Flex starts: 2 found, app started, finished loading, ended with: Requested Power Off",
+           f"a whole journal: the end reason from outside the unit, no wipe, no reset: {rep.prev_words()}")
+        ok("NOTE: the journal was wiped" not in rep.text.split(f"=== previous Flex start, boot {B2} ===")[1].split("=== previous Flex start, boot")[0]
+           and "NOTE: the journal was wiped" in rep.text.split(f"=== previous Flex start, boot {B1} ===")[1], "the note is on the wiped start only")
+        # nothing of the app at all: still "never", with its reason, and no wipe is claimed
+        dep = ("systemd[1]", "Dependency failed for evil.service - HeadRush app.")
+        rep = run("d", [(B1, _boot(evil=[dep], guard=[GUARD_REFUSED]))])
+        ok((rep.results["prev_app"], rep.results["prev_end"], rep.results["prev_journal_wiped"], rep.results["prev_reset"]) == ("never", "none", "no", "no")
+           and rep.prev_words() == "previous Flex starts: 1 found, app never started: usb guard refused (112 MiB free)", f"never started stays never started: {rep.prev_words()}")
+        # the app's own lines alone (no end reason): started, did not end cleanly, wiped
+        rep = run("e", [(B1, _boot(evil=[("Evil[900]", "Got versions: from json: 1.2.3 from device: 1.2.0")], guard=[]))])
+        ok((rep.results["prev_app"], rep.results["prev_loaded"], rep.results["prev_end"], rep.results["prev_journal_wiped"]) == ("started", "no", "none", "yes")
+           and rep.prev_words().startswith("previous Flex starts: 1 found, app started, did not finish loading, end reason: none (the start never ended cleanly)")
+           and rep.prev_words().endswith("; the journal was wiped while it ran, so its first part is missing"), f"the app's own lines count as started: {rep.prev_words()}")
+        # the words in the app: only known values are shown
+        def words(**kw):
+            return D.Report(_report(extra="".join(f"result {k}={v}\n" for k, v in kw.items()))).prev_words()
+        ok(words(prev_boots="1", prev_app="started", prev_loaded="yes", prev_end="Requested Factory Reset", prev_reset="yes", prev_journal_wiped="no")
+           == "previous Flex starts: 1 found, app started, finished loading, ended with: Requested Factory Reset", "the reset is not said twice")
+        ok(words(prev_boots="1", prev_app="started", prev_loaded="yes", prev_end="Requested Power Off", prev_reset="maybe", prev_journal_wiped="\x1b[31myes")
+           == "previous Flex starts: 1 found, app started, finished loading, ended with: Requested Power Off", "anything but a plain yes adds nothing")
+        ok("Requested Factory Reset" in D.PREV_ENDS and "Requested Power Off" in D.PREV_ENDS, "both are end reasons the app shows")
+        code = open(os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh"), encoding="utf-8").read()
+        ok('PREV_END="Requested reboot to loader|Requested Power Off|Requested Factory Reset|Requested reboot"' in code and code.count('prev_scan "$') == 2,
+           "one rule for the summary and for each start")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+class _Fat:
+    """A small synthetic FAT16 / FAT32 volume for the stock-drive test, laid out the way the
+    original firmware's create_usb_img makes its own (an MBR with one partition at 1 MiB, FAT32),
+    or bare. Files are only cluster chains and directory entries: no file data is written, so a
+    2600 MiB image stays a sparse file of a few MiB. Every name in it holds the word PRIVATE."""
+    def __init__(self, drive_sectors, *, part_start=2048, bits=32, spc=8):
+        self.start, self.bits, self.spc = part_start, bits, spc
+        self.drive_sectors = drive_sectors
+        self.tot = drive_sectors - part_start
+        self.rsvd, self.nfats = (32, 2) if bits == 32 else (1, 2)
+        self.rootent = 0 if bits == 32 else 512
+        self.rootsec = self.rootent * 32 // 512
+        per = 4 if bits == 32 else 2
+        self.fatsz = -(-(((self.tot - self.rsvd - self.rootsec) // spc + 2) * per) // 512)
+        self.first_data = self.rsvd + self.nfats * self.fatsz + self.rootsec
+        self.nclus = (self.tot - self.first_data) // spc
+        assert (self.nclus >= 65525) == (bits == 32) and self.nclus >= 4085, self.nclus
+        self.fat = {0: 0x0FFFFFF8, 1: 0x0FFFFFFF}
+        self.eoc = 0x0FFFFFFF if bits == 32 else 0xFFFF
+        self.dirs = {}                                       # first cluster (0 = the FAT16 root) -> bytearray
+        self.root = 2 if bits == 32 else 0
+        self.dirs[self.root] = bytearray()
+        if bits == 32:
+            self.fat[2] = self.eoc
+        self.data512 = self.start + self.first_data          # first data sector, from the start of the drive
+        self.state = 0                                       # the boot sector's state byte: bit 0 = dirty
+        self.fat2 = {}                                       # entries that differ in the second FAT only
+    def cluster_at_mib(self, mib):
+        """The cluster that holds the byte `mib` MiB from the start of the DRIVE."""
+        return 2 + (mib * 2048 - self.data512) // self.spc
+    def end_sector(self, c):
+        return self.data512 + (c - 1) * self.spc
+    def chain(self, clusters):
+        for a, b in zip(clusters, clusters[1:] + [None]):
+            assert a not in self.fat, a
+            self.fat[a] = self.eoc if b is None else b
+    def entry(self, parent, name, attr, first=0, size=0):
+        e = bytearray(32); e[0:11] = name.ljust(11)[:11].encode("ascii") if isinstance(name, str) else name
+        e[11] = attr; e[20:22] = ((first >> 16) & 0xFFFF).to_bytes(2, "little"); e[26:28] = (first & 0xFFFF).to_bytes(2, "little")
+        e[28:32] = size.to_bytes(4, "little")
+        self.dirs[parent] += e
+    def file(self, parent, clusters, size=None, name="PRIVATEFILE"):
+        if clusters:
+            self.chain(list(clusters))
+        self.entry(parent, name, 0x20, clusters[0] if clusters else 0, (len(clusters) * self.spc * 512 - 100 if clusters else 0) if size is None else size)
+    def long_name(self, parent):
+        self.entry(parent, b"\x41P\x00R\x00I\x00V\x00A\x00", 0x0F)       # a long-name entry: never a file
+    def folder(self, parent, cluster, name="PRIVATEDIR"):
+        self.chain([cluster])
+        self.entry(parent, name, 0x10, cluster)
+        self.dirs[cluster] = bytearray()
+        self.entry(cluster, ".", 0x10, cluster); self.entry(cluster, "..", 0x10, parent)
+        return cluster
+    def write(self, path):
+        bs = bytearray(512)
+        bs[0:3] = b"\xeb\x58\x90"; bs[3:11] = b"mkfs.fat"; bs[11:13] = (512).to_bytes(2, "little"); bs[13] = self.spc
+        bs[14:16] = self.rsvd.to_bytes(2, "little"); bs[16] = self.nfats; bs[17:19] = self.rootent.to_bytes(2, "little")
+        if self.tot < 65536 and self.bits != 32: bs[19:21] = self.tot.to_bytes(2, "little")
+        else: bs[32:36] = self.tot.to_bytes(4, "little")
+        bs[21] = 0xF8
+        if self.bits == 32:
+            bs[36:40] = self.fatsz.to_bytes(4, "little"); bs[44:48] = (2).to_bytes(4, "little")
+        else:
+            bs[22:24] = self.fatsz.to_bytes(2, "little")
+        bs[65 if self.bits == 32 else 37] = self.state
+        bs[510:512] = b"\x55\xaa"
+        per = 4 if self.bits == 32 else 2
+        fat = bytearray(self.fatsz * 512)
+        for c, v in self.fat.items():
+            fat[c * per:c * per + per] = (v & (0xFFFFFFFF if per == 4 else 0xFFFF)).to_bytes(per, "little")
+        fats = [fat, bytearray(fat)]
+        for c, v in self.fat2.items():
+            fats[1][c * per:c * per + per] = (v & (0xFFFFFFFF if per == 4 else 0xFFFF)).to_bytes(per, "little")
+        with open(path, "wb") as f:
+            f.truncate(self.drive_sectors * 512)
+            if self.start:
+                mbr = bytearray(512); mbr[0:2] = b"\xfa\x31"            # boot code, not a FAT jump
+                mbr[446 + 4] = 0x0C; mbr[446 + 8:446 + 12] = self.start.to_bytes(4, "little"); mbr[446 + 12:446 + 16] = self.tot.to_bytes(4, "little")
+                mbr[510:512] = b"\x55\xaa"
+                f.seek(0); f.write(mbr)
+            f.seek(self.start * 512); f.write(bs)
+            for i in range(self.nfats):
+                f.seek((self.start + self.rsvd + i * self.fatsz) * 512); f.write(fats[i])
+            for c, body in self.dirs.items():
+                if c == 0:
+                    assert len(body) <= self.rootent * 32
+                    f.seek((self.start + self.rsvd + self.nfats * self.fatsz) * 512)
+                else:
+                    assert len(body) <= self.spc * 512
+                    f.seek((self.data512 + (c - 2) * self.spc) * 512)
+                f.write(body)
+
+
+def _stock_like_fat():
+    """2600 MiB, an MBR, FAT32 with 4 KiB clusters at 1 MiB: what create_usb_img of the original
+    firmware makes. 5 files, 2 folders, 11 clusters in use, some of them far into the drive."""
+    v = _Fat(2600 * 2048)
+    at = v.cluster_at_mib
+    v.entry(v.root, "PRIVATELABL", 0x08)                    # the volume label: not a file
+    v.long_name(v.root)
+    v.file(v.root, [3, 4, 5])                               # A: three clusters at the start
+    d1 = v.folder(v.root, 6)
+    v.entry(v.root, b"\xe5RIVATEDEL ", 0x20, 9, 5000)       # a deleted entry: not counted, and its clusters are free
+    v.file(v.root, [])                                      # B: empty
+    v.file(d1, [at(100), at(600), at(1100)])                # C: fragmented, reaching past 512 and past 1024 MiB
+    v.file(d1, [at(1600)])                                  # E: past 1536 MiB
+    d2 = v.folder(d1, at(700))                              # a folder whose own cluster lies past 512 MiB
+    v.file(d2, [at(20)])                                    # F
+    return v
+
+
+def test_probe_reports_how_full_the_stock_usb_drive_is_from_its_fat():
+    """The hardware test reads the ORIGINAL firmware's USB drive file (Evil/usb.img) straight from
+    its FAT, read-only: layout, FAT type, total / used / free, files and folders (counts only),
+    the highest used cluster, what a shrink to 512 / 1024 / 1536 MiB would have to move, what
+    punching holes could free, the dirty marks, whether both FATs match, and whether there is a
+    FLEX/flex.img (its size and in how many pieces it lies). On synthetic images; never a name in
+    the report."""
+    if not sys.platform.startswith("linux"):
+        print("     SKIP: the probe is a Linux shell script (it runs on the MX5); it is run on the Linux leg only")
+        return
+    import hashlib
+    work = tempfile.mkdtemp(prefix="hrtest-fat-")
+    try:
+        def run(name, build):
+            w = os.path.join(work, name)
+            r, disk = _run_probe(w, stock_build=build)
+            rep = D.Report(D.report_bytes(disk))
+            ok(r.returncode == 0 and rep.state == "pass", f"{name}: the probe finishes and the rest of the report is there: {r.stderr[-300:]}")
+            return rep, os.path.join(w, "mnt", "az01-data", "Evil", "usb.img")
+        def fs(rep):
+            return {k[len("stock_fs_"):]: v for k, v in rep.results.items() if k.startswith("stock_fs_")}
+        def digest(path, n=16 * 1048576):
+            st = os.stat(path)
+            return hashlib.sha256(open(path, "rb").read(n)).hexdigest(), st.st_size, st.st_blocks, st.st_mtime_ns
+
+        # ---- 1. as the original firmware makes it: 2600 MiB, MBR, FAT32
+        v = _stock_like_fat()
+        before = {}
+        def build(path):
+            v.write(path); before["d"] = digest(path)
+        rep, img = run("stock", build); res = rep.results; g = fs(rep); t = rep.text
+        ok(res["stock_fs"] == "ok" and (g["layout"], g["part_type"], g["part_start_kib"], g["type"], g["cluster_bytes"]) == ("mbr", "0c", "1024", "FAT32", "4096"),
+           f"a partition table, FAT32 LBA at 1 MiB, 4 KiB clusters: {[g.get(k) for k in ('layout', 'part_type', 'part_start_kib', 'type', 'cluster_bytes')]}")
+        ok(int(g["clusters"]) == v.nclus and int(g["total_kib"]) == v.nclus * 4 and int(g["used_kib"]) == 11 * 4 and int(g["free_kib"]) == (v.nclus - 11) * 4
+           and g["bad_clusters"] == "0", f"total, used and free from the FAT itself: {g.get('total_kib')} {g.get('used_kib')} {g.get('free_kib')}")
+        ok((g["files"], g["folders"], g["walk"]) == ("5", "2", "complete"), f"5 files and 2 folders (label, long-name, deleted, '.' and '..' not counted): {g.get('files')} {g.get('folders')} {g.get('walk')}")
+        high = -(-v.end_sector(v.cluster_at_mib(1600)) // 2048)
+        ok(int(g["high_mib"]) == high == 1601, f"the highest used cluster ends {g.get('high_mib')} MiB into the drive")
+        ok((g["move_512_mib"], g["move_512_files"], g["move_1024_mib"], g["move_1024_files"], g["move_1536_mib"], g["move_1536_files"]) == ("1", "2", "1", "2", "1", "1"),
+           f"what a shrink would move: {[g.get(k) for k in ('move_512_mib', 'move_512_files', 'move_1024_mib', 'move_1024_files', 'move_1536_mib', 'move_1536_files')]}")
+        ok(int(g["meta_kib"]) == v.data512 // 2 and int(g["punch_kib"]) == max(0, int(res["stock_usb_img_kb"]) - 44 - v.data512 // 2),
+           f"punching holes: on disk {res['stock_usb_img_kb']} KiB - used 44 - meta {g.get('meta_kib')}: {g.get('punch_kib')}")
+        ok(res["stock_usb_img_bytes"] == str(2600 * 1048576) and rep.stock_drive_words() == "Stock MX5 drive: 0 MB used of 2600 MB", f"the app's line: {rep.stock_drive_words()}")
+        ok("=== STOCK USB DRIVE: how full it is, read from its FAT (read-only; counts and sizes, never a name) ===" in t and "result stock_fs_type=FAT32\n" in t
+           and t.index("=== previous Flex starts") < t.index("=== STOCK USB DRIVE") < t.index("=== DATA PARTITION: space") < t.index("=== kernel log (FULL")
+           and "--- what the lines mean ---" in t and "high_mib: where the highest used cluster ends" in t, "its own section, with what the lines mean, before the data listing")
+        ok("PRIVATE" not in t.replace("PRIVATEHOSTNAME", "") and "RIVATEDEL" not in t, "no file or folder name is in the report")
+        ok(digest(img) == before["d"], "the image is exactly as it was: same bytes, same size, same allocation, same time")
+        ok((g["dirty"], g["dirty_boot"], g["dirty_fat"], g["fat_hard_error"], g["fats"], g["fats_match"]) == ("no", "no", "no", "no", "2", "yes"),
+           f"a clean drive whose two FATs match: {[g.get(k) for k in ('dirty', 'dirty_boot', 'dirty_fat', 'fat_hard_error', 'fats', 'fats_match')]}")
+        ok(g["flex_img"] == "no-folder" and not [k for k in g if k.startswith("flex_img_")], f"no FLEX folder: {g.get('flex_img')}")
+        ok("dirty: yes when the boot sector's dirty bit is set" in t and "fats / fats_match:" in t and "flex_img: is there a file flex.img in a folder FLEX" in t, "the new lines are explained in the report")
+
+        # ---- 1b. the same drive with FLEX/flex.img on it, in three pieces; mounted (dirty); the FATs differ
+        v = _stock_like_fat()
+        at = v.cluster_at_mib
+        fd = v.folder(v.root, 20, name="FLEX")
+        pieces = list(range(at(200), at(200) + 300)) + list(range(at(900), at(900) + 500)) + list(range(at(40), at(40) + 224))
+        v.file(fd, pieces, size=1024 * 4096 - 5, name="FLEX    IMG")
+        v.file(fd, [30], name="FLEX    IMX")                 # another file beside it
+        v.file(v.root, [31], name="FLEX    IMG")              # a flex.img that is NOT in the folder FLEX
+        v.state = 1
+        v.fat2[at(2000)] = v.eoc                             # one entry, far into the second FAT only
+        rep, img = run("fleximg", v.write); g = fs(rep); t = rep.text
+        ok(rep.results["stock_fs"] == "ok" and (g["flex_img"], g["flex_img_bytes"], g["flex_img_clusters"], g["flex_img_pieces"], g["flex_img_chain"]) == ("yes", str(1024 * 4096 - 5), "1024", "3", "ok"),
+           f"FLEX/flex.img: {[g.get(k) for k in ('flex_img', 'flex_img_bytes', 'flex_img_clusters', 'flex_img_pieces', 'flex_img_chain')]}")
+        ok((g["files"], g["folders"], int(g["used_kib"])) == ("8", "3", (11 + 1 + 1024 + 2) * 4), f"it is counted like any other file: {g.get('files')} files, {g.get('folders')} folders, {g.get('used_kib')} KiB")
+        ok((g["dirty"], g["dirty_boot"], g["dirty_fat"], g["fats_match"]) == ("yes", "yes", "no", "no"), f"dirty in the boot sector, and the FATs differ: {[g.get(k) for k in ('dirty', 'dirty_boot', 'dirty_fat', 'fats_match')]}")
+        ok("FLEX    IMG" not in t and "flex.img in a folder FLEX" in t and "PRIVATE" not in t.replace("PRIVATEHOSTNAME", ""), "still no name from the drive in the report (only the two fixed names in the explanation)")
+        ok(rep.stock_drive_words() == "Stock MX5 drive: 4 MB used of 2600 MB", f"the app's line: {rep.stock_drive_words()}")
+
+        # ---- 1c. a FLEX folder without the file; a flex.img whose chain is too short; FAT entry 1 without its clean bit
+        v = _stock_like_fat()
+        v.folder(v.root, 20, name="FLEX")
+        rep, img = run("flexempty", v.write); g = fs(rep)
+        ok(g["flex_img"] == "no" and "flex_img_bytes" not in g, f"the folder without the file: {g.get('flex_img')}")
+        v = _stock_like_fat()
+        fd = v.folder(v.root, 20, name="FLEX")
+        v.file(fd, list(range(100, 110)), size=20 * 4096, name="FLEX    IMG")
+        v.fat[1] = 0x07FFFFFF                                # clean-shutdown bit (27) cleared
+        rep, img = run("flexshort", v.write); g = fs(rep)
+        ok((g["flex_img"], g["flex_img_clusters"], g["flex_img_pieces"], g["flex_img_chain"]) == ("yes", "10", "1", "broken"), f"a chain shorter than the size: {[g.get(k) for k in ('flex_img_clusters', 'flex_img_pieces', 'flex_img_chain')]}")
+        ok((g["dirty"], g["dirty_boot"], g["dirty_fat"], g["fat_hard_error"], g["fats_match"]) == ("yes", "no", "yes", "no", "yes"), f"dirty by FAT entry 1: {[g.get(k) for k in ('dirty', 'dirty_boot', 'dirty_fat', 'fat_hard_error')]}")
+
+        # ---- 2. a bare FAT16 (no partition table), fully written, with a broken folder
+        v16 = _Fat(40000, part_start=0, bits=16, spc=4)
+        v16.file(v16.root, [2, 3]); v16.file(v16.root, [9000])
+        d = v16.folder(v16.root, 5)
+        v16.file(d, [6, 7, 8], size=3 * 2048)
+        def build16(path):
+            v16.write(path)
+            with open(path, "r+b") as f:                    # every block really on disk, as after fallocate
+                data = f.read(); f.seek(0); f.write(data); f.flush(); os.fsync(f.fileno())
+            before["d16"] = digest(path, 1 << 30)
+        rep, img = run("fat16", build16); res = rep.results; g = fs(rep)
+        ok(res["stock_fs"] == "ok" and (g["layout"], g["type"], g["cluster_bytes"]) == ("bare", "FAT16", "2048") and "part_type" not in g and int(g["clusters"]) == v16.nclus,
+           f"a bare FAT16: {g.get('layout')} {g.get('type')} {g.get('clusters')}")
+        ok((g["files"], g["folders"], g["walk"], int(g["used_kib"])) == ("3", "1", "complete", 7 * 2), f"3 files, 1 folder, 7 clusters: {g.get('files')} {g.get('folders')} {g.get('used_kib')}")
+        ok(int(g["high_mib"]) == -(-v16.end_sector(9000) // 2048) and (g["move_512_mib"], g["move_512_files"]) == ("0", "0"), f"highest used cluster and nothing beyond 512 MiB: {g.get('high_mib')}")
+        alloc = int(res["stock_usb_img_kb"])
+        ok(alloc >= 19000 and int(g["punch_kib"]) == alloc - 14 - v16.data512 // 2 > 18000, f"a fully allocated image: punching holes would free {g.get('punch_kib')} of {alloc} KiB")
+        ok(rep.stock_drive_words() == "Stock MX5 drive: 0 MB used of 19 MB" and digest(img, 1 << 30) == before["d16"], "the app's line, and the image untouched")
+        ok((g["dirty"], g["fats"], g["fats_match"], g["flex_img"]) == ("no", "2", "yes", "no-folder"), f"FAT16: clean, two matching FATs, no FLEX folder: {[g.get(k) for k in ('dirty', 'fats', 'fats_match', 'flex_img')]}")
+
+        # ---- 3. broken chains: counted as far as they go, and said to be partial
+        vb = _Fat(40000, part_start=0, bits=16, spc=4)
+        vb.file(vb.root, [2])
+        vb.entry(vb.root, "PRIVATEDIR", 0x10, 50)           # a folder whose cluster is marked free
+        vb.fat[60] = 61; vb.fat[61] = 60                    # a folder whose chain loops
+        vb.entry(vb.root, "PRIVATELOOP", 0x10, 60)
+        vb.dirs[60] = bytearray(); vb.entry(60, ".", 0x10, 60); vb.entry(60, "PRIVATEFILE", 0x20, 70, 10); vb.fat[70] = vb.eoc
+        rep, img = run("broken", vb.write); g = fs(rep)
+        ok(rep.results["stock_fs"] == "ok" and g["walk"] == "partial" and g["files"] == "2" and g["folders"] == "2", f"broken chains: {g.get('walk')}, {g.get('files')} files, {g.get('folders')} folders")
+
+        # ---- 4. what is not a FAT: said, and the probe carries on
+        def raw(data, size=4 * 1048576):
+            def build(path):
+                with open(path, "wb") as f:
+                    f.write(data); f.truncate(size)
+            return build
+        exfat = bytearray(512); exfat[0:3] = b"\xeb\x76\x90"; exfat[3:11] = b"EXFAT   "; exfat[510:512] = b"\x55\xaa"
+        mbr_exfat = bytearray(1048576 + 512); mbr_exfat[450] = 0x07; mbr_exfat[454:458] = (2048).to_bytes(4, "little"); mbr_exfat[510:512] = b"\x55\xaa"; mbr_exfat[1048576:] = exfat
+        mbr_ext4 = bytearray(512); mbr_ext4[450] = 0x83; mbr_ext4[454:458] = (2048).to_bytes(4, "little"); mbr_ext4[510:512] = b"\x55\xaa"
+        short_fat = bytearray(open(os.path.join(work, "fat16", "mnt", "az01-data", "Evil", "usb.img"), "rb").read(512 * 20))
+        for name, build, state, words in (
+                ("zeros", raw(b""), "no-fat", "Stock MX5 drive: not measured (no FAT filesystem was found in it)"),
+                ("noise", raw(bytes(range(256)) * 4096), "no-fat", "Stock MX5 drive: not measured (no FAT filesystem was found in it)"),
+                ("exfat", raw(bytes(exfat)), "not-parsed", "Stock MX5 drive: not measured (it is exFAT, which the test does not read)"),
+                ("mbr-exfat", raw(bytes(mbr_exfat)), "not-parsed", "Stock MX5 drive: not measured (it is exFAT, which the test does not read)"),
+                ("mbr-ext4", raw(bytes(mbr_ext4)), "no-fat", "Stock MX5 drive: not measured (no FAT filesystem was found in it)"),
+                ("cut-short", raw(bytes(short_fat), size=512 * 20), "fat-unreadable", "Stock MX5 drive: not measured (its FAT could not be read whole)"),
+                ("empty", raw(b"", size=0), "unreadable", "Stock MX5 drive: not measured (it could not be read)")):
+            rep, img = run(name, build)
+            ok(rep.results["stock_fs"] == state and rep.stock_drive_words() == words and rep.all_ok(), f"{name}: {rep.results.get('stock_fs')}; {rep.stock_drive_words()}")
+            ok("files" not in fs(rep) and "used_kib" not in fs(rep), f"{name}: no made-up numbers")
+        r, disk = _run_probe(os.path.join(work, "missing"))
+        rep = D.Report(D.report_bytes(disk))
+        ok(rep.results["stock_fs"] == "missing" and rep.results["stock_usb_img"] == "no" and rep.stock_drive_words() == "Stock MX5 drive: none on this MX5"
+           and "(there is no stock usb.img on this MX5)" in rep.text and rep.all_ok(), "no stock image: said, and the test carries on")
+
+        # ---- 5. read-only by construction: the image is only ever a dd input; nothing mounts, checks or writes it
+        code = open(os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh"), encoding="utf-8").read()
+        scan = code[code.index("stock_drive_scan() {"):code.index("SPACE_FLOOR_MIB=")]
+        ok(scan.count("AZ01_FATIMG") == 2 and 'dd if=\\"$AZ01_FATIMG\\" bs=512 skip=' in scan and "of=" not in scan and "LC_ALL=C awk" in scan,
+           "the scan opens the image in one place only: dd if=, for reading")
+        live = "\n".join(l for l in code.splitlines() if not l.lstrip().startswith("#"))
+        ok(not re.search(r"\b(mount|losetup|fsck[.\w]*|dosfsck|mkfs[.\w]*|fallocate|truncate)\b[^\n]*usb\.img", live) and not re.search(r"(>|of=)\s*\"?[^\n\"]*usb\.img", live),
+           "no mount, no fsck, no write of any usb.img anywhere in the hardware test")
+
+        # ---- 6. the app's line, from a report's numbers alone
+        def words(**kw):
+            return D.Report(_report(extra="".join(f"result {k}={v}\n" for k, v in kw.items()))).stock_drive_words()
+        ok(words(stock_fs="ok", stock_fs_used_kib=421888, stock_fs_total_kib=2657280, stock_usb_img_bytes=2726297600) == "Stock MX5 drive: 412 MB used of 2600 MB", "JP's line")
+        ok(words(stock_fs="ok", stock_fs_used_kib=421888, stock_fs_total_kib=2657280) == "Stock MX5 drive: 412 MB used of 2595 MB", "without the file's size: the filesystem's own")
+        ok(words(stock_fs="ok", stock_fs_used_kib="12x", stock_fs_total_kib=5) == "Stock MX5 drive: not measured (it could not be read)"
+           and words(stock_fs="\x1b[31mok") == "Stock MX5 drive: not measured (it could not be read)", "numbers that are none, or a state that is none: nothing is made up")
+        ok(D.Report(_report()).stock_drive_words() is None, "an older report: no line")
+        with _Flow() as f:
+            rc, ev, text = f.run(["TEST", D.SAVE_WORD, D.RESTORE_WORD, "FLASH"],
+                                 report=_report(extra="result stock_fs=ok\nresult stock_fs_used_kib=421888\nresult stock_fs_total_kib=2657280\nresult stock_usb_img_bytes=2726297600\n"))
+            ok(rc == 0 and "Stock MX5 drive: 412 MB used of 2600 MB" in text and text.index("Space for Flex Prime:") < text.index("Stock MX5 drive:"), "the line is in the app's report view, after the space line")
+            ok("  Stock MX5 drive: 412 MB used of 2600 MB" in open(f.saved_reports()[0], encoding="utf-8").read(), "and in the saved report")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

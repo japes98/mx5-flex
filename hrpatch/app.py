@@ -1167,12 +1167,16 @@ USB_TEST_INTRO = """This checks the USB connection between this computer and you
 It sends 448 MB of test data to the MX5 the same way an install sends the
 firmware, and reports how it went. It builds nothing and writes nothing:
 the test data only goes into the MX5's memory and is gone when you turn
-the MX5 off. Use it to try a different USB port or cable in about a minute."""
+the MX5 off. Use it to try a different USB port or cable in about a minute.
+
+You'll need the MX5 2.7 updater: the MX5 only accepts data after its
+unlock code, which is read from your own updater, as for an install."""
 
 
 def usb_test(args):
-    """`usb-test`: the read-only queries, then a download of test data only. See recon.usb_test:
-    no unlock, no flash, no erase, no reboot can be sent from here."""
+    """`usb-test`: the read-only queries, the one verified unlock, then a download of test data
+    only. See recon.usb_test: no flash, no erase, no reboot can be sent from here. The unlock code
+    comes from the user's own MX5 updater, read and verified as for an install."""
     ui, logger = _start("usb-test", args)
     from . import recon as R, fastboot_usb, hostos
     try:
@@ -1181,12 +1185,18 @@ def usb_test(args):
             raise AppError("the USB test only works over the libusb connection.",
                            next_steps="Run it as: HRPATCH_FASTBOOT=libusb ./mx5-flex usb-test")
         _intro(ui, "USB test", USB_TEST_INTRO)
+        ui.say(ui.bold("1 of 2 - Your MX5 updater"))
         _ensure_tools(ui)
+        mx5, _ = _get_installer(ui, "mx5", ui.t("  Drag in the MX5 2.7 updater and press Enter: ",
+                                              "  Drag in the MX5 2.7 updater, or choose it: "))
+        ui.say("")
+        ui.say(ui.bold("2 of 2 - USB test"))
         ui.say("  1. Unplug USB and turn the MX5 off.")
         ui.say("  2. Hold footswitches 1 and 2 while you turn it back on, until you")
         ui.say("     see the update screen.")
         ui.say("  3. Plug USB into " + _usb_port_words() + ".")
         _wait_for_mx5(ui)
+        _load_unlock(ui, mx5)             # before anything is sent: the MX5 refuses a download without it
 
         state = {"pct": -1, "shown": -1, "try": 1}
         def progress(sent, size, attempt):
@@ -1233,7 +1243,7 @@ def usb_test(args):
             raise AppError(
                 "the USB test failed: " + said, device_written=False,
                 next_steps=("Nothing was written to your MX5. It will start as before.\n  "
-                            "The MX5 itself refused the download. Send us this message and the details file."
+                            "The MX5 itself refused this step. Send us this message and the details file."
                             if refused else
                             _usb_failed_next(ui, "Then run the USB test again. If the MX5 is not found, turn it "
                                                  "off and on into update mode again.")))
