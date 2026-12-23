@@ -139,6 +139,9 @@ def run_install(cmd, bdir, env, paths, on_reuse, t0, flow="install"):
                 ans = "yes"                      # "Did HeadRush's updater finish ...?"
             elif ev["kind"] == "word" and "skip" in ev["accept"]:
                 ans = "skip"
+            elif ev["kind"] == "word" and any(a.startswith("Skip") for a in ev["accept"]):
+                # the storage step: "Skip, install Alongside", then "Skip without a backup"
+                ans = next(a for a in ev["accept"] if a.startswith("Skip"))
             elif ev["kind"] == "word" and "rebuild" in ev["accept"]:
                 ans = on_reuse
             else:
