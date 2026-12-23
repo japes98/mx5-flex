@@ -2436,8 +2436,6 @@ def test_usb_image_size_and_guard_verdict_by_free_space():
     draws a message into the framebuffer; the picture is decoded again here."""
     import re, subprocess
     from hrpatch import stage1
-    if sys.platform.startswith("win"):
-        print("SKIP usb_image_size_and_guard_verdict: shell scripts that run on the MX5"); return
     assert (stage1.USB_CAP_MIB, stage1.USB_HEADROOM_MIB, stage1.USB_MIN_MIB, stage1.USB_RESERVE_MIB, stage1.FREE_FLOOR_MIB) == (256, 128, 48, 96, 144)
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     guard = os.path.join(root, "hrpatch", "assets", "az01-hybrid-usb-guard.sh")
@@ -4762,6 +4760,8 @@ WINDOWS_SKIPS = {
     "test_az01_backup_data_unmounted":                _PEDAL_SH,
     "test_stage0b_probe_cannot_block_disk":           _PEDAL_SH,
     "test_overlay_freshener_keeps_the_journal_across_an_image_change": _PEDAL_SH,
+    "test_gadget_names_for_the_hardware_test":        _PEDAL_SH,
+    "test_usb_image_size_and_guard_verdict_by_free_space": _PEDAL_SH,
     "test_sounds_backup_failed_copy":             _POSIX_MODE,
     "test_sounds_backup_unreadable_folder_retry": _POSIX_MODE,
 }
