@@ -21,7 +21,10 @@ Run Flex Prime firmware on your HeadRush MX5.
 > license terms may not allow it either. Whether to do it is your decision, and you're
 > responsible for any damage or lost data. There is no warranty of any kind.
 >
-> **It has been installed on exactly one MX5.** If something about yours is different,
+> **It has been fully tested on one MX5.** On other MX5s, versions up to v7.8.1 and the
+> app's test builds up to test16 stayed on the MX5 logo after installing, because they asked
+> for more free internal storage than those MX5s have. That is fixed now, but not yet
+> confirmed on such an MX5. If something about yours is different,
 > the tool is designed to stop rather than guess. It can also put the original MX5 2.7
 > firmware back. That has worked every time on the MX5 we tested, but it's not
 > guaranteed.
@@ -271,7 +274,9 @@ revised az01b, read the way the MX5's own boot script reads it). On a Mac you ma
 a few "disk not readable" pop-ups — click **Ignore**. Afterwards it offers to install
 Flex Prime (if every part passed) or to restore the original, and `save` writes the
 report and the log to one file you can share (your user name and any serial numbers
-are removed).
+are removed). The report also says how much internal storage is free and how big Flex
+Prime's USB drive will be, and it includes the log of your earlier Flex Prime starts,
+so a start that hung can be seen afterwards.
 
 The report arrives on a small read-only USB disk named `MX5REPORT`, which your
 computer opens by itself, so no password is needed. If no report comes back within
@@ -289,6 +294,14 @@ Prime 5.2.0 versions, the bootloader profile, the power source and the partition
 size, and **stops with a clear reason if your unit differs**. A mismatch means
 *untested*, not *go ahead anyway*. [docs/PORTABILITY.md](docs/PORTABILITY.md) lists
 every per-unit assumption.
+
+**Free internal storage differs a lot between MX5s.** The original firmware keeps its
+USB drive in a 2.6 GB file on the 3 GB internal storage. On many MX5s that whole file
+is reserved, which leaves about 270 MB free; on others (an older factory image, for
+example) much more. Flex Prime gets its own USB drive in what is left, never touching
+the original one: up to 256 MB, smaller when space is tight (at least 48 MB). Only
+below 144 MB free does Flex Prime not start, and then the MX5 says so on its screen.
+The hardware test shows the numbers for your MX5 before you install.
 
 ## Advanced
 

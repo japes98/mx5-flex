@@ -20,7 +20,8 @@ HeadRush MX5, and you can go back to the original firmware at any time.
 4. [Install Flex Prime](#4-install-flex-prime)
 5. [After the install](#5-after-the-install)
 6. [Going back to the original firmware](#6-going-back-to-the-original-firmware)
-7. [If something goes wrong](#7-if-something-goes-wrong)
+7. [The hardware test](#7-the-hardware-test)
+8. [If something goes wrong](#8-if-something-goes-wrong)
 
 ---
 
@@ -32,6 +33,8 @@ HeadRush MX5, and you can go back to the original firmware at any time.
 - The MX5's **power supply** and a **USB cable**.
 - A **Mac** (Apple Silicon or Intel) or a **Windows PC** (64-bit), with about **7 GB of free
   disk space**. The app needs it for a short time while it builds the firmware.
+- Plug the MX5 **straight into the computer**, not into a hub or dock. On a laptop, turn off
+  **Low Power Mode** (Mac) or **battery saver** (Windows): the install is much slower with it on.
 - About **15 minutes on a Mac**. On Windows, allow **30 to 60 minutes**: building the firmware
   is much slower there (see step 3).
 
@@ -200,10 +203,18 @@ interrupt it.
 
 <img src="images/app-07-finished.png" alt="Finished" width="700">
 
-When it says **Finished!**, click **Finish**. Your MX5 restarts into Flex Prime.
+When it says **Finished!**, click **Finish**. Your MX5 restarts into Flex Prime. The first start
+takes longer than later ones (a minute or two on the MX5 logo), because Flex Prime sets up its
+own USB drive and copies its factory presets and impulse responses onto it.
 
 ## 5. After the install
 
+- **Flex Prime's USB drive may be smaller than 256 MB.** HeadRush's original firmware reserves
+  about 2.6 GB of the MX5's 3 GB internal storage for its own USB drive, and MX5-flex never
+  touches that (the original firmware needs it again after a Revert). Flex Prime gets what is
+  left: a USB drive of up to 256 MB, smaller on an MX5 with little free storage. That's still
+  room for plenty of NAM models and impulse responses. The hardware test tells you the size
+  in advance (see [The hardware test](#7-the-hardware-test)).
 - If the MX5 asks about **loading your last saved state**, either answer is fine.
 - To add **NAM models, songs, drum kits and impulse responses**, see
   [Adding your own sounds](../README.md#adding-your-own-sounds).
@@ -227,7 +238,42 @@ be just as you left them. If anything is missing, copy it back from your backup 
 
 To install Flex Prime again later, click **Upgrade**.
 
-## 7. If something goes wrong
+## 7. The hardware test
+
+The hardware test checks your MX5 without installing Flex Prime for good. Use it if Flex Prime
+didn't start on your MX5, or if you'd like to check your MX5 first. It takes about 10 minutes.
+
+Open MX5-flex and click **Install the hardware test** (the link below the two buttons). Put the
+MX5 in update mode as for an install, and confirm with the word **TEST**.
+
+> Install Hardware Test: this temporarily replaces your MX5's firmware with a test system.
+> For about 10 minutes your MX5 can't be used as a pedal and stays on its loading screen;
+> that's expected. When the test finishes, you choose: go back to the original firmware
+> (about a minute), or install Flex Prime if every part passed. Your rigs, presets and
+> settings are not changed.
+
+The test system checks the screen, graphics, sound and controls, the free internal storage,
+and reads the log of your earlier Flex Prime starts.
+
+When the report is in, the app shows the results, including a line such as
+**Space for Flex Prime: OK (USB drive 152 MB…)**. Then you choose:
+
+- **Install Flex Prime** (only offered when every part passed),
+- **go back to the original firmware** (about a minute), or
+- **Save report to share**: one file with the report and the app's log, with your user name and
+  any serial numbers removed. Attach it if you [open an issue](https://github.com/japes98/mx5-flex/issues).
+
+**What you may see during the test:**
+
+| What you see | What to do |
+|---|---|
+| Mac: **"Allow accessory to connect?"** | Click **Allow**. Without it, the Mac can't see the report. |
+| Mac: **"The disk you attached was not readable"** | Click **Ignore**. |
+| Windows: **"Do you want to allow this app to make changes to your device?"** | Click **Yes**. The app only reads the report. |
+| Windows: **"You need to format the disk"**, or extra drives appearing | Click **Cancel** and ignore them. **Never format.** |
+| **"No report came back"**, but a drive named **MX5REPORT** appeared | Copy **REPORT.TXT** from that drive and attach it to an issue. |
+
+## 8. If something goes wrong
 
 **Everything you need to know is on the screen.** Every message also saves a log; click
 **Show log file** to find it, and attach it if you [open an issue](https://github.com/japes98/mx5-flex/issues).
@@ -238,7 +284,8 @@ To install Flex Prime again later, click **Upgrade**.
 | "I couldn't find that installer" | Drag the file in again, or use **Choose file…**. |
 | "Waiting for your MX5 …" doesn't find it | Check the MX5 shows the **update screen** (footswitches 1 and 2 at power-on), try another USB cable or port, and plug straight into the computer rather than a hub. |
 | "Did HeadRush's updater finish, and did your MX5 start normally afterwards?" and it didn't | Get your MX5 working with HeadRush's own MX5 2.7 Firmware Updater first. |
-| After an install the MX5 stays on the MX5 logo | Put it in update mode (footswitches 1 and 2 at power-on) and run **Install Hardware Test** (`./mx5-flex diagnose` in a terminal). Install Hardware Test: this temporarily replaces your MX5's firmware with a test system. For about 10 minutes your MX5 can't be used as a pedal and stays on its loading screen; that's expected. When the test finishes, you choose: go back to the original firmware (about a minute), or install Flex Prime if every part passed. Your rigs, presets and settings are not changed. You confirm with the word TEST. Save the report and attach it to an issue. |
+| After an install the MX5 stays on the MX5 logo for more than 5 minutes | Older versions of MX5-flex did this on MX5s with little free internal storage; the current one fixes it. If you used an older version, simply **Upgrade** again with the current one. If it still happens, put the MX5 in update mode and run [the hardware test](#7-the-hardware-test), then save the report and attach it to an issue. |
+| The MX5 shows **"Not enough free internal storage for Flex Prime"** | There is too little room even for a small Flex Prime USB drive. Run [the hardware test](#7-the-hardware-test) and attach the report to an issue, or **Revert** to the original firmware. |
 | A message about the USB connection (libusb) or a part of the app | Download the app again and reinstall it. If it happens again, open an issue with the message. |
 | The install stopped partway (power cut, cable pulled) | The MX5's startup chip is never written, so update mode still works. Put it in update mode and run **Upgrade** or **Revert** again. |
 
