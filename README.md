@@ -21,13 +21,8 @@ Run Flex Prime firmware on your HeadRush MX5.
 > license terms may not allow it either. Whether to do it is your decision, and you're
 > responsible for any damage or lost data. There is no warranty of any kind.
 >
-> **It has been fully tested on one MX5.** On other MX5s, versions up to v7.8.1 and the
-> app's test builds up to test16 stayed on the MX5 logo after installing, because they asked
-> for more free internal storage than those MX5s have. That is fixed now, but not yet
-> confirmed on such an MX5. If something about yours is different,
-> the tool is designed to stop rather than guess. It can also put the original MX5 2.7
-> firmware back. That has worked every time on the MX5 we tested, but it's not
-> guaranteed.
+> **Tested on one MX5.** It's designed to be as safe and reversible as possible, and it can
+> put the original MX5 2.7 firmware back, but neither is guaranteed.
 >
 > **Please don't ask HeadRush for help with this firmware.** Put the original firmware
 > back first, or [open an issue here](https://github.com/japes98/mx5-flex/issues).
