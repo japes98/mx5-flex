@@ -1,6 +1,6 @@
 # Installing MX5-flex, step by step
 
-This guide uses the **MX5-flex app** for Mac and Windows. It runs Flex Prime 5.2.0 on your
+This guide uses the **MX5-flex app** for Mac and Windows. It runs Flex Prime 5.2 (5.2.0) on your
 HeadRush MX5, and you can go back to the original firmware at any time.
 
 > **Unofficial, and at your own risk.** MX5-flex is not made or supported by HeadRush or
@@ -108,7 +108,7 @@ HeadRush's own updaters, which you download from HeadRush.
 
    | Updater | Mac version | Windows version |
    |---|---|---|
-   | **Flex Prime 5.2.0** | `HeadRush Flex Prime 5.2.0 Firmware Updater - Mac.zip` | `HeadRush Flex Prime 5.2.0 Firmware Updater - Win.exe` (or `.exe.zip`) |
+   | **Flex Prime 5.2** (the file says 5.2.0) | `HeadRush Flex Prime 5.2.0 Firmware Updater - Mac.zip` | `HeadRush Flex Prime 5.2.0 Firmware Updater - Win.exe` (or `.exe.zip`) |
    | **MX5 2.7** | `HeadRush MX5 2.7 Firmware Updater - Mac.zip` | `HeadRush MX5 2.7 Firmware Updater - Win.exe.zip` (or `.exe`) |
 
    Those are the exact file names. Other versions won't work: the app checks each file and says
@@ -140,24 +140,55 @@ HeadRush's updater first, then come back.
 
 Drag in one of the two updaters, or click **Choose file…** and pick it. Then do the same for the
 other one. Either order works. The app checks each one and shows its version:
-**MX5 2.7 – OK** and **Flex Prime 5.2.0 – OK**.
+**MX5 2.7 – OK** and **Flex Prime 5.2.0 – OK** (HeadRush's page lists this one as "5.2").
 
 <img src="images/app-03-updaters.png" alt="Both updaters checked" width="700">
 
 If it says the file isn't a HeadRush updater, or the wrong version, check that you downloaded
 the two named above.
 
-### Step 2 of 4: back up your sounds (recommended)
+### Step 2 of 4: storage and backup
 
-The install keeps your rigs, presets and other files. Still, we recommend a copy first.
+Flex Prime keeps its own files (NAM captures, IRs, songs) in a drive of its own. This step
+decides where that drive lives, and backs up your MX5's files first. Neither place changes your
+MX5's own files.
 
-- Click **Backup** and follow the steps: open **USB Transfer** on the MX5, and the app copies
-  everything on the HeadRush drive to a folder on your computer. Then eject the drive, tap
-  **Sync** on the MX5, and click **synced**. On the start screen you can choose where the backup
-  goes.
-- Or click **Skip** if you already have a copy.
+| Place | What it is | Size |
+|---|---|---|
+| **Alongside** | Next to the MX5's own drive, on the internal storage. The MX5 makes it at Flex Prime's first start. Nothing to do now. | 48 to 256 MB, whatever is free there. The computer can't see that space; the [hardware test](#7-the-hardware-test) tells you exactly, and the app remembers its answer. |
+| **Inside** | One hidden file, `FLEX/FLEX.IMG`, in the empty space of the MX5's own drive. The app makes it now, over the MX5's USB Transfer. | You choose: up to what is empty in the MX5's own drive, less 200 MB that always stays free for the MX5. On older MX5s the drive's space is only partly reserved and Inside uses real free space on the MX5's internal storage: the app then offers less, so that 600 MB stay free there. The hardware test says which case your MX5 is and gives the app the exact number; without one the app assumes the older case. |
 
-<img src="images/app-04-backup.png" alt="Back up now, or skip?" width="700">
+1. Start the MX5 normally (the original firmware), connect USB and open **USB Transfer**.
+2. Click **Continue**. The app finds the MX5's drive by itself and shows how full it is and what
+   Flex Prime would get in each place, with a recommendation: Alongside when it is known to give
+   256 MB, otherwise Inside.
+   - **Skip, install Alongside** leaves this step out. It also skips the backup, and says so.
+3. **Back up (recommended)**: the app copies your MX5's files to a folder on your computer and
+   checks the number of files, the sizes and every checksum. On a Mac and on Linux it reads the
+   drive from a read-only mount. Windows can't do that without administrator rights, so there
+   the app only reads.
+4. Choose the place. For **Inside**, choose the size (the suggested one is first). The app writes
+   the file and shows the time left; the first seconds show how fast your connection is.
+5. The app **ejects the drive itself** and says when that is done. **Wait for that** before you
+   touch the MX5 or the cable. Then tap **Sync** on the MX5, wait until it finishes, click
+   **synced**, and turn the MX5 off.
+
+**If the cable is pulled before the eject has finished**, the MX5's drive is left marked "not
+closed properly" and the Flex drive file may be incomplete. Flex Prime never uses a Flex drive
+it can't fully trust: at its start it says why on the MX5's screen and uses a drive Alongside
+instead. To fix it, tap Sync (the original firmware then checks its drive) and do this step
+again before you install. If Flex Prime is already installed: Revert, then Upgrade again.
+
+**What the computer leaves on the MX5's drive.** Apart from the hidden `FLEX` folder: on a Mac
+and on Linux, nothing (the app removes the hidden folders macOS adds to every drive it opens).
+On Windows the hidden folder `System Volume Information` may stay; Windows does not let an app
+remove it, and the MX5 ignores it.
+
+**Changing the place on a later install.** Nothing is moved for you, and the old drive stays
+where it is with its files. From Inside to Alongside, the app renames the file to
+`FLEX/FLEX.OLD` so Flex Prime stops using it; you can switch back later. To take your files
+across: in Flex Prime, connect USB and copy them to your computer before you switch, and copy
+them back after the install.
 
 ### Step 3 of 4: building your firmware
 
@@ -235,6 +266,11 @@ Open MX5-flex and click **Revert**. You only need the **MX5 2.7 Firmware Updater
 The MX5 restarts with the original HeadRush firmware. Your rigs, presets and saved content should
 be just as you left them. If anything is missing, copy it back from your backup with USB Transfer
 (see [Putting your backup back](../README.md#putting-your-backup-back)).
+
+If Flex Prime's drive was **Inside** the MX5's own drive, the hidden `FLEX` folder is still
+there and still takes its space. At the end of a Revert the app offers to look for it: start
+the MX5, open USB Transfer, and choose **Keep it** (for a later install) or **Delete the FLEX
+folder**. The app ejects the drive afterwards; then tap **Sync**.
 
 To install Flex Prime again later, click **Upgrade**.
 

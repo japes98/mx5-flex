@@ -30,8 +30,19 @@ from . import hostos
 KNOWN_GOOD = {
     "live": {
         "size": 469762048,                         # 448 MiB
-        "entries": 7952,                           # 7951 + /boot/rk3288-az01b.dtbo
-        "tree_sha256": "844b473b5fe4512595e3ff0b7c2d48d64b02568d82e524a32e737fa8d82f98a2",
+        # 7952 + the five entries of "Inside the MX5 drive": the map builder
+        # (az01-hybrid-inside.sh), its screen message (az01-hybrid-screen.sh), the direct-I/O
+        # helper (az01-loop-dio), the unit that runs the builder before the app, and the drop-in
+        # that makes the app's unit wait for it. The tree also changes by one line in Flex's own
+        # create_usb_img (it asks the builder first). The hardlinks are untouched.
+        # The tree last changed with the builder itself (the Alongside drive is put back after a
+        # failed format and before create_usb_img can meet a dangling link; the data partition's
+        # free space and the scan time are logged): same entries, same size, same hardlinks.
+        # Measured on a Linux build from the official updaters (twice, the same). When this was
+        # written no macOS or Windows build had made it yet (CI's compare job does that on the
+        # next run) and it had not run on an MX5.
+        "entries": 7957,
+        "tree_sha256": "a0b80bafb738f75c6715cb355761c750f73b7c159565d9c6b52a5bea1c0d0bc4",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
     # The TEST image of "Install Hardware Test" (stage1-diag-rootfs): the same base with the Flex
@@ -39,8 +50,15 @@ KNOWN_GOOD = {
     # compared in CI exactly like the firmware.
     "diag": {
         "size": 469762048,                         # 448 MiB
-        "entries": 7957,
-        "tree_sha256": "63948f9255ecd66237bb4ce92389b35f9b61719ae843c11136417607536dedce",
+        # 7957 + three: the same map builder, screen message and helper (no unit: the test image
+        # never builds a writable map; its probe runs the builder's read-only `check`). The tree
+        # also changes by the probe's new section and the same one line in create_usb_img.
+        # Last changed with the builder (as above) and the probe's stock_usb_img_reserved line,
+        # and then by the probe alone: its three read-only dual boot questions (kexec looked at,
+        # the footswitch question, the system slot's room). The firmware image above did not
+        # change with those.
+        "entries": 7960,
+        "tree_sha256": "3859095f638fa4fe04984963244dda3e95892498b30bddb3d33eaa4f82535bf0",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
 }
@@ -75,20 +93,20 @@ KNOWN_GOOD = {
 KNOWN_GOOD_51 = {
     "live": {
         "size": 469762048,                         # 448 MiB
-        "entries": 7951,                           # 5.2.0's 7952 less ReleaseNotes/5.2.0.md
-        "tree_sha256": "0d4ec94c0fb7e5dbd0d8eaf480e709e1fd69e42e8cc5b7ed72c51b7da6bdb7d9",
+        "entries": 7956,                           # 5.2.0's 7957 less ReleaseNotes/5.2.0.md
+        "tree_sha256": "46f7e5c75890ee4f35c9f1c2fafd84f9408666962df8b456c5a8be41144a07a7",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
     "diag": {
         "size": 469762048,                         # 448 MiB
-        "entries": 7956,                           # the 5.1 firmware's 7951 + the same 5 as 5.2.0's test image
-        "tree_sha256": "65af30528b36485312f388e2ae268600a84e376313ad9e1bbe88b286cf1337c6",
+        "entries": 7959,                           # 5.2.0's test image (7960) less ReleaseNotes/5.2.0.md
+        "tree_sha256": "bbdf4fa65b301a8ccfa38fc08c88b5802c1868cbd1c7bd9f6c392fdef9f5f476",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
 }
 KNOWN_GOOD_51_MADE_WITH = {
-    "live_5_2_0_tree_sha256": "844b473b5fe4512595e3ff0b7c2d48d64b02568d82e524a32e737fa8d82f98a2",
-    "diag_5_2_0_tree_sha256": "63948f9255ecd66237bb4ce92389b35f9b61719ae843c11136417607536dedce",
+    "live_5_2_0_tree_sha256": "a0b80bafb738f75c6715cb355761c750f73b7c159565d9c6b52a5bea1c0d0bc4",
+    "diag_5_2_0_tree_sha256": "3859095f638fa4fe04984963244dda3e95892498b30bddb3d33eaa4f82535bf0",
     "specifics_sha256": "caac052a53d52b7bf87df5c53aa609929cedeab2ac3645990d9ce3aaa081a1df",
 }
 

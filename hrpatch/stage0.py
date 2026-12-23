@@ -391,7 +391,43 @@ def _sh_tokenize(s: str):
     return toks
 
 
-def _shell_command_reqs(text: str):
+_SH_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+# one case label: plain words (letters, digits, - _ . * ?) joined by |, closed by ")". Where a label
+# may stand: at the start of a line, after `in`, after `;;`.
+_SH_CASE_LABEL_RE = re.compile(r"(^[ \t]*|\bin[ \t]+|;;[ \t]*)([A-Za-z0-9_.*?-]+(?:\|[A-Za-z0-9_.*?-]+)*)\)", re.M)
+
+
+def _strip_sh_heredocs(s: str) -> str:
+    """Drop the BODY of every here-document (`cmd << EOF` ... `EOF`): it is the command's input,
+    not commands. The line that starts it stays, so `cmd` itself is still checked."""
+    out, end = [], None
+    for line in s.split("\n"):
+        if end is not None:
+            if line.strip() == end:
+                end = None
+            continue
+        out.append(line)
+        m = _SH_HEREDOC_RE.search(line)
+        if m:
+            end = m.group(2)
+    return "\n".join(out)
+
+
+def _strip_sh_case_labels(s: str) -> str:
+    """Drop the labels of `case` branches (`a|b-c)`), which are patterns to compare with, not
+    commands; what follows a label stays and is checked. Only inside case ... esac."""
+    out, depth = [], 0
+    for line in s.split("\n"):
+        opens = len(re.findall(r"(?:^|[;&|({ \t])case[ \t]", line))
+        if depth or opens:
+            line = _SH_CASE_LABEL_RE.sub(lambda m: m.group(1), line)
+        depth += opens - len(re.findall(r"(?:^|[; \t])esac\b", line))
+        depth = max(depth, 0)
+        out.append(line)
+    return "\n".join(out)
+
+
+def _shell_command_reqs(text: str, _funcs=frozenset()):
     """Requirements a /bin/sh script places on the rootfs, as a set of tuples:
       ('cmd', name)     — a bare command head; must resolve to a FILE/LINK on PATH (a busybox
                           symlink counts), NOT merely be an applet-table name (v6.2 review item 2);
@@ -401,11 +437,12 @@ def _shell_command_reqs(text: str):
     Quote-aware, recurses into $(...)/backticks, skips shell built-ins/keywords, `VAR=val`
     assignments, redirections, `$`-expanded/quoted heads, the for/case/select variable, and the
     script's own functions."""
-    s = _strip_sh_comments(text)
-    funcs = set(re.findall(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\)", s, re.M))
+    s = _strip_sh_case_labels(_strip_sh_heredocs(_strip_sh_comments(text)))
+    # the script's own functions, also where they are called inside $( ... )
+    funcs = set(re.findall(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\)", s, re.M)) | set(_funcs)
     reqs = set()
     for inner in _sh_command_subs(s):
-        reqs |= _shell_command_reqs(inner)
+        reqs |= _shell_command_reqs(inner, frozenset(funcs))
     at_cmd, skip_word, expect_applet = True, False, False
     for kind, val, *rest in _sh_tokenize(s):
         if kind == "op":

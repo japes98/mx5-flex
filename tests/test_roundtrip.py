@@ -2611,10 +2611,10 @@ def _mk_stage1_flex_tree(work, name="flex1"):
         open(os.path.join(tree, "usr/sbin", stem), "w").write(
             "#!/bin/sh\n# neutralised by hrpatch: this component is disabled on the MX5 hybrid\nexit 0\n")
     # fake busybox + applets the guard + probe need, with PATH symlinks
-    applets = ["[", "[[", "awk", "basename", "cat", "chmod", "cp", "date", "dd", "df", "dmesg", "du",
-               "grep", "head", "ln", "ls", "lsmod", "mkdir", "modprobe", "mount", "mountpoint", "mv",
-               "printf", "rm", "rmdir", "sed", "sleep", "sort", "sync", "tail", "tr", "truncate", "umount",
-               "uname"]
+    applets = ["[", "[[", "awk", "basename", "blockdev", "cat", "chmod", "cmp", "cp", "cut", "date", "dd", "df", "dmesg", "du",
+               "fdisk", "grep", "gunzip", "head", "kill", "ln", "losetup", "ls", "lsmod", "mkdir", "modprobe", "mount", "mountpoint", "mv",
+               "od", "printf", "rm", "rmdir", "sed", "sha256sum", "sleep", "sort", "sync", "tail", "touch", "tr", "truncate", "umount",
+               "uname", "wc", "zcat"]
     table = b"\x00".join(a.encode() for a in applets) + b"\x00"
     open(os.path.join(tree, "usr/bin/busybox"), "wb").write(
         b"\x7fELF" + os.urandom(2048) + table + os.urandom(128))
@@ -2628,6 +2628,9 @@ def _mk_stage1_flex_tree(work, name="flex1"):
     # journalctl + systemctl are REAL binaries on PATH (not busybox applets)
     for b in ("journalctl", "systemctl"):
         open(os.path.join(tree, "usr/bin", b), "wb").write(b"\x7fELF systemd\n")
+    # ... and so are the two tools the "Inside the MX5 drive" map builder needs beyond BusyBox
+    for b in ("dmsetup", "mkfs.exfat"):
+        open(os.path.join(tree, "usr/sbin", b), "wb").write(b"\x7fELF tool\n")
     return tree, DMP
 
 def _synthetic_installer_pair(work, flex_version="5.2.0"):
@@ -3266,7 +3269,7 @@ def test_app_install_restore_fake_fastboot():
         def flashes():
             return [l for l in open(fblog).read().splitlines() if l.split()[:1] == ["flash"]]
 
-        sys.stdin = _FakeIn("yes\nskip\nFLASH\n")        # on 2.7, skip the backup, then FLASH
+        sys.stdin = _FakeIn("yes\nskip\nskip\nFLASH\n")  # on 2.7, skip the storage step (and with it the backup), then FLASH
         rc = app.install(["--build-dir", work])
         assert rc == 0, "install should finish"
         assert len(flashes()) == 1, ("install must flash exactly once", flashes())
@@ -3396,7 +3399,7 @@ def test_app_no_traceback_masked_log():
         out = []
         import builtins
         real_print = builtins.print
-        sys.stdin = _FakeIn("yes\nskip\n")
+        sys.stdin = _FakeIn("yes\nskip\nskip\n")
         rc = app.install(["--build-dir", work])
         assert rc == 1
         logs = []

@@ -33,16 +33,21 @@ BANNER = r"""
 /_/  /_//_/|_/_____/     /_/   /_____/_____//_/|_|
 """
 
-INSTALL_INTRO = """Run Flex Prime 5.2.0 on your HeadRush MX5, including NAM.
+INSTALL_INTRO = """Run Flex Prime 5.2 (5.2.0) on your HeadRush MX5, including NAM.
 
 This tool builds the firmware from HeadRush's own updaters, then
 installs it on your MX5 over USB. It takes about 10 minutes.
 
 You'll need:
   - your MX5, its power supply and a USB cable
-  - the Flex Prime 5.2.0 updater (Mac .zip)
+  - the Flex Prime 5.2 updater (Mac .zip). HeadRush's page calls it "5.2";
+    the file says 5.2.0
   - the MX5 2.7 updater (Mac .zip)
 Get both from headrushfx.com/downloads. Use the Mac versions on any computer.
+
+The goal is to be as safe as possible: only the MX5's system is replaced.
+Your rigs, your settings and the MX5's own drive are left as they are, so
+going back to the original firmware always works.
 
 Nothing on your MX5 changes until you type FLASH.
 You can go back to the original firmware any time.
@@ -61,17 +66,22 @@ Nothing on your MX5 changes until you type FLASH."""
 # The desktop app's own intros and wording. The app bundles 7-Zip and takes a dropped or chosen
 # file or folder, so it says what it accepts; and it never names a terminal command. Every place
 # that differs goes through ui.t(terminal wording, app wording) — the terminal text is unchanged.
-APP_INSTALL_INTRO = """Run Flex Prime 5.2.0 on your HeadRush MX5, including NAM.
+APP_INSTALL_INTRO = """Run Flex Prime 5.2 (5.2.0) on your HeadRush MX5, including NAM.
 
 This app builds the firmware from HeadRush's own updaters, then
 installs it on your MX5 over USB. It takes about 10 minutes.
 
 You'll need:
   - your MX5, its power supply and a USB cable
-  - "Flex Prime 5.2.0 Firmware Updater" (Mac or Windows)
+  - "Flex Prime 5.2 Firmware Updater" (Mac or Windows). HeadRush's page
+    calls it "5.2"; the file says 5.2.0
   - "MX5 2.7 Firmware Updater" (Mac or Windows)
 Download both from headrushfx.com/downloads. For each one, the Mac .zip
 or .app, or the Windows version, works on any computer.
+
+The goal is to be as safe as possible: only the MX5's system is replaced.
+Your rigs, your settings and the MX5's own drive are left as they are, so
+going back to the original firmware always works.
 
 Nothing on your MX5 changes until you type FLASH.
 You can go back to the original firmware any time.
@@ -821,6 +831,57 @@ def _wait_for_mx5(ui, *, poll=2.0, hint_after=60.0, sleep=time.sleep, now=time.t
 
 
 # --------------------------------------------------------------------------- flashing
+# A slow link. The MX5's update mode is a USB 2 ("high speed") device; when the computer reports it
+# at "full speed" (USB 1.1) everything still works, about 12 times slower: 448 MB took 505.6 s at
+# 0.9 MB/s on a Mac, against 33.9 s after re-plugging. Seen when the cable was left in while the
+# MX5 restarted into update mode.
+SLOW_USB_LINES = (
+    "This USB connection is slow. The MX5 has connected at the old USB 1.1 speed,",
+    "about 12 times slower than normal: {what} takes 8 to 9 minutes instead",
+    "of under a minute.",
+    "The likely cause: the cable was plugged in while the MX5 restarted into",
+    "update mode.",
+    "To fix it: unplug the cable, wait until the MX5 shows the update screen, then",
+    "plug it in again, straight into the computer (no hub).",
+)
+
+
+def _usb_is_slow():
+    """True when libusb says the MX5 in update mode is on a full-speed or low-speed link. False
+    when it is faster OR when that cannot be told (the fastboot program is in use, no libusb)."""
+    from . import hostos
+    try:
+        if hostos.fastboot_backend() != "libusb":
+            return False
+        from . import fastboot_usb
+        return fastboot_usb.link_speed() in fastboot_usb.SLOW_SPEEDS
+    except Exception:
+        return False
+
+
+def _say_slow_usb(ui, what):
+    ui.say("")
+    for i, line in enumerate(SLOW_USB_LINES):
+        line = line.format(what=what)
+        ui.say("  " + (ui.bold(line) if i == 0 else line))
+
+
+def _warn_slow_usb(ui, what="an install", *, slow=None, wait=None):
+    """Before anything is sent: if the link is slow, say so and let the user re-plug (and check
+    again) or go on slowly. Returns True when it goes on over a slow link."""
+    slow = slow or _usb_is_slow
+    wait = wait or _wait_for_mx5
+    while slow():
+        _say_slow_usb(ui, what)
+        check, go = ui.t("check", "I re-plugged it, check again"), ui.t("continue", "Continue slowly")
+        if ui.ask_word(ui.t('  Re-plug now and type "check", or type "continue" to go on slowly: ',
+                            "  Re-plug the cable now, or continue slowly? "), [check, go]) == go:
+            ui.say("  Going on over the slow connection. It works; it only takes longer.")
+            return True
+        wait(ui)
+    return False
+
+
 def _sending_line(pct, attempt):
     from . import fastboot_usb
     return (f"  Sending to your MX5 ... {pct}%" +
@@ -1110,14 +1171,13 @@ def install(args):
         flex, mx5 = _get_both_installers(ui)
 
         ui.say("")
-        ui.say(ui.bold("2 of 4 - Back up your sounds"))
-        ui.say("  We recommend saving a copy of your rigs, presets and other")
-        ui.say("  files before you install. This tool can copy them for you.")
-        ui.say("")
-        ans = ui.ask_word(ui.t('  Type "backup" or "skip": ', "  Back up now, or skip? "), ["backup", "skip"])
-        if ans == "backup":
-            from . import sounds_backup as BK
-            BK.back_up(ui, dest_parent=_backup_dir(args))
+        ui.say(ui.bold("2 of 4 - Storage and backup"))
+        from . import inside as IN
+        try:
+            place = IN.storage_step(ui, build_dir=_build_dir(args), backup_dir=_backup_dir(args))
+        except IN.InsideError as e:
+            raise AppError(str(e), next_steps="Nothing was installed. Tap Sync on the MX5 if USB Transfer is "
+                                              "open, then " + _again(ui, "install", "run this again") + ".")
 
         ui.say("")
         ui.say(ui.bold("3 of 4 - Building your firmware"))
@@ -1133,6 +1193,7 @@ def install(args):
         ui.say("     see the update screen.")
         ui.say("  3. Plug USB into this computer.")
         _wait_for_mx5(ui)
+        _warn_slow_usb(ui, "an install")
         _load_unlock(ui, mx5)
         ui.say("")
         ui.say("  " + ui.bold("Don't unplug or turn off the MX5 until this says it's finished."))
@@ -1145,6 +1206,10 @@ def install(args):
         ui.say("")
         ui.say(ui.bold("Finished!") + " Your MX5 is restarting into Flex Prime.")
         ui.say("  If it asks about loading your last saved state, either answer is fine.")
+        if place["mode"] == "inside":
+            ui.say("  At each start Flex Prime first checks the Flex drive inside the MX5's drive.")
+            ui.say("  The first start checks all of it and takes longer. If it can't be used, the")
+            ui.say("  MX5's screen says why, and Flex Prime uses a drive Alongside instead.")
         ui.say(ui.t("  To add NAM files, songs and more, see 'Adding your own sounds' in the README.",
                     "  To add NAM files, songs and more, see " + ui.link("Adding your own sounds") +
                     " on the MX5-flex page on GitHub."))
@@ -1179,6 +1244,7 @@ def restore(args):
         ui.say("     see the update screen.")
         ui.say("  3. Plug USB into this computer.")
         _wait_for_mx5(ui)
+        _warn_slow_usb(ui, "going back")
         ref_sha, exp_size = _stock_reference(ui, mx5)
         _load_unlock(ui, mx5)
         stock_img = _stock_image_for(mx5, _build_dir(args))
@@ -1200,6 +1266,13 @@ def restore(args):
             ui.say("  Then eject the HeadRush drive and tap Sync on the MX5.")
         ui.say(ui.t("  To install Flex Prime again: ./mx5-flex",
                     "  To install Flex Prime again, choose Upgrade."))
+        from . import inside as IN
+        try:
+            IN.offer_delete(ui)
+        except (IN.InsideError, OSError):
+            ui.say("  The MX5's drive could not be read, so nothing on it was changed.")
+        except AppAbort:
+            pass                          # the Revert itself is finished; stopping here changes nothing
         return 0
     except (AppAbort, KeyboardInterrupt):
         return _on_abort(ui, "restore")
@@ -1246,6 +1319,7 @@ def usb_test(args):
         ui.say("     see the update screen.")
         ui.say("  3. Plug USB into " + _usb_port_words() + ".")
         _wait_for_mx5(ui)
+        slow_link = _usb_is_slow()
         _load_unlock(ui, mx5)             # before anything is sent: the MX5 refuses a download without it
 
         state = {"pct": -1, "shown": -1, "try": 1}
@@ -1299,12 +1373,18 @@ def usb_test(args):
                                                  "off and on into update mode again.")))
         speed = next((l for _c, out in tr for l in out.splitlines() if l.startswith("usb-test:")), "")
         took = time.time() - start
-        ui.say("  " + ui.green(f"The USB connection works ({_mmss(took)})."))
+        if slow_link:
+            ui.say("  " + ui.bold(f"The USB connection works, but slow ({_mmss(took)})."))
+        else:
+            ui.say("  " + ui.green(f"The USB connection works ({_mmss(took)})."))
         if speed:
             ui.say("  " + speed.replace("usb-test: ", "Sent ").replace(", tries: 1", "").replace(", tries:", "; tries needed:"))
         if state["try"] > 1:
             ui.say("  " + ui.bold(f"It needed {state['try']} tries, so this port or cable is not reliable. "
                                   f"Try {USB_TRY_NEXT}."))
+        if slow_link:
+            _say_slow_usb(ui, "an install")
+            ui.say("  Then run the USB test again: it should take about half a minute.")
         ui.say("")
         ui.say("  Nothing was written to your MX5. You can run the test again now, or go")
         ui.say("  on to " + ui.t("the install", "Upgrade") + ": the MX5 can stay in update mode. To use it normally,")

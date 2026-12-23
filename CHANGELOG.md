@@ -4,6 +4,45 @@ Unofficial. Tested on one HeadRush MX5. Nothing is flashed, pushed or published 
 the toolkit — you do those steps yourself.
 
 ## Unreleased
+- **Flex Prime's drive can live inside the MX5's own drive ("Inside").** The install has a
+  storage step, always shown: with the MX5 on the original firmware in USB Transfer, the app
+  finds the MX5's drive, shows how full it is and what Flex Prime would get Alongside (48 to
+  256 MB, next to the MX5's drive) or Inside (a hidden file `FLEX/FLEX.IMG` of the size you
+  choose, in the drive's empty space), recommends one, backs up the MX5's files first (on by
+  default; counts, sizes and checksums are checked; from a read-only mount on macOS and Linux),
+  writes the file, removes what the computer's own system added, ejects the drive itself and
+  confirms it. On the MX5, at every start, the system reads where the file's pieces lie from
+  the drive's FAT and maps them directly (device-mapper), without ever mounting the MX5's drive
+  for writing. Before Flex Prime writes anything it refuses unless the drive is marked clean
+  (both marks), its two FATs match, the file's chain is complete and covers exactly its size,
+  no piece lies outside the file area or belongs to another file, and reading the whole map
+  gives the same SHA-256 as reading the file through a read-only mount. If anything fails,
+  the MX5's screen says why and Flex Prime uses a drive Alongside. Flex's reset (footswitches
+  2+3) reformats only the Flex drive. The hardware test reports the state, read-only.
+  On older MX5s the drive's space is only partly reserved on the MX5's internal storage and
+  Inside uses real free space there: the sizes offered are then also limited so that 600 MB
+  stay free (exact after a hardware test, which now says "fully" or "only partly reserved";
+  a cautious estimate without one). A start logs the internal storage's free space and how
+  long reading the drive's file table took. If the Flex drive cannot be made usable after the
+  map is built, or Flex's drive path points at a map that is gone, the Alongside drive is
+  put back before Flex Prime looks for its drive.
+  (The firmware's and the hardware test's pins change: new files in both images.)
+- **The hardware test asks three read-only questions for a possible dual boot** (nothing is
+  built on them yet): whether the kernel could hand over to another system (kexec: it looks,
+  it never loads or runs anything), which footswitches the controller says were held at
+  power-on (the same ten bytes both HeadRush apps send at every start, sent once, reply
+  shown raw and decoded with the times), and how much room the system slot has. The summary
+  shows them as "Dual boot check: ..." lines. Only the hardware test's image changes.
+- README brought up to date: several MX5s, Mac and Windows, the storage places, the desktop
+  app first, all five test suites.
+- **Slow USB is named.** When the MX5 in update mode has connected at USB 1.1 speed, the USB
+  test says "works, but slow" and an install warns before sending, with the likely cause (the
+  cable was plugged in while the MX5 restarted into update mode) and the fix (re-plug after
+  the update screen appears), and lets you check again or go on.
+- Docs and the app call the Flex Prime version "5.2 (5.2.0)": HeadRush's downloads page lists
+  it as "5.2", the file is named 5.2.0.
+- CI: a small Linux job runs the test suites on every build, so the tests of the scripts
+  that run on the MX5 (hardware test, drive scan, map builder) no longer run on one machine only.
 - **The USB test now unlocks before it sends.** The MX5's bootloader (0.4) answers a download
   with "permission denied" until it has had its unlock code, so the USB test failed on a real
   MX5. It now sends the one verified unlock first and the test download after it, the same

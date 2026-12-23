@@ -512,6 +512,11 @@ def test_flash_gates_through_libusb_with_a_simulated_mx5():
         ok(run(dev) is not None and set(dev.verbs()) <= {"getvar"}, "no verified unlock code loaded: nothing sent")
 
 
+# The answers of a whole Upgrade that leaves the storage step out: the HeadRush updater ran, skip
+# the storage step (which installs Alongside), confirm that this skips the backup too, FLASH.
+INSTALL_TERM = ["yes", "skip", "skip", "FLASH"]
+INSTALL_APP = ["yes", "Skip, install Alongside", "Skip without a backup", "FLASH"]
+
 def _run_app_flow(fn, args, answers):
     """Run app.install / app.restore the way the desktop app does (--json): answers go in as JSON
     lines, events come back. Each prompt is answered in order. Returns (exit code, events)."""
@@ -586,7 +591,7 @@ def test_install_and_restore_leave_nothing_behind():
             for in_app in (False, True):
                 who = "in the app" if in_app else "in the terminal"
                 bdir = os.path.join(base, "build " + ("app" if in_app else "term"))
-                rc, dev, text = run(A.install, bdir, ["yes", "skip", "FLASH"], in_app)
+                rc, dev, text = run(A.install, bdir, INSTALL_APP if in_app else INSTALL_TERM, in_app)
                 ok(rc == 0 and dev.verbs().count("flash") == 1, f"Upgrade finishes {who}:\n" + text[-1500:])
                 ok(os.listdir(systmp) == [], f"Upgrade {who}: nothing left in the temp folder: {os.listdir(systmp)}")
                 ok(kept(bdir) == (EXPECTED, 2), f"Upgrade {who}: the build folder holds only {EXPECTED}: {_tree(bdir)}")
@@ -607,7 +612,7 @@ def test_install_and_restore_leave_nothing_behind():
                     B._assert_stage1_tree_matches = stop_here
                     fresh = os.path.join(base, f"build {what} {in_app}")
                     try:
-                        rc, dev, text = run(A.install, fresh, ["yes", "skip", "FLASH"], in_app)
+                        rc, dev, text = run(A.install, fresh, INSTALL_APP if in_app else INSTALL_TERM, in_app)
                     finally:
                         B._assert_stage1_tree_matches = saved_gate
                     ok(rc != 0 and dev.flashed is None, f"{what} in the gate {who}: nothing written")
@@ -802,7 +807,7 @@ def test_links_are_only_headrush_downloads_page_and_the_sounds_guide():
     # the start screen: the same downloads address, and exactly what to download
     home = open(os.path.join(root, "desktop", "ui", "index.html"), encoding="utf-8").read()
     ok(re.findall(r'data-url="([^"]+)"', home) == [A.LINKS["headrushfx.com/downloads"]], "start screen links to HeadRush's downloads page")
-    ok("<b>Flex Prime 5.2.0 Firmware Updater</b>" in home and "<b>MX5 2.7 Firmware Updater</b>" in home and "(Mac or Windows)" in home,
+    ok("<b>Flex Prime 5.2 Firmware Updater</b> (the file says 5.2.0)" in home and "Flex Prime 5.2 (5.2.0) for the HeadRush MX5" in home and "<b>MX5 2.7 Firmware Updater</b>" in home and "(Mac or Windows)" in home,
        "start screen names exactly what to download")
     js = open(os.path.join(root, "desktop", "ui", "app.js"), encoding="utf-8").read()
     ok("T.opener.openUrl(url)" in js and 'a[data-url]' in js, "links open in the browser through the opener plugin")
@@ -836,7 +841,7 @@ def test_app_install_and_revert_through_libusb_with_a_simulated_mx5():
             A._stock_image_for = lambda mx5, bd: img
 
             dev = FakeMX5(); _FakeUsb.plugged = [dev]
-            rc, ev = _run_app_flow(A.install, ["--build-dir", work], ["yes", "skip", "FLASH"])
+            rc, ev = _run_app_flow(A.install, ["--build-dir", work], INSTALL_APP)
             text = "\n".join(e.get("text", "") for e in ev)
             ok(rc == 0, "Upgrade finishes:\n" + text[-1500:])
             ok(dev.verbs().count("flash") == 1 and dev.flashed == ("rootfs", open(img, "rb").read()),
@@ -847,11 +852,15 @@ def test_app_install_and_revert_through_libusb_with_a_simulated_mx5():
             ok("Installing ... (usually takes about a minute)" in text and "Tools ready." in text, "same progress lines")
             ok("To go back to the original firmware, choose Revert." in text, "Upgrade ending: the app's wording")
             ok("the Mac .zip\nor .app, or the Windows version" in text, "Upgrade intro says what the app accepts")
+            ok("The goal is to be as safe as possible: only the MX5's system is replaced." in text and "going back to the original firmware always works." in text,
+               "Upgrade starts by saying the goal: as safe as possible, and going back always works")
+            ok("2 of 4 - Storage and backup" in text and "Flex Prime's drive: Alongside. No backup was made." in text, "the storage step is always shown; skipped here, so Alongside")
             ok(_terminal_words_in(ev) == [], f"Upgrade shows no terminal-only wording: {_terminal_words_in(ev)}")
             ok(_links_in(ev) == [("headrushfx.com/downloads", A.LINKS["headrushfx.com/downloads"]),
                                  ("Adding your own sounds", A.LINKS["Adding your own sounds"])],
                f"Upgrade: the downloads page and the sounds guide are links: {_links_in(ev)}")
-            ok('"Flex Prime 5.2.0 Firmware Updater" (Mac or Windows)' in text and '"MX5 2.7 Firmware Updater" (Mac or Windows)' in text,
+            ok('"Flex Prime 5.2 Firmware Updater" (Mac or Windows). HeadRush\'s page\n    calls it "5.2"; the file says 5.2.0' in text
+               and "Run Flex Prime 5.2 (5.2.0) on your HeadRush MX5" in text and '"MX5 2.7 Firmware Updater" (Mac or Windows)' in text,
                "Upgrade intro names exactly what to download")
 
             dev = FakeMX5(); _FakeUsb.plugged = [dev]
@@ -873,7 +882,7 @@ def test_app_install_and_revert_through_libusb_with_a_simulated_mx5():
             ok(rc == 1 and "oem" not in dev.verbs() and dev.flashed is None, "not FLASH: nothing sent")
             # a write that fails: never reported as finished, never 'unchanged', app wording for the retry
             dev = FakeMX5(fail_flash=True); _FakeUsb.plugged = [dev]
-            rc, ev = _run_app_flow(A.install, ["--build-dir", work], ["yes", "skip", "FLASH"])
+            rc, ev = _run_app_flow(A.install, ["--build-dir", work], INSTALL_APP)
             text = "\n".join(e.get("text", "") for e in ev)
             ok(rc == 1 and "may be incomplete" in text and "unchanged" not in text and "Finished!" not in text, "failed write")
             ok("choose Upgrade again." in text and _terminal_words_in(ev) == [], f"retry wording: {_terminal_words_in(ev)}")
@@ -1051,7 +1060,7 @@ def test_ci_publishes_an_installer_only_after_all_platforms_compare_equal():
     ok("sorted(seen) != want" in compare and "!= 1" in compare and "sys.exit(" in compare, "compare fails unless all are present and identical")
     ok("needs: build" in compare and "if:" not in compare, "compare does not run (and so nothing is published) if any build failed")
     ok("MX5-flex-" not in build and 'name: "unverified-${{ matrix.name }}"' in build, "the build job only holds installers as unverified")
-    ok("needs: compare" in publish and "if:" not in publish, "installers are published only after compare passed")
+    ok("needs: [compare, suites-linux]" in publish and "if:" not in publish, "installers are published only after compare passed (and the Linux suites)")
     ok(sorted(re.findall(r"name: MX5-flex-([\w-]+),", publish)) == sorted(rows), "one download per platform")
     ok("if: always()" in discard and 'startswith("unverified-")' in discard and "-X DELETE" in discard,
        "unverified installers are deleted at the end of every run")
@@ -1622,7 +1631,7 @@ def test_download_failure_in_the_app_says_nothing_was_written_and_locks_only_for
             A._stock_reference = lambda ui, mx5: (sha, size)
             A._stock_image_for = lambda mx5, bd: img
             for windows in (False, True):
-                for flow, fn, answers, again in (("install", A.install, ["yes", "skip", "FLASH"], "Upgrade"), ("restore", A.restore, ["FLASH"], "Revert")):
+                for flow, fn, answers, again in (("install", A.install, INSTALL_APP, "Upgrade"), ("restore", A.restore, ["FLASH"], "Revert")):
                     H.IS_WINDOWS = windows
                     dev = FakeMX5(); dev.stall_always = True; _FakeUsb.plugged = [dev]
                     rc, ev = _run_app_flow(fn, ["--build-dir", work], answers)
@@ -1659,21 +1668,21 @@ def test_download_failure_in_the_app_says_nothing_was_written_and_locks_only_for
                 return real_emit(self, obj)
             J.JsonUI._emit = emit
             try:
-                rc, ev = _run_app_flow(A.install, ["--build-dir", work], ["yes", "skip", "FLASH"])
+                rc, ev = _run_app_flow(A.install, ["--build-dir", work], INSTALL_APP)
             finally:
                 J.JsonUI._emit = real_emit
             ok(rc == 0 and order == ["lock (downloads so far: 1, bytes still expected: 0)", "flash sent"],
                f"locked after the whole image arrived and before flash went out: {order}")
             # a failure after flash was sent keeps the old, careful message and the lock
             dev = FakeMX5(); dev.die_on_flash_reply = True; _FakeUsb.plugged = [dev]
-            rc, ev = _run_app_flow(A.install, ["--build-dir", work], ["yes", "skip", "FLASH"])
+            rc, ev = _run_app_flow(A.install, ["--build-dir", work], INSTALL_APP)
             text = "\n".join(e.get("text", "") for e in ev)
             ok(rc == 1 and "may be incomplete" in text and "MAY have been changed" in text and "Nothing was written" not in text,
                "after flash was sent: may have been changed:\n" + text[-600:])
             ok({"v": 1, "event": "critical", "on": True} in ev and dev.verbs().count("flash") == 1 and "reboot" not in dev.verbs(), "locked, one flash, no restart")
             # a retry that works: the user sees the try, the install finishes, one write
             dev = FakeMX5(); dev.stall = {1: 1}; dev.reset_works = True; _FakeUsb.plugged = [dev]
-            rc, ev = _run_app_flow(A.install, ["--build-dir", work], ["yes", "skip", "FLASH"])
+            rc, ev = _run_app_flow(A.install, ["--build-dir", work], INSTALL_APP)
             ok(rc == 0 and dev.verbs().count("flash") == 1 and dev.downloads == 2 and dev.flashed == ("rootfs", open(img, "rb").read()),
                "a failed first try, a whole second one, then the one write")
         finally:
@@ -1717,8 +1726,9 @@ def _local(d, name, data):
 def test_finished_build_is_reused_only_if_identical_to_the_known_good_firmware():
     from hrpatch import knowngood as KG, stage1 as S1, build as B, receipt as RC
     real = KG.KNOWN_GOOD["live"]
-    ok(real["tree_sha256"] == "844b473b5fe4512595e3ff0b7c2d48d64b02568d82e524a32e737fa8d82f98a2" and real["entries"] == 7952
-       and real["size"] == 448 * 1024 * 1024 and len(real["hardlinks_sha256"]) == 64, "the pin is the firmware all three platforms built")
+    ok(real["tree_sha256"] == "a0b80bafb738f75c6715cb355761c750f73b7c159565d9c6b52a5bea1c0d0bc4" and real["entries"] == 7957
+       and real["size"] == 448 * 1024 * 1024 and len(real["hardlinks_sha256"]) == 64,
+       "the pin is the firmware this code builds from the official updaters (CI's compare job holds all three platforms to it)")
     work = tempfile.mkdtemp(prefix="hr known good ")
     saved_pins, saved_parity = dict(KG.KNOWN_GOOD), S1.assert_ext4_feature_parity
     names = ("build_one", "assert_stage1_matches_reference")
@@ -1859,7 +1869,7 @@ def test_restart_without_an_answer_is_fine_if_the_mx5_left_update_mode():
                 J.JsonUI.status = status
                 t0 = time.time()
                 try:
-                    rc, ev = _run_app_flow(A.install, ["--build-dir", work], ["yes", "skip", "FLASH"])
+                    rc, ev = _run_app_flow(A.install, ["--build-dir", work], INSTALL_APP)
                 finally:
                     J.JsonUI.status = real_status
                 took = time.time() - t0
@@ -2069,7 +2079,7 @@ def test_one_libusb_context_per_process_and_no_libusb_call_can_hang_the_flow():
             def install(dev):
                 _FakeUsb.plugged = [dev]; stuck.append(dev)
                 t0 = time.time()
-                rc, ev = _run_app_flow(A.install, ["--build-dir", work], ["yes", "skip", "FLASH"])
+                rc, ev = _run_app_flow(A.install, ["--build-dir", work], INSTALL_APP)
                 took = time.time() - t0
                 hello = [e for e in ev if e.get("event") == "hello"][0]
                 log = open(hello["log"], encoding="utf-8").read()

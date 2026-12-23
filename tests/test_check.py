@@ -231,7 +231,8 @@ def _prev_journal(folder, boots):
 
 
 def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, env=b"default", env_by="sysfs", data=True, bound=True,
-               prev=None, probe_env=None, brev=None, brev_suffix=None, free_mib=None, stock_usb=None, hybrid_usb=None, stock_build=None):
+               prev=None, probe_env=None, brev=None, brev_suffix=None, free_mib=None, stock_usb=None, hybrid_usb=None, stock_build=None,
+               midi=None, files=None):
     """Run the real probe script with sh against a made-up /proc, /sys and /dev."""
     proc, sysd, dev, out = (os.path.join(work, n) for n in ("proc", "sys", "dev", "out"))
     shutil.rmtree(work, ignore_errors=True)
@@ -239,6 +240,12 @@ def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, 
         os.makedirs(os.path.dirname(path), exist_ok=True)
         open(path, "wb").write(data if isinstance(data, bytes) else data.encode())
     put(os.path.join(proc, "asound/cards"), " 0 [HG04           ]: HG04 - HG04\n" if card else "--- no soundcards ---\n")
+    if midi:                                                # the control surface's raw MIDI device (a pty stands in for it)
+        put(os.path.join(proc, "asound/cards"), " 0 [HG04           ]: HG04 - HG04\n                      HG04\n"
+            " 1 [Surface        ]: USB-Audio - HG04 Control Surface\n                      inMusic HG04 Control Surface at usb-ff540000.usb-1, full speed\n")
+        os.makedirs(os.path.join(dev, "snd")); os.symlink(midi, os.path.join(dev, "snd", "midiC1D0"))
+    for rel, content in (files or {}).items():
+        put(os.path.join(work, rel), content)
     put(os.path.join(proc, "asound/seq/clients"), 'Client  20 : "HG04"\n  Port   0 : "HG04 Control Surface MIDI 1" (RWeX)\n')
     put(os.path.join(proc, "device-tree/model"), b"inMusic AZ05 HG04\x00")
     put(os.path.join(proc, "device-tree/compatible"), b"inmusic,hg04\x00inmusic,az05\x00rockchip,rk3288\x00")
@@ -319,7 +326,8 @@ def _run_probe(work, *, overlay=True, rev=b"2\x00", suffix=b"B\x00", card=True, 
         extra_env.update(PATH=os.path.join(work, "bin") + os.pathsep + os.environ.get("PATH", ""),
                          FAKE_JOURNALCTL_CALLS=os.path.join(work, "journalctl.calls"))
     env = dict(os.environ, AZ01_BIND_SCRIPT=bind, AZ01_PROC=proc, AZ01_SYS=sysd, AZ01_DEV=dev, AZ01_PROBE_DIR=out, AZ01_REPORT_TEMPLATE=tpl,
-               AZ01_PROBE_WAIT_TRIES="1", AZ01_PROBE_WAIT_SLEEP="0", **extra_env)
+               AZ01_PROBE_WAIT_TRIES="1", AZ01_PROBE_WAIT_SLEEP="0", AZ01_FS_WAIT_S="0", AZ01_KEXEC_PATHS="/nonexistent/kexec")
+    env.update(extra_env)
     env.pop("AZ01_EXTRA_LUN_FILE", None)
     r = subprocess.run(["sh", os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh")], env=env,
                        capture_output=True, text=True, timeout=120)
@@ -419,6 +427,119 @@ def test_probe_writes_a_report_the_app_can_read():
            "no partition named env (the decoys in the other partitions are not read): unreadable")
         rep = board("m2", env=_uboot_env([b"board=az01b", b"board_name=az01b"]), env_by="partlabel")
         ok(rep.board_name == "az01b" and rep.results["env_partition"] == "found", "found by /dev/disk/by-partlabel/env when sysfs does not name it")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+
+def test_probe_asks_the_dual_boot_questions_read_only():
+    """Groundwork for dual boot, questions only. The hardware test (1) looks whether the kernel
+    could hand over to another system, without loading anything and without running the kexec
+    program; (2) asks the controller ONCE, with the ten bytes both HeadRush apps send at every
+    start, which footswitches were held at power-on, and reports the raw reply, the switches and
+    the times; (3) reports the room in the system slot. The app shows it in plain words."""
+    code = open(os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh"), encoding="utf-8").read()
+    ASK = bytes.fromhex("f000010500" "1a41" "0000f7")
+    sends = re.findall(r"^[^#\n]*>&3.*$", code, re.M)
+    ok(len(sends) == 1 and r"printf '\360\000\001\005\000\032\101\000\000\367' >&3" in sends[0], f"one write to the controller in the whole script, the constant question: {sends}")
+    ok("".join(chr(int(o, 8)) for o in re.findall(r"\\(\d{3})", sends[0])).encode("latin-1") == ASK, "and those are the bytes F0 00 01 05 00 1A 41 00 00 F7")
+    body = "\n".join(l for l in code.splitlines() if not l.lstrip().startswith("#"))
+    ok(r"\162" not in body and "1A 72" not in body and "1a 72" not in body and "midiC" in body and body.count("midiC") == 2,
+       "the controller's update-mode message (1A 72) is nowhere in what runs, and its device is named only where the question is asked")
+    ok(not re.search(r"(?:^|[;&|(])[ \t]*(?:/\S*/)?(kexec|reboot|halt|poweroff)(\s|$)", body, re.M) and not re.search(r"systemctl[^|\n]*(kexec|reboot|poweroff|halt|isolate)", body)
+       and '"$p" -' not in body and '"$p";' not in body and "$kx_tool " not in body
+       and re.findall(r"kexec_(?!loaded|crash_loaded|tool)\w*", body) == [] and '[ -f "$p" ] && [ -x "$p" ]' in body,
+       "the kexec program is never run and nothing is loaded: the script only tests that the file exists")
+    # the app's words
+    def words(**kv):
+        return D.Report(_report(extra="".join(f"result {k}={v}\n" for k, v in kv.items()))).dualboot_lines()
+    ok(D.Report(_report()).dualboot_lines() == [], "an older report says nothing about it")
+    ok(words(dualboot_kexec="yes", dualboot_kexec_loaded="0", dualboot_kexec_tool="/usr/sbin/kexec", dualboot_cpu1_can_go_offline="yes", dualboot_fs_asked="yes", dualboot_fs_why="ok",
+             dualboot_fs_sent_up_s="9.41", dualboot_fs_reply_ms="20", dualboot_fs_value="05", dualboot_fs_held="1+3", rootfs_slot_kb="512000", rootfs_free_kb="51200")
+       == ["Dual boot check: the kernel can hand over to another system (kexec and its tool are there; looked at only, not tried)",
+           "Dual boot check: the footswitch question was answered in 0.02 s, asked 9.4 s after the system started: 1 and 3 held (05)",
+           "Dual boot check: the system slot is 500 MB; the test system's filesystem has 50 MB free"], "JP's sentences")
+    ok(words(dualboot_kexec="no", dualboot_kexec_loaded="absent", dualboot_fs_asked="yes", dualboot_fs_why="no-reply", dualboot_fs_no_reply_s="3")
+       == ["Dual boot check: the kernel cannot hand over to another system (it has no kexec)", "Dual boot check: the footswitch question got no reply within 3 s"], "cannot, and no reply within N s")
+    ok(words(dualboot_fs_asked="yes", dualboot_fs_why="ok", dualboot_fs_value="00", dualboot_fs_held="none", dualboot_fs_reply_ms="7")[0].endswith("answered in 0.01 s: nothing held (00)")
+       and words(dualboot_fs_asked="no", dualboot_fs_why="no-controller", dualboot_fs_waited_s="20") == ["Dual boot check: the footswitch question was not asked (the controller did not appear within 20 s)"]
+       and "tool is missing" in words(dualboot_kexec="yes", dualboot_kexec_tool="none")[0]
+       and words(dualboot_fs_asked="yes", dualboot_fs_why="ok", dualboot_fs_value="16", dualboot_fs_held="2+3+encoder")[0].endswith("2, 3 and the encoder held (16)"), "the other cases")
+    class Ui:
+        def __init__(self): self.lines = []
+        def say(self, text=""): self.lines.append(text)
+        green = red = staticmethod(lambda t: t)
+        def t(self, a, b): return b
+    ui = Ui()
+    D._show_report(ui, D.Report(_report(extra="result dualboot_kexec=yes\nresult dualboot_kexec_tool=/usr/sbin/kexec\nresult dualboot_cpu1_can_go_offline=yes\n")))
+    ok("Dual boot check: the kernel can hand over to another system (kexec and its tool are there; looked at only, not tried)" in [l.strip() for l in ui.lines], "the summary shows it")
+    if not sys.platform.startswith("linux"):
+        print("     SKIP: the probe is a Linux shell script (it runs on the MX5); it is run on the Linux leg only")
+        return
+    import pty, tty, threading, gzip, select, time
+    work = tempfile.mkdtemp(prefix="hrtest-dual-")
+    try:
+        def controller(reply, noise=b""):
+            """A pty stands in for the controller's MIDI device: it records everything written to
+            it and answers the question once (or never, when reply is None)."""
+            master, slave = pty.openpty(); tty.setraw(slave); tty.setraw(master)
+            got = bytearray(); stop = threading.Event()
+            def run():
+                answered = False
+                while not stop.is_set():
+                    if select.select([master], [], [], 0.05)[0]:
+                        try:
+                            got.extend(os.read(master, 256))
+                        except OSError:
+                            return
+                    if not answered and ASK in bytes(got) and reply is not None:
+                        os.write(master, noise + reply); answered = True
+            th = threading.Thread(target=run, daemon=True); th.start()
+            def end():
+                time.sleep(0.3); stop.set(); th.join(2); os.close(master); os.close(slave)
+                return bytes(got)
+            return os.ttyname(slave), end
+        tool = os.path.join(work, "kexec"); open(tool, "w").write(f'#!/bin/sh\necho ran >> "{work}/kexec-was-run"\n'); os.chmod(tool, 0o755)
+        cfg = gzip.compress(b"CONFIG_SMP=y\nCONFIG_HOTPLUG_CPU=y\nCONFIG_KEXEC=y\nCONFIG_KEXEC_CORE=y\nCONFIG_KEXEC_FILE=y\n# CONFIG_ATAGS is not set\nCONFIG_ARM_ATAG_DTB_COMPAT=y\nCONFIG_KEXEC_SIG=n\n")
+        files = {"proc/uptime": "9.41 30.00\n", "sys/kernel/kexec_loaded": "0\n", "sys/kernel/kexec_crash_loaded": "0\n", "sys/devices/system/cpu/cpu1/online": "1\n",
+                 "sys/firmware/fdt": b"\xd0\x0d\xfe\xed", "proc/config.gz": cfg,
+                 "proc/self/mountinfo": "20 1 179:7 / / ro,relatime shared:1 - ext4 /dev/root ro\n", "sys/dev/block/179:7/size": "1024000\n"}
+        # 1 and 3 held; other MIDI bytes arrive before the answer
+        path, end = controller(bytes.fromhex("f000010500" "1a41" "000105f7"), noise=bytes.fromhex("b0107f"))
+        r, disk = _run_probe(os.path.join(work, "a"), midi=path, files=files, probe_env={"AZ01_KEXEC_PATHS": "/nonexistent/kexec " + tool})
+        wrote = end(); res = D.Report(D.report_bytes(disk)).results
+        ok(r.returncode == 0 and wrote == ASK, f"the controller got exactly the ten bytes, once, and nothing else: {wrote.hex()} {r.stderr[-200:]}")
+        ok(res["dualboot_fs_asked"] == "yes" and res["dualboot_fs_why"] == "ok" and res["dualboot_fs_reply_hex"] == "f0 00 01 05 00 1a 41 00 01 05 f7" and res["dualboot_fs_value"] == "05"
+           and res["dualboot_fs_held"] == "1+3" and res["dualboot_fs_sent_up_s"] == "9.41" and res["dualboot_fs_reply_up_s"] == "9.41" and res["dualboot_fs_reply_ms"] == "0"
+           and res["dualboot_fs_controller_up_s"] == "9.41" and res["dualboot_fs_bytes_received"] == "14" and res["dualboot_fs_no_reply_s"] == "",
+           f"the raw reply, the switches and the times since boot: { {k: v for k, v in res.items() if k.startswith('dualboot_fs')} }")
+        ok(res["dualboot_kexec"] == "yes" and res["dualboot_kexec_loaded"] == "0" and res["dualboot_kexec_tool"] == tool and res["dualboot_cpu1_can_go_offline"] == "yes" and res["dualboot_fdt"] == "yes"
+           and res["dualboot_config"] == "present" and res["dualboot_config_kexec"] == "y" and res["dualboot_config_kexec_file"] == "y" and res["dualboot_config_atags"] == "not-set"
+           and res["dualboot_config_arm_atag_dtb_compat"] == "y" and res["dualboot_config_hotplug_cpu"] == "y" and res["dualboot_config_pm_sleep_smp"] == "not-set",
+           f"kexec: the files in /sys, the kernel's configuration and the tool: { {k: v for k, v in res.items() if k.startswith('dualboot_k') or k.startswith('dualboot_c')} }")
+        ok(not os.path.exists(os.path.join(work, "kexec-was-run")) and open(os.path.join(work, "a", "sys", "kernel", "kexec_loaded")).read() == "0\n", "the kexec program was not run and nothing in /sys was written")
+        ok(res["rootfs_slot_kb"] == "512000" and res["rootfs_fs_kb"].isdigit() and res["rootfs_free_kb"].isdigit(), f"the system slot's size and the filesystem's free space: {res['rootfs_slot_kb']} {res['rootfs_free_kb']}")
+        lines = D.Report(D.report_bytes(disk)).dualboot_lines()
+        ok(lines[0].startswith("Dual boot check: the kernel can hand over to another system") and lines[1] == "Dual boot check: the footswitch question was answered in 0.00 s, asked 9.4 s after the system started: 1 and 3 held (05)"
+           and lines[2].startswith("Dual boot check: the system slot is 500 MB;"), f"in plain words: {lines}")
+        # nothing held
+        path, end = controller(bytes.fromhex("f000010500" "1a41" "000100f7"))
+        r, disk = _run_probe(os.path.join(work, "b"), midi=path)
+        wrote = end(); res = D.Report(D.report_bytes(disk)).results
+        ok(wrote == ASK and res["dualboot_fs_value"] == "00" and res["dualboot_fs_held"] == "none" and res["dualboot_kexec"] == "no" and res["dualboot_kexec_loaded"] == "absent"
+           and res["dualboot_kexec_tool"] == "none" and res["dualboot_config"] == "absent", f"nothing held; no kexec, no configuration, no tool: says so: {res}")
+        # the controller never answers
+        path, end = controller(None)
+        r, disk = _run_probe(os.path.join(work, "c"), midi=path, probe_env={"AZ01_FS_REPLY_S": "1"})
+        wrote = end(); rep3 = D.Report(D.report_bytes(disk)); res = rep3.results
+        ok(wrote == ASK and res["dualboot_fs_asked"] == "yes" and res["dualboot_fs_why"] == "no-reply" and res["dualboot_fs_no_reply_s"] == "1" and res["dualboot_fs_value"] == ""
+           and rep3.state == "pass", f"no reply within 1 s: asked once, said so, and the rest of the test is unaffected: {res['dualboot_fs_why']} {wrote.hex()}")
+        # no controller at all
+        r, disk = _run_probe(os.path.join(work, "d"))
+        rep4 = D.Report(D.report_bytes(disk))
+        ok(rep4.results["dualboot_fs_asked"] == "no" and rep4.results["dualboot_fs_why"] == "no-controller" and rep4.state == "pass"
+           and rep4.dualboot_lines()[1] == "Dual boot check: the footswitch question was not asked (the controller did not appear within 0 s)", "no controller: not asked")
+        ok(not any(n.startswith("fs.") for n in os.listdir(os.path.join(work, "a", "out"))), "the question's scratch files are gone")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -1271,7 +1392,10 @@ def test_probe_reports_what_the_usb_guard_did_in_each_previous_start():
             return rep
         def guard_part(rep, boot):
             sec = rep.text.split(f"=== previous Flex start, boot {boot} ===")[1]
-            return sec.split("--- key lines: the usb guard in this start")[1].split("--- key lines of the whole start")[0].splitlines()[1:]
+            return sec.split("--- key lines: the usb guard in this start")[1].split("--- key lines: the drive inside the MX5 drive in this start")[0].splitlines()[1:]
+        def inside_part(rep, boot):
+            sec = rep.text.split(f"=== previous Flex start, boot {boot} ===")[1]
+            return sec.split("--- key lines: the drive inside the MX5 drive in this start")[1].split("--- key lines of the whole start")[0].splitlines()[1:]
         # the newest start decides the result lines; every start shows its own guard lines
         rep = run("a", [(B1, _boot(evil=[starting, started], guard=[GUARD_OK])), (B2, _boot(evil=[starting, started], guard=[GUARD_SMALL])),
                         (B3, _boot(evil=[dep], guard=[GUARD_REFUSED]))])
@@ -1279,6 +1403,11 @@ def test_probe_reports_what_the_usb_guard_did_in_each_previous_start():
         g1, g2, g3 = (guard_part(rep, b) for b in (B1, B2, B3))
         ok(len(g1) == 1 and "allowed: 2900 MiB effective free" in g1[0] and len(g2) == 1 and "usb.img (152 MiB). Smaller than 256 MiB: only 280 MiB free." in g2[0]
            and len(g3) == 1 and "only 112 MiB effective free" in g3[0] and "refusing to start the app" in g3[0], f"each start's guard line, in its key lines: {g1} {g2} {g3}")
+        ok(inside_part(rep, B1) == ["(nothing logged: a firmware from before this step, or the step did not run)"],
+           f"each start also has the lines of the drive inside the MX5 drive (its use, the map's time, memory); none in a journal from before it: {inside_part(rep, B1)}")
+        code = open(INSIDE_SH, encoding="utf-8").read()
+        ok('mem_say "before the app starts"' in code and code.index('mem_say "at shutdown"') < code.index('[ -e "$RUN/active" ] || return 0')
+           and 'say "memory $1 (kB): ' in code, "the map step logs memory before the app starts and at shutdown, with the drive Inside or Alongside")
         rep = run("b", [(B1, _boot(evil=[dep], guard=[GUARD_REFUSED])), (B2, _boot(evil=[starting, started], guard=[GUARD_SMALL]))])
         ok(rep.results["prev_guard"] == "allowed" and rep.results["prev_guard_free_mib"] == "280", f"newest start: allowed at 280 MiB: {rep.results.get('prev_guard_free_mib')}")
         # the guard did not run at all (the start never got that far): said, per start and in the result
@@ -2330,11 +2459,11 @@ def test_live_and_check_images_carry_the_stock_board_overlay_byte_for_byte():
 
 # --------------------------------------------------------------------------- Flex Prime 5.1 (accepted, unsupported)
 PINS_5_2_0 = {
-    "live": {"size": 469762048, "entries": 7952,
-             "tree_sha256": "844b473b5fe4512595e3ff0b7c2d48d64b02568d82e524a32e737fa8d82f98a2",
+    "live": {"size": 469762048, "entries": 7957,
+             "tree_sha256": "a0b80bafb738f75c6715cb355761c750f73b7c159565d9c6b52a5bea1c0d0bc4",
              "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d"},
-    "diag": {"size": 469762048, "entries": 7957,
-             "tree_sha256": "63948f9255ecd66237bb4ce92389b35f9b61719ae843c11136417607536dedce",
+    "diag": {"size": 469762048, "entries": 7960,
+             "tree_sha256": "3859095f638fa4fe04984963244dda3e95892498b30bddb3d33eaa4f82535bf0",
              "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d"},
 }
 
@@ -2711,6 +2840,649 @@ def test_flex_5_1_pin_goes_stale_with_the_build_and_says_so():
               "\nThe app now refuses Flex Prime 5.1 (that is the safe outcome). To accept it again: build it from the official 5.1\n"
               "updater, test it on an MX5, and re-pin (python3 tests/test_flex51.py says how).\n" + "!" * 100 + "\n")
     ok(True, "the reminder is printed when the pins are stale")
+
+
+
+# =========================================================================== Inside the MX5 drive
+INSIDE_SH = os.path.join(ROOT, "hrpatch", "assets", "az01-hybrid-inside.sh")
+SHELL_SKIP = "     SKIP: the map builder is a Linux shell script (it runs on the MX5); it is run on the Linux leg only"
+
+
+def _inside_fat(pieces=((300, 6000), (100, 10000), (450, 384)), mib=64, *, size=None, name="FLEX    IMG", folder="FLEX", build=None):
+    """A 600 MiB stock-like FAT32 drive with a FLEX folder and a FLEX.IMG whose chain lies in
+    `pieces` ((MiB from the start of the drive, clusters), in file order) and other files around it."""
+    v = _Fat(600 * 2048)
+    at = v.cluster_at_mib
+    v.entry(v.root, "PRIVATELABL", 0x08)
+    v.long_name(v.root)
+    v.file(v.root, [3, 4, 5])
+    d1 = v.folder(v.root, 7)
+    v.file(d1, [at(50), at(550)])
+    chain = [c for m, n in pieces for c in range(at(m), at(m) + n)]
+    d = v.folder(v.root, 6, name=folder) if folder else None
+    if d is not None and name:
+        v.file(d, chain, size=mib * 1048576 if size is None else size, name=name)
+    v.fat[1] = 0x0FFFFFFF                                    # clean shutdown, no I/O error
+    if build:
+        build(v, chain, d)
+    return v, chain
+
+
+def _inside_scan(img, awk_dir=None):
+    env = dict(os.environ, LC_ALL="C")
+    if awk_dir:
+        env["PATH"] = awk_dir + os.pathsep + env.get("PATH", "")
+    r = subprocess.run(["sh", INSIDE_SH, "scan", img], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=300)
+    kv = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l and not l.startswith("map "))
+    return kv, [tuple(int(x) for x in l.split()[1:]) for l in r.stdout.splitlines() if l.startswith("map ")]
+
+
+def test_inside_map_is_read_from_the_fat_chain_and_every_unsafe_drive_is_refused():
+    """The MX5 side of "Inside the MX5 drive": the map of FLEX/FLEX.IMG is read from the stock
+    drive's FAT (the image is only ever a dd input), and it is refused, with the reason, unless
+    the drive is marked clean in both places, the chain is complete and covers exactly the file's
+    size, and no piece lies outside the file area or belongs to another file. With the system's
+    awk, and with BusyBox's (what the MX5 has) when it is installed."""
+    if not sys.platform.startswith("linux"):
+        print(SHELL_SKIP)
+        return
+    import hashlib
+    work = tempfile.mkdtemp(prefix="hrtest-inside-")
+    try:
+        awks = [None]
+        bb = shutil.which("busybox")
+        if bb:
+            os.makedirs(os.path.join(work, "bb"))
+            for tool in ("awk", "dd", "od"):
+                os.symlink(bb, os.path.join(work, "bb", tool))
+            awks.append(os.path.join(work, "bb"))
+        else:
+            print("     (busybox is not installed here: the map reader ran with the system's awk only)")
+        def scan(label, **kw):
+            v, chain = _inside_fat(**kw)
+            img = os.path.join(work, label + ".img")
+            v.write(img)
+            res = [_inside_scan(img, a) for a in awks]
+            ok(all(r == res[0] for r in res), f"{label}: every awk gives the same answer")
+            os.remove(img)
+            return v, chain, res[0][0], res[0][1]
+
+        # ---- a good drive: three pieces, out of order
+        v, chain, kv, table = scan("good")
+        phys = lambda c: v.data512 + (c - 2) * v.spc
+        at = v.cluster_at_mib
+        want = [(0, 6000 * 8, phys(at(300))), (6000 * 8, 10000 * 8, phys(at(100))), (16000 * 8, 384 * 8, phys(at(450)))]
+        ok(kv["status"] == "ok" and table == want and kv["pieces"] == "3" and kv["flex_img_bytes"] == str(64 * 1048576) and kv["sectors"] == "131072",
+           f"the map is the chain, piece by piece: {kv.get('status')} {table}")
+        ok(sum(n for _o, n, _p in table) * 512 == 64 * 1048576 and all(p >= v.data512 for _o, _n, p in table), "it covers exactly the file, inside the file area")
+        img = os.path.join(work, "ro.img"); v.write(img)
+        before = (hashlib.sha256(open(img, "rb").read()).hexdigest(), os.stat(img).st_mtime_ns)
+        _inside_scan(img)
+        ok((hashlib.sha256(open(img, "rb").read()).hexdigest(), os.stat(img).st_mtime_ns) == before, "reading the map changes nothing in the drive")
+        os.remove(img)
+        _v, _c, kv, table = scan("one-piece", pieces=((200, 16384),))
+        ok(kv["status"] == "ok" and len(table) == 1 and table[0][1] == 131072, "an unfragmented file is one piece")
+
+        # ---- each unsafe drive: refused, with its own reason, and no map
+        def refused(label, why, **kw):
+            _v, _c, kv, table = scan(label, **kw)
+            ok(kv.get("status") == why and table == [], f"{label}: refused as {why} (got {kv.get('status')}, {len(table)} map lines)")
+        refused("dirty-boot", "dirty-boot", build=lambda v, ch, d: setattr(v, "state", 1))
+        refused("dirty-fat", "dirty-fat", build=lambda v, ch, d: v.fat.__setitem__(1, 0x07FFFFFF))
+        refused("fat-error", "fat-error", build=lambda v, ch, d: v.fat.__setitem__(1, 0x0BFFFFFF))
+        refused("no-folder", "no-folder", folder=None)
+        refused("no-file", "no-file", name=None)
+        refused("small", "size", pieces=((300, 8192),), mib=32)
+        refused("not-whole-mib", "size", size=64 * 1048576 + 4096)
+        refused("chain-short", "chain-size", pieces=((300, 6000), (100, 10000), (450, 383)))
+        refused("chain-long", "chain-size", pieces=((300, 6000), (100, 10000), (450, 385)))
+        refused("chain-free", "chain-broken", build=lambda v, ch, d: v.fat.pop(ch[9000]))
+        refused("chain-loop", "chain-broken", build=lambda v, ch, d: v.fat.__setitem__(ch[9000], ch[10]))
+        refused("chain-bad-mark", "chain-broken", build=lambda v, ch, d: v.fat.__setitem__(ch[-1], 0x0FFFFFF7))
+        def cross(v, ch, d):                                 # another file's chain runs into ours
+            v.fat[v.cluster_at_mib(20)] = ch[5]; v.entry(v.root, "PRIVATEX", 0x20, v.cluster_at_mib(20), 8000)
+        refused("cross-link", "shared", build=cross)
+        refused("two-names-one-chain", "shared", build=lambda v, ch, d: v.entry(v.root, "PRIVATEY", 0x20, ch[0], 4096))
+        refused("starts-inside", "shared", build=lambda v, ch, d: v.entry(v.root, "PRIVATEZ", 0x20, ch[77], 4096))
+        def two_folders(v, ch, d):
+            v.folder(v.root, v.cluster_at_mib(30), name="FLEX")
+        refused("two-flex-folders", "ambiguous", build=two_folders)
+        refused("two-flex-files", "ambiguous", build=lambda v, ch, d: v.file(d, [v.cluster_at_mib(31)], size=4096, name="FLEX    IMG"))
+        img = os.path.join(work, "nofat.img"); open(img, "wb").write(b"\0" * 4 * 1048576)
+        ok(_inside_scan(img)[0].get("status") == "no-fat32" and _inside_scan(os.path.join(work, "missing.img"))[0].get("status") == "unreadable",
+           "not a FAT32 drive, or no image: refused")
+
+        # ---- read-only by construction, and every reason has words in the app
+        code = open(INSIDE_SH, encoding="utf-8").read()
+        scan_code = code[code.index("inside_scan() {"):code.index("why_words() {")]
+        ok(scan_code.count("AZ01_FATIMG") == 2 and 'dd if=\\"$AZ01_FATIMG\\" bs=512 skip=' in scan_code and "of=" not in scan_code and "LC_ALL=C awk" in scan_code,
+           "the reader opens the stock image in one place only: dd if=, for reading")
+        live = "\n".join(l for l in code.splitlines() if not l.lstrip().startswith("#"))
+        ok(not re.search(r"\b(fsck[.\w]*|dosfsck|mkfs\.(v?fat|msdos)|fallocate|truncate)\b", live), "nothing checks, repairs or formats the stock drive")
+        mounts = [l for l in live.splitlines() if re.search(r"\bmount\b", l) and "umount" not in l and "vfat" in l]
+        ok(mounts and all(re.search(r"-o\s+ro\b|-o\s+\S*\bro\b", l) for l in mounts), f"the stock drive is only ever mounted read-only: {mounts}")
+        reasons = set(re.findall(r'stop\("([a-z0-9-]+)"\)', code)) | (set(re.findall(r"REASON=([a-z0-9-]+)", code)) - {"ok"})
+        ok(reasons <= set(D.Report.INSIDE_REASONS) and len(reasons) >= 20, f"every reason of the map builder has plain words in the app: {sorted(reasons - set(D.Report.INSIDE_REASONS))}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_inside_check_for_the_hardware_test_is_read_only_and_says_why():
+    """What the hardware test runs (`check`): key=value lines only, nothing written to the stock
+    drive or to Flex's folder, and a drive whose two FATs differ or that is dirty is reported with
+    its reason. The map itself needs the MX5's kernel (loop + device-mapper, root): without them
+    the answer is "not built" with the reason, never an error."""
+    if not sys.platform.startswith("linux"):
+        print(SHELL_SKIP)
+        return
+    work = tempfile.mkdtemp(prefix="hrtest-insidechk-")
+    try:
+        def check(name, build=None):
+            w = os.path.join(work, name); os.makedirs(os.path.join(w, "stage", "Evil")); os.makedirs(os.path.join(w, "data", "Evil"))
+            v, _c = _inside_fat(build=build)
+            img = os.path.join(w, "stage", "Evil", "usb.img"); v.write(img)
+            before = (os.stat(img).st_mtime_ns, os.stat(img).st_size, sorted(os.listdir(os.path.join(w, "data", "Evil"))))
+            env = dict(os.environ, LC_ALL="C", AZ01_STAGE_MP=os.path.join(w, "stage"), AZ01_STOCK_IMG=img, AZ01_DATA_MP=os.path.join(w, "data"),
+                       AZ01_INSIDE_RUN=os.path.join(w, "run"), AZ01_INSIDE_MAP="hrtest-never", AZ01_INSIDE_DIO="/nonexistent", AZ01_SCREEN="/nonexistent",
+                       AZ01_INSIDE_LOOP_MAP=os.path.join(w, "no-loop7"), AZ01_INSIDE_LOOP_RO=os.path.join(w, "no-loop6"), AZ01_INSIDE_LOOP_FMT=os.path.join(w, "no-loop1"))
+            r = subprocess.run(["sh", INSIDE_SH, "check"], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=300)
+            ok(r.returncode == 0 and all(re.match(r"^[a-z_]+=[A-Za-z0-9-]+$", l) for l in r.stdout.splitlines()), f"{name}: key=value lines only: {r.stdout!r} {r.stderr[-300:]!r}")
+            ok((os.stat(img).st_mtime_ns, os.stat(img).st_size, sorted(os.listdir(os.path.join(w, "data", "Evil")))) == before, f"{name}: nothing written")
+            shutil.rmtree(w)
+            return dict(l.split("=", 1) for l in r.stdout.splitlines())
+        kv = check("good")
+        ok(kv["flex_img"] == "yes" and kv["mib"] == "64" and kv["pieces"] == "3" and kv["map"] == "no" and kv["reason"] in ("dm", "busy") and kv["last_mode"] == "none",
+           f"a good drive without the MX5's kernel: the file is seen, the map is not built, and the reason is the map step: {kv}")
+        kv = check("fats-differ", build=lambda v, ch, d: v.fat2.__setitem__(ch[100], 0))
+        ok(kv["map"] == "no" and kv["reason"] == "fats-differ", f"two FATs that differ: {kv}")
+        kv = check("dirty", build=lambda v, ch, d: setattr(v, "state", 1))
+        ok(kv["map"] == "no" and kv["reason"] == "dirty-boot" and kv["flex_img"] == "unknown", f"a dirty drive: {kv}")
+
+        # the probe runs it with the stock image as input and prefixes each line; its own code still never loops or mounts a usb.img
+        probe = open(os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh"), encoding="utf-8").read()
+        ok('"$INSIDE_SCRIPT" check' in probe and "sed -e 's/^/result inside_/'" in probe and 'echo "result inside_map=not-run"' in probe, "the hardware test runs the check and reports it")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_inside_state_in_the_report_in_words():
+    """The app's lines for the Inside state, from a report's numbers alone."""
+    def lines(**kw):
+        return D.Report(_report(extra="".join(f"result inside_{k}={v}\n" for k, v in kw.items()))).inside_lines()
+    ok(D.Report(_report()).inside_lines() == [], "an older report: no line")
+    ok(lines(map="not-run") == ["Flex drive inside the MX5's drive: not checked (the check could not run)"], "not run")
+    ok(lines(flex_img="no-folder", map="no", reason="no-folder", last_mode="none") == ["Flex drive inside the MX5's drive: none"], "none")
+    ok(lines(flex_img="yes", map="yes", reason="ok", scan_ms=1240, map_ms=300, mib=1024, pieces=23, last_mode="inside", last_reason="ok", last_total_ms=2600) ==
+       ["Flex drive inside the MX5's drive: 1024 MB, usable, in 23 pieces; reading its map took 1.2 s",
+        "Flex Prime's last start used its drive Inside; building the map took 2.6 s"], "usable, and the last start")
+    ok(lines(flex_img="yes", map="yes", mib=64, last_mode="inside", last_total_ms=9000, last_scan_ms=7400)[1]
+       == "Flex Prime's last start used its drive Inside; building the map took 9.0 s, of which reading the drive's file table 7.4 s", "the scan time of the last start is shown")
+    got = lines(flex_img="unknown", map="no", reason="dirty-boot", last_mode="alongside", last_reason="dirty-boot")
+    ok(got == ["Flex drive inside the MX5's drive: could not look (the MX5's own drive was not ejected before unplugging)",
+               "Flex Prime's last start used its drive Alongside (the MX5's own drive was not ejected before unplugging)"], f"dirty: {got}")
+    got = lines(flex_img="yes", map="no", reason="shared", last_mode="alongside", last_reason="no-file")
+    ok(got == ["Flex drive inside the MX5's drive: there, but Flex Prime would NOT use it: a piece of the Flex drive file also belongs to another file (shared)",
+               "Flex Prime's last start used its drive Alongside"], f"refused: {got}")
+    ok(lines(flex_img="yes", map="yes", mib="9" * 40, pieces="x") == ["Flex drive inside the MX5's drive: ? MB, usable"], "nonsense numbers are not shown")
+
+
+class _FakeVols:
+    """The MX5's drive as a folder on this computer, with the mounts and the eject recorded."""
+    def __init__(self, mount, platform="darwin", can=True, eject_ok=True):
+        from hrpatch import inside as IN
+        self.platform, self.can, self.eject_ok, self.calls, self.notes = platform, can, eject_ok, [], []
+        self.drive = IN.Drive(mount, "/dev/disk9s1", "/dev/disk9")
+        self.gone = False
+    def find(self):
+        return [] if self.gone else [self.drive]
+    def can_remount(self, drive):
+        return self.can
+    def remount(self, drive, readonly):
+        if not self.can:
+            return None
+        self.calls.append("remount ro" if readonly else "remount rw")
+        return drive.mount
+    def hide(self, path):
+        self.calls.append("hide " + os.path.basename(path)); return True
+    def eject(self, drive):
+        self.calls.append("eject"); self.gone = self.eject_ok
+        return self.eject_ok
+    def _exists(self, path):
+        return not self.gone
+
+
+def _mx5_drive(work, files=None):
+    drive = os.path.join(work, "HEADRUSH")
+    for rel, data in (files or {"Rigs/PRIVATE a.rig": b"aaa", "Setlists/x/PRIVATE y.set": b"bbbb", "Blocks/PRIVATE b.blk": b"c"}).items():
+        p = os.path.join(drive, *rel.split("/")); os.makedirs(os.path.dirname(p), exist_ok=True); open(p, "wb").write(data)
+    return drive
+
+
+def _tree(root):
+    out = {}
+    for dp, _dn, fns in os.walk(root):
+        for fn in fns:
+            p = os.path.join(dp, fn); out[os.path.relpath(p, root).replace(os.sep, "/")] = open(p, "rb").read()
+    return out
+
+
+def _run_storage(answers, drive, *, usage, hint=None, vols=None, platform="darwin", can=True):
+    """Run the storage step in the terminal wording against a folder standing in for the drive."""
+    from hrpatch import inside as IN
+    import shutil as sh
+    work = os.path.dirname(drive)
+    lines = []
+    class Log:
+        def write(self, t): lines.append(str(t))
+        def scrub(self, t): return str(t)
+        def register_secret(self, v): pass
+    ui = A.UI(logger=Log()); ui.in_tty = ui.out_tty = ui.color = False
+    said = []
+    real_say = ui.say
+    def say(m=""):                                           # as UI.say: the screen, and the log when there is one
+        said.append(m)
+        if ui.logger:
+            ui.logger.write(m)
+    ui.say = say
+    ui._raw_input = lambda prompt, it=iter(answers): (said.append(prompt), next(it))[1]
+    vols = vols or _FakeVols(drive, platform, can)
+    bdir = os.path.join(work, "build"); os.makedirs(bdir, exist_ok=True)
+    if hint is not None:
+        json.dump({"alongside_mib": hint, "when": 1000}, open(os.path.join(bdir, IN.HINT_FILE), "w"))
+    saved = (sh.disk_usage, IN.SYNC_EVERY)
+    real_usage = sh.disk_usage
+    class U:
+        def __init__(self, total, free): self.total, self.free, self.used = total * IN.MIB, free * IN.MIB, (total - free) * IN.MIB
+    sh.disk_usage = lambda p: U(*usage) if os.path.abspath(p).startswith(os.path.abspath(drive)) else real_usage(p)
+    try:
+        out = IN.storage_step(ui, build_dir=bdir, backup_dir=os.path.join(work, "dest"), vols=vols, sleep=lambda s: None, now=lambda: 1000.0)
+    finally:
+        sh.disk_usage = saved[0]
+    return out, said, lines, vols
+
+
+def test_storage_step_recommends_and_skip_installs_alongside_with_a_warning():
+    """The storage step is always shown. Skipping it installs Alongside and says, before it lets
+    go, that this skips the backup too. With the drive open it shows the numbers and recommends:
+    Alongside when the last hardware test says that gives 256 MB, Inside otherwise."""
+    from hrpatch import inside as IN
+    work = tempfile.mkdtemp(prefix="hrtest-stor-")
+    try:
+        drive = _mx5_drive(work); os.makedirs(os.path.join(work, "dest"))
+        before = _tree(drive)
+        out, said, _l, vols = _run_storage(["skip", "back", "skip", "skip"], drive, usage=(2600, 2188))
+        text = "\n".join(said)
+        ok(out == {"mode": "alongside", "mib": None, "backup": None} and vols.calls == [] and _tree(drive) == before, f"skip: Alongside, the drive is not touched: {out} {vols.calls}")
+        ok("Skipping also skips the backup:" in text and text.count('Type "back" or "skip": ') == 2 and "No backup was made." in text, "the skip is warned about, and 'back' returns to the step")
+        ok(all(line in text for line in ("  Alongside  next to the MX5's own drive.", "  Inside     in the empty space of the MX5's own drive, as one hidden file.")), "both places are explained first")
+
+        FULL = {"alongside_mib": None, "data_free_mib": 300, "stock_alloc_mib": 2600, "stock_size_mib": 2600, "alongside_present": False}   # the usual MX5: the drive's file fully allocated
+        st = IN.Storage(2600, 2188, hint=FULL)
+        ok(st.mx5_files == 412 and st.fat_max == st.inside_max == 1988 and st.sizes() == [256, 512, 1024, 1536] and st.suggested() == 1024 and st.recommend() == "inside",
+           f"unknown Alongside size: Inside, 1024 MB suggested: {st.sizes()} {st.suggested()} {st.recommend()}")
+        ok(IN.Storage(2600, 2188, alongside=256).recommend() == "alongside" and IN.Storage(2600, 2188, alongside=48).recommend() == "inside"
+           and IN.Storage(2600, 2188, alongside=0).recommend() == "inside", "256 MB Alongside is enough; 48 MB or none is not")
+        ok(IN.Storage(2600, 230, hint=FULL).sizes() == [] and IN.Storage(2600, 230, hint=FULL).recommend() == "alongside" and IN.Storage(2600, 300, hint=FULL).sizes() == [100]
+           and IN.Storage(2600, 300, hint=FULL).recommend() == "inside", "a nearly full MX5 drive: Inside only if at least 64 MB fit beside the 200 MB kept free")
+        ok(IN.Storage(2600, 1000, flex=512, alongside=256).recommend() == "inside", "a Flex drive that is already inside is kept by default")
+        ind = IN.indicator(IN.Storage(2600, 2188, hint=dict(FULL, alongside_mib=256)))
+        ok(ind[0] == "MX5's own drive, 2600 MB:" and ind[1] == "[" + "#" * 6 + "." * 34 + "]" and "  # MX5 files      412 MB" in ind and "  . empty space    2188 MB" in ind
+           and "  Alongside  256 MB (from your last hardware test)" in ind and "  Inside     up to 1536 MB, you choose (1024 MB suggested)" in ind, f"the indicator: {ind}")
+        ok(any("48 to 256 MB. It depends on free space this computer" in l for l in IN.indicator(st)), "without a hardware test the Alongside size is a range, and says why")
+        ok((IN.ALONGSIDE_MIN_MIB, IN.ALONGSIDE_MAX_MIB) == (D.USB_MIN_MIB, D.USB_CAP_MIB), "the Alongside range is the firmware's own")
+
+        # the hardware test's answer is remembered (two numbers) and goes stale after 30 days
+        bdir = os.path.join(work, "b2"); os.makedirs(bdir)
+        rep = D.Report(_report(extra="result space_verdict=ok\nresult space_effective_mib=200\nresult space_usb_mib=72\n"))
+        ok(IN.write_hint(bdir, rep, now=lambda: 5000) and json.load(open(os.path.join(bdir, IN.HINT_FILE))) == {"alongside_mib": 72, "when": 5000}, "the hint file holds the size and the time, nothing else")
+        got = IN.read_hint(bdir, now=lambda: 5000 + 86400)
+        ok(got["alongside_mib"] == 72 and got["data_free_mib"] is None and IN.read_hint(bdir, now=lambda: 5000 + 31 * 86400) is None and IN.read_hint(work) is None, "read back; too old or missing: unknown")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+
+def test_inside_sizes_are_limited_by_the_real_free_space_when_the_mx5_drive_is_only_partly_reserved():
+    """Older MX5s do not fully allocate the original firmware's drive file. Writing FLEX.IMG
+    through USB Transfer then takes real blocks on the data partition, one for one, so the sizes
+    offered are min(FAT free - 200, data free - an Alongside drive still to come - 600). With a
+    hardware test the numbers are exact; without one the worst case is assumed and the app says
+    that a hardware test gives the exact number. A fully allocated drive is limited by its FAT only."""
+    from hrpatch import inside as IN
+    work = tempfile.mkdtemp(prefix="hrtest-sparse-")
+    try:
+        # JP's MX5, from its hardware test: the file is 2600 MiB, 879 MiB of it really on disk; the data
+        # partition has 1787792 KiB free of 3168108; the drive's FAT has about 1.8 GB empty.
+        extra = ("result stock_usb_img=yes\nresult stock_usb_img_bytes=2726297600\nresult stock_usb_img_kb=899860\n"
+                 "result space_verdict=ok\nresult space_effective_mib=1745\nresult space_usb_mib=256\n")
+        rep = D.Report(_report(data=(3168108, 1787792), extra=extra))
+        ok(IN.write_hint(work, rep, now=lambda: 9000), "the hardware test's numbers are remembered")
+        hint = IN.read_hint(work, now=lambda: 9000)
+        ok(hint == {"alongside_mib": 256, "data_free_mib": 1745, "stock_alloc_mib": 878, "stock_size_mib": 2600, "alongside_present": False}, f"numbers only: {hint}")
+        st = IN.Storage(2600, 1800, hint=hint)
+        ok(st.fat_max == 1600 and st.data_limit() == (1745 - 256 - 600, "exact") and st.inside_max == 889 and st.sizes() == [256, 512] and 1536 not in st.sizes() and st.limited_by_data() == "exact",
+           f"JP's MX5: the FAT would allow 1536 MB, the data partition allows 889: {st.sizes()} {st.data_limit()}")
+        ok(st.recommend() == "alongside", "and Alongside is known to give 256 MB there, so it is recommended")
+        ind = "\n".join(IN.indicator(st))
+        ok("Inside     up to 512 MB, you choose (512 MB suggested)" in ind and "The MX5 drive's space is only partly reserved (from your last hardware" in ind
+           and "Inside uses real free space on the MX5, and 600 MB stay free there." in ind, f"the indicator says why: {ind}")
+        st2 = IN.Storage(2600, 1800, hint=dict(hint, alongside_present=True))
+        ok(st2.sizes() == [256, 512, 1024] and 1536 not in st2.sizes(), f"with the Alongside drive already there its 256 MB are not counted twice: {st2.sizes()}")
+        ok(rep.stock_reserved_words() == "The MX5 drive's space is only partly reserved (878 of 2600 MB): Inside uses real free space on the MX5", f"the hardware test says it in plain words: {rep.stock_reserved_words()}")
+
+        later = IN.Storage(2600, 1500, hint=hint)            # 1100 MB used now, 878 were allocated at the test: 222 MB more are gone
+        ok(later.data_limit() == (889 - 222, "exact") and later.sizes() == [256, 512], f"files copied to the MX5 since the hardware test are counted: {later.data_limit()}")
+
+        # no hardware test: the worst case, from what the computer sees (the FAT's used space), and it says so
+        st = IN.Storage(2600, 1800)
+        ok(st.data_limit() == (3093 - 480 - 800 - 256 - 600, "estimate") and st.sizes() == [256, 512] and 1536 not in st.sizes() and st.limited_by_data() == "estimate",
+           f"unknown: sparse is assumed: {st.data_limit()} {st.sizes()}")
+        ind = "\n".join(IN.indicator(st))
+        ok("On older MX5s the drive's space is only partly reserved" in ind and "The hardware test gives the exact number." in ind, "and the app says a hardware test gives the exact number")
+        ok(all(IN.Storage(2600, free).sizes()[-1] + (2600 - free) + 480 + 256 + 600 <= 3093 for free in range(0, 2601, 25) if IN.Storage(2600, free).sizes())
+           and IN.Storage(2600, 700).sizes() == [],
+           "without a hardware test, whatever is offered leaves 600 MB on the partition even if the drive's file is sparse and an Alongside drive is still made")
+        ok(1536 not in IN.Storage(2600, 2188).sizes() and IN.Storage(2600, 2188).sizes() == [256, 512, 1024], "412 MB of MX5 files and no hardware test: up to 1024 MB")
+        ok((IN.DATA_KEEP_FREE_MIB, IN.DATA_PARTITION_MIB) == (600, 3093), "600 MB always stay free on the data partition; the partition is 3168108 KiB")
+
+        # fully allocated (the usual MX5): as before, the FAT alone decides, with or without free space on the partition
+        full = D.Report(_report(data=(3168108, 250000), extra="result stock_usb_img=yes\nresult stock_usb_img_bytes=2726297600\nresult stock_usb_img_kb=2662404\n"
+                                                              "result space_verdict=ok\nresult space_effective_mib=244\nresult space_usb_mib=116\n"))
+        IN.write_hint(work, full, now=lambda: 9000)
+        st = IN.Storage(2600, 2188, hint=IN.read_hint(work, now=lambda: 9000))
+        ok(st.data_limit() == (None, "full") and st.sizes() == [256, 512, 1024, 1536] and st.limited_by_data() is None and st.alongside == 116 and st.recommend() == "inside",
+           f"fully allocated: offered as today: {st.sizes()}")
+        ok(full.stock_reserved_words() == "The MX5 drive's space is fully reserved", "and the hardware test says so")
+        ok(D.Report(_report(extra="result stock_usb_img=yes\nresult stock_usb_img_bytes=2726297600\nresult stock_usb_img_kb=899860\nresult stock_usb_img_reserved=full\n")).stock_reserved_words()
+           == "The MX5 drive's space is fully reserved" and D.Report(_report()).stock_reserved_words() is None, "the MX5's own line wins over the app's sum; a report without the numbers says nothing")
+        # partly allocated but with room for every unallocated block: no limit either
+        roomy = dict(hint, data_free_mib=3000, stock_alloc_mib=2000)
+        ok(IN.Storage(2600, 2188, hint=roomy).data_limit() == (None, "exact") and IN.Storage(2600, 2188, hint=roomy).sizes() == [256, 512, 1024, 1536], "holes that all fit beside the margin: no limit")
+        probe = open(os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh"), encoding="utf-8").read()
+        ok('echo "result stock_usb_img_reserved=$stock_usb_img_reserved"' in probe and '"$((stock_usb_img_kb + 4096))" -ge "$((stock_usb_img_bytes / 1024))"' in probe, "the MX5 reports full or partial itself")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_a_failed_format_or_a_dangling_link_always_ends_with_the_alongside_drive_back():
+    """If the map is built but the inner drive cannot be made usable, or the map is gone while
+    Flex's fixed path still points at it, the Alongside image, its flag and its notes come back
+    BEFORE Flex's create_usb_img looks: it must never create its image through a dangling link
+    (that would be a 256 MiB file in /dev, which is memory). The start case needs the MX5's
+    kernel and is run in the emulator; the hook and the half-done case run here."""
+    code = open(INSIDE_SH, encoding="utf-8").read()
+    fail = code[code.index("elif ! use_inside; then"):code.index(': > "$RUN/active"')]
+    ok(fail.index("REASON=format") < fail.index("map_remove") < fail.index("use_alongside"), "start: a failed format removes the map and then puts Alongside back")
+    hook = code[code.index("do_create_hook() {"):code.index("do_check() {")]
+    ok(hook.index('[ -L "$USB_IMG" ] && [ ! -b "$USB_IMG" ]') < hook.index("use_alongside") < hook.index('[ -e "$RUN/active" ] && [ -b "$MAPDEV" ] || return 0'),
+       "create-hook: a link that does not lead to a block device is undone first of all")
+    if not sys.platform.startswith("linux"):
+        print(SHELL_SKIP)
+        return
+    work = tempfile.mkdtemp(prefix="hrtest-fallback-")
+    try:
+        def scene(name, link):
+            w = os.path.join(work, name); evil = os.path.join(w, "data", "Evil"); os.makedirs(evil); os.makedirs(os.path.join(w, "stage", "Evil"))
+            put = lambda n, d: open(os.path.join(evil, n), "wb").write(d)
+            put("usb.alongside.img", b"ALONGSIDE IMAGE"); put("new_usb_flag.alongside", b"alongside flag\n")
+            put("unpacked_presets.alongside", b"alongside note\n"); put("az01-inside.setaside", b"")
+            if link == "dangling":
+                os.symlink(os.path.join(w, "no-such-map"), os.path.join(evil, "usb.img")); put("new_usb_flag", b"exfat\n"); put("unpacked_presets", b"inside note\n")
+            elif link == "file":                             # the worst case after the bug: a regular file where the map was
+                open(os.path.join(w, "was-map"), "wb").write(b"x"); os.symlink(os.path.join(w, "was-map"), os.path.join(evil, "usb.img")); put("new_usb_flag", b"exfat\n")
+            env = dict(os.environ, LC_ALL="C", AZ01_STAGE_MP=os.path.join(w, "stage"), AZ01_STOCK_IMG=os.path.join(w, "stage", "Evil", "usb.img"), AZ01_DATA_MP=os.path.join(w, "data"),
+                       AZ01_INSIDE_RUN=os.path.join(w, "run"), AZ01_INSIDE_MAP="hrtest-never", AZ01_INSIDE_DIO="/nonexistent", AZ01_SCREEN="/nonexistent", AZ01_INSIDE_TELL_S="0",
+                       AZ01_INSIDE_LOOP_MAP=os.path.join(w, "no-loop7"), AZ01_INSIDE_LOOP_RO=os.path.join(w, "no-loop6"), AZ01_INSIDE_LOOP_FMT=os.path.join(w, "no-loop1"))
+            return w, evil, env
+        def back(evil):
+            img = os.path.join(evil, "usb.img")
+            return (not os.path.islink(img) and os.path.isfile(img) and open(img, "rb").read() == b"ALONGSIDE IMAGE"
+                    and open(os.path.join(evil, "new_usb_flag"), "rb").read() == b"alongside flag\n" and open(os.path.join(evil, "unpacked_presets"), "rb").read() == b"alongside note\n"
+                    and not any(os.path.exists(os.path.join(evil, n)) for n in ("usb.alongside.img", "new_usb_flag.alongside", "unpacked_presets.alongside", "az01-inside.setaside")))
+        for link in ("dangling", "file"):
+            w, evil, env = scene("hook-" + link, link)
+            r = subprocess.run(["sh", INSIDE_SH, "create-hook"], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=60)
+            ok(r.returncode == 0 and back(evil), f"create-hook, link {link}: Alongside is back, so create_usb_img finds its image: {sorted(os.listdir(evil))} {r.stdout} {r.stderr[-200:]}")
+            ok("back to the Alongside drive before Flex looks at it" in r.stdout and "mode=alongside" in open(os.path.join(evil, "az01-inside.state")).read(), "and it is logged and recorded")
+            if link == "dangling":
+                ok(open(os.path.join(evil, "unpacked_presets.inside"), "rb").read() == b"inside note\n" and not os.path.exists(os.path.join(w, "no-such-map")), "the inner drive's note is kept apart; nothing was created through the link")
+            else:
+                ok(open(os.path.join(w, "was-map"), "rb").read() == b"x", "the file the link led to is not written")
+        # a start after a half-done switch (set aside, but the link never made): put back first of all, whatever the start then finds
+        w, evil, env = scene("start-half", None)
+        r = subprocess.run(["sh", INSIDE_SH, "start"], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=60)
+        ok(r.returncode == 0 and back(evil), f"start after a half-done switch: Alongside is back: {sorted(os.listdir(evil))} {r.stderr[-200:]}")
+        ok(re.search(r"NOT in use \(no-stock-image\).*Reading the FAT took \d+ ms, all of it \d+ ms\.", r.stdout) and re.search(r"memory before the app starts \(kB\): MemTotal:\d+", r.stdout)
+           and re.search(r"data partition before the app starts \(kB\): total:\d+ used:\d+ free:\d+", r.stdout), f"the start's lines hold the scan time, memory and the data partition's free space: {r.stdout}")
+        # nothing set aside and a real Alongside image: a hook call changes nothing
+        w, evil, env = scene("plain", None)
+        for n in ("usb.alongside.img", "new_usb_flag.alongside", "unpacked_presets.alongside", "az01-inside.setaside"):
+            os.remove(os.path.join(evil, n))
+        open(os.path.join(evil, "usb.img"), "wb").write(b"REAL"); before = sorted(os.listdir(evil))
+        r = subprocess.run(["sh", INSIDE_SH, "create-hook"], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=60)
+        ok(r.returncode == 0 and sorted(os.listdir(evil)) == before and r.stdout == "", "an ordinary Alongside drive: the hook does nothing")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_storage_step_backs_up_read_only_writes_the_flex_drive_and_ejects():
+    """Inside, end to end against a folder: the backup is read from a read-only mount and checked
+    (count, sizes, checksums); FLEX/FLEX.IMG is written stamped, at the chosen size, and hidden;
+    what the computer's own system added is removed and nothing else changes; the drive is read
+    back after a re-mount; the app ejects it and only then sends the user to Sync. No file or
+    folder name of the user's reaches the log."""
+    from hrpatch import inside as IN
+    work = tempfile.mkdtemp(prefix="hrtest-stor2-")
+    saved_min, saved_sizes = IN.MIN_MIB, IN.SIZES_MIB
+    try:
+        IN.MIN_MIB, IN.SIZES_MIB = 1, (2, 4, 8)             # MB-sized, so the test writes little
+        drive = _mx5_drive(work); os.makedirs(os.path.join(work, "dest"))
+        os.makedirs(os.path.join(drive, ".fseventsd")); open(os.path.join(drive, ".fseventsd", "fseventsd-uuid"), "wb").write(b"x")
+        open(os.path.join(drive, "._PRIVATE thing"), "wb").write(b"x")
+        mine = {k: v for k, v in _tree(drive).items() if not k.startswith(".")}
+        out, said, lines, vols = _run_storage(["continue", "backup", "inside", "4", "synced"], drive, usage=(2600, 2188))
+        text, log = "\n".join(said), "\n".join(lines)
+        ok(out["mode"] == "inside" and out["mib"] == 4 and out["file_ok"] and out["others_unchanged"] and out["hidden"] and out["junk_left"] == 0 and out["backup_readonly"],
+           f"the result: {out}")
+        ok(vols.calls == ["remount ro", "remount rw", "hide FLEX.IMG", "hide FLEX", "remount ro", "eject"], f"read-only for the backup, for writing only to write, read back read-only, then ejected: {vols.calls}")
+        img = os.path.join(drive, "FLEX", "FLEX.IMG")
+        data = open(img, "rb").read()
+        ok(len(data) == 4 * IN.MIB and all(data[i * 512:i * 512 + 16] == b"MX5FLEX\0" + i.to_bytes(8, "little") and not any(data[i * 512 + 16:i * 512 + 512]) for i in (0, 1, 2047, 2048, 8191)),
+           "FLEX/FLEX.IMG: the chosen size, every sector stamped with its own index")
+        now = _tree(drive)
+        ok({k: v for k, v in now.items() if not k.startswith("FLEX/")} == mine and sorted(os.listdir(drive)) == sorted(["Blocks", "FLEX", "Rigs", "Setlists"]),
+           "the MX5's own files are as they were, and the computer's housekeeping files are gone")
+        ok(out["backup"] and _tree(out["backup"]) == mine and "Backed up 3 files, 1 MB" in text and "The number of files, the sizes and the checksums all match." in text,
+           "the backup holds exactly the MX5's files (not the Flex drive, not housekeeping files), and says what was checked")
+        ok("Reading the MX5's drive read-only." in text and "Writing ... done: 4 MB in 0:00 (too quick to time)" in text, "it says how it read, and how long writing took")
+        i_eject, i_sync = text.index("Ejecting the MX5's drive ... done, it was closed cleanly."), text.index("tap Sync and wait until it has finished.")
+        ok(text.index("Don't touch the MX5 or the cable yet.") < text.index("Why wait: if the cable is pulled before the eject has finished") < i_eject < i_sync
+           and "Then turn the MX5 off." in text and "Flex Prime's drive: Inside, 4 MB." in text, "eject first, confirmed; then Sync; what an early unplug does and how to fix it")
+        ok(all(l in text for l in IN.LEFT_BEHIND["darwin"].split("\n")) and all(k in IN.LEFT_BEHIND and max(map(len, IN.LEFT_BEHIND[k].split("\n"))) < 78 for k in ("darwin", "win32", "linux")),
+           "what stays behind is said for this platform")
+        clock = iter([0.0] + [i * 8.0 for i in range(1, 50)])
+        took = IN.write_file(os.path.join(work, "t"), 2, now=lambda: next(clock), fsync=lambda fd: None) if os.makedirs(os.path.join(work, "t")) is None else 0
+        ok(took == 8.0 and IN.time_words(took * 1024 / 2) == "68:16", "the time is measured around the whole write, pushes to the MX5 included; per GB follows from it")
+        ok("PRIVATE" not in log and work not in log and "Saved to the backup folder." in log, "no file name, folder name or path of the user's in the log")
+        ok("If Flex Prime was on this MX5 before with its drive Alongside, that drive" in text, "switching to Inside: the old drive stays, nothing is moved, and how to copy across")
+
+        # ---- a second install: the drive is there. Keep it (nothing written), or switch to Alongside (renamed, not erased)
+        out, said, _l, vols = _run_storage(["continue", "no", "keep", "synced"], drive, usage=(2600, 2184))
+        text = "\n".join(said)
+        ok(out["mode"] == "inside" and out["mib"] == 4 and out["backup"] is None and vols.calls == ["eject"] and open(img, "rb").read() == data
+           and "No backup will be made." in text and "  F Flex drive     4 MB (already inside)" in text, f"keep: nothing is written, and the refused backup is warned about: {vols.calls}")
+        out, said, _l, vols = _run_storage(["continue", "no", "alongside", "switch", "synced"], drive, usage=(2600, 2184))
+        text = "\n".join(said)
+        ok(out["mode"] == "alongside" and not os.path.exists(img) and open(os.path.join(drive, "FLEX", "FLEX.OLD"), "rb").read() == data
+           and "renamed" in text and "Nothing is moved for you." in text and "Flex Prime's drive: Alongside." in text, "switch to Alongside: the Flex drive is set aside with its files, and it says so plainly")
+        out, said, _l, vols = _run_storage(["continue", "no", "old", "synced"], drive, usage=(2600, 2184))
+        ok(out["mode"] == "inside" and out["mib"] == 4 and open(img, "rb").read() == data and not os.path.exists(os.path.join(drive, "FLEX", "FLEX.OLD")), "and it can be used again later")
+        out, said, _l, vols = _run_storage(["continue", "no", "new", "keep", "synced"], drive, usage=(2600, 2184))
+        ok(out["mode"] == "inside" and open(img, "rb").read() == data and "the files in it are erased" in "\n".join(said), "a new drive over an old one is asked about first; 'keep' keeps it")
+
+        # ---- an unfinished file (the cable was pulled while writing): never offered as it is
+        open(img, "wb").write(data[:IN.MIB + 512])
+        st = IN.measure(drive)
+        ok(st.flex_bad and st.recommend() != "keep", "an unfinished Flex drive file is recognised")
+        out, said, _l, vols = _run_storage(["continue", "no", "inside", "2", "synced"], drive, usage=(2600, 2184))
+        ok(out["mode"] == "inside" and out["mib"] == 2 and os.path.getsize(img) == 2 * IN.MIB and "unfinished: it has to be made again" in "\n".join(said), "it is made again")
+
+        # ---- Windows: no read-only mount without administrator rights; said, and the eject falls back to the user
+        shutil.rmtree(os.path.join(drive, "FLEX"))
+        v = _FakeVols(drive, "win32", can=False, eject_ok=False)
+        real_exists, state = v._exists, {"n": 0}
+        def exists(path):
+            state["n"] += 1
+            return state["n"] < 3
+        v._exists = exists
+        out, said, _l, _v = _run_storage(["continue", "backup", "inside", "2", "synced"], drive, usage=(2600, 2188), vols=v)
+        text = "\n".join(said)
+        ok(out["mode"] == "inside" and not out["backup_readonly"] and not out["reread"] and "can't mount it read-only without administrator rights; the backup only reads" in text
+           and "I couldn't eject it from here." in text and "Waiting for the HeadRush drive to be ejected ... done." in text and all(l in text for l in IN.LEFT_BEHIND["win32"].split("\n")),
+           "Windows: said plainly, and the app waits until the user has ejected")
+    finally:
+        IN.MIN_MIB, IN.SIZES_MIB = saved_min, saved_sizes
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_storage_system_commands_per_platform():
+    """The exact system commands: read-only and out of the Finder's sight on macOS, udisks on
+    Linux, the Explorer's own Eject on Windows; none needs administrator rights, and an unmount
+    only counts when the volume is really gone."""
+    from hrpatch import inside as IN
+    class Disks:
+        def __init__(self): self.mount = "/Volumes/HEADRUSH"
+        def candidates(self):
+            return [{"id": "/dev/disk9", "vidpid": "0763:5016", "volumes": [{"label": "HeadRush", "mount": self.mount, "dev": "/dev/disk9s1"}]},
+                    {"id": "/dev/disk8", "vidpid": "0763:5017", "volumes": [{"label": "MX5REPORT", "mount": "/Volumes/MX5REPORT", "dev": "/dev/disk8s1"}]}]
+    def make(platform, fail=()):
+        disks, calls = Disks(), []
+        def call(argv, timeout=120):
+            calls.append(" ".join(argv))
+            if any(f in " ".join(argv) for f in fail):
+                return 1, ""
+            if "unmount" in argv: disks.mount = None
+            elif "mount" in argv: disks.mount = "/Volumes/HEADRUSH 1"
+            return 0, ""
+        return IN.Volumes(platform=platform, call=call, disks=disks), calls, disks
+    v, calls, _d = make("darwin")
+    found = v.find()
+    ok(len(found) == 1 and (found[0].mount, found[0].dev, found[0].disk) == ("/Volumes/HEADRUSH", "/dev/disk9s1", "/dev/disk9"), "the MX5's drive is found by the USB identity of the original firmware's USB Transfer")
+    ok(v.remount(found[0], readonly=True) == "/Volumes/HEADRUSH 1" and calls == ["diskutil unmount /dev/disk9s1", "diskutil mount readOnly nobrowse /dev/disk9s1"], f"macOS, read-only: {calls}")
+    del calls[:]
+    ok(v.remount(found[0], readonly=False) and calls == ["diskutil unmount /dev/disk9s1", "diskutil mount nobrowse /dev/disk9s1"], f"macOS, for writing: {calls}")
+    del calls[:]
+    ok(v.eject(found[0]) is True and calls == ["diskutil unmount /dev/disk9s1", "diskutil eject /dev/disk9"] and v.hide("/x/FLEX") and calls[-1] == "chflags hidden /x/FLEX", f"macOS, eject and hide: {calls}")
+    v, calls, _d = make("darwin", fail=("nobrowse",))
+    ok(v.remount(v.find()[0], readonly=True) and calls[-1] == "diskutil mount readOnly /dev/disk9s1" and "mount: without nobrowse" in v.notes, "an older diskutil: the same without nobrowse, noted")
+    v, calls, _d = make("darwin", fail=("unmount",))
+    d = v.find()[0]
+    ok(v.remount(d, readonly=True) is None and v.eject(d) is False, "a refused unmount is not a clean unmount")
+    v, calls, _d = make("linux")
+    d = v.find()[0]
+    ok(v.remount(d, readonly=True) and calls == ["udisksctl unmount -b /dev/disk9s1", "udisksctl mount -b /dev/disk9s1 -o ro"] and v.eject(d) and calls[-1] == "udisksctl unmount -b /dev/disk9s1", f"Linux: {calls}")
+    gone = {"n": 0}
+    def exists(p):
+        gone["n"] += 1; return gone["n"] < 2
+    calls = []
+    w = IN.Volumes(platform="win32", call=lambda argv, timeout=120: (calls.append(argv), (0, ""))[1], disks=Disks(), exists=exists)
+    d = IN.Drive("E:\\", None, "\\\\.\\PhysicalDrive3")
+    ok(not w.can_remount(d) and w.remount(d, True) is None and w.eject(d) is True and calls[0][0] == "powershell.exe" and "ParseName('E:')" in calls[0][-1] and "InvokeVerb('Eject')" in calls[0][-1],
+       "Windows: no re-mount; the eject is the Explorer's own, confirmed by the drive letter going away")
+    ok(w.hide("E:\\FLEX") and calls[-1] == ["attrib", "+h", "+s", "E:\\FLEX"], "Windows: hidden and system")
+    ok(IN._call.__defaults__ == (120,) and "c_env()" in open(os.path.join(ROOT, "hrpatch", "inside.py"), encoding="utf-8").read(), "system tools run with untranslated output")
+
+
+def test_revert_offers_to_delete_the_flex_folder_or_keep_it():
+    from hrpatch import inside as IN
+    work = tempfile.mkdtemp(prefix="hrtest-del-")
+    try:
+        def run(answers, with_flex=True, extra=None):
+            drive = _mx5_drive(os.path.join(work, str(len(os.listdir(work)))))
+            if with_flex:
+                os.makedirs(os.path.join(drive, "FLEX")); open(os.path.join(drive, "FLEX", "FLEX.IMG"), "wb").write(b"\0" * IN.MIB)
+                if extra: open(os.path.join(drive, "FLEX", extra), "wb").write(b"mine")
+            mine = {k: v for k, v in _tree(drive).items() if not k.startswith("FLEX/")}
+            ui = A.UI(); ui.in_tty = ui.out_tty = ui.color = False
+            said = []; ui.say = lambda m="": said.append(m)
+            ui._raw_input = lambda prompt, it=iter(answers): (said.append(prompt), next(it))[1]
+            vols = _FakeVols(drive)
+            res = IN.offer_delete(ui, vols=vols, sleep=lambda s: None, now=lambda: 0.0)
+            ok({k: v for k, v in _tree(drive).items() if not k.startswith("FLEX/")} == mine, "the MX5's own files are never touched")
+            return res, drive, "\n".join(said), vols
+        res, drive, text, vols = run(["leave"])
+        ok(res == "none" and vols.calls == [] and os.path.isdir(os.path.join(drive, "FLEX")), "leave: nothing is looked at")
+        res, drive, text, vols = run(["look", "keep", "synced"])
+        ok(res == "kept" and os.path.isfile(os.path.join(drive, "FLEX", "FLEX.IMG")) and vols.calls == ["eject"] and "The FLEX folder takes 1 MB." in text, "keep")
+        res, drive, text, vols = run(["look", "delete", "synced"])
+        ok(res == "deleted" and not os.path.exists(os.path.join(drive, "FLEX")) and vols.calls == ["eject"] and "deleting erases the Flex files in it" in text, "delete: the folder is gone, then eject and Sync")
+        res, drive, text, vols = run(["look", "delete", "synced"], extra="PRIVATE note.txt")
+        ok(res == "kept" and os.path.isfile(os.path.join(drive, "FLEX", "PRIVATE note.txt")) and "could not be deleted" in text, "a FLEX folder holding anything else is not removed")
+        res, drive, text, vols = run(["look", "synced"], with_flex=False)
+        ok(res == "none" and "There is no FLEX folder" in text, "no FLEX folder: said")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_slow_usb_is_named_before_an_install_and_after_a_usb_test():
+    """libusb reports the MX5 at full speed (USB 1.1): the install says so before anything is
+    sent, with the likely cause and the fix, and lets the user check again or go on; the USB test
+    says "works, but slow". A high-speed link, or a speed that cannot be told, says nothing."""
+    from hrpatch import fastboot_usb as FU
+    def run(speeds, answers):
+        ui = A.UI(); ui.in_tty = ui.out_tty = ui.color = False
+        said = []; ui.say = lambda m="": said.append(m)
+        ui._raw_input = lambda prompt, it=iter(answers): (said.append(prompt), next(it))[1]
+        it, waits = iter(speeds), []
+        went_slow = A._warn_slow_usb(ui, "an install", slow=lambda: next(it) in FU.SLOW_SPEEDS, wait=lambda u: waits.append(1))
+        return went_slow, "\n".join(said), waits
+    slow, text, waits = run([3], [])
+    ok(slow is False and text == "" and waits == [], "high speed: nothing is said")
+    slow, text, waits = run([None], [])
+    ok(slow is False and text == "", "a speed that cannot be told: nothing is said")
+    slow, text, waits = run([2, 3], ["check"])
+    ok(slow is False and waits == [1] and "This USB connection is slow. The MX5 has connected at the old USB 1.1 speed," in text
+       and "about 12 times slower than normal: an install takes 8 to 9 minutes instead" in text
+       and "the cable was plugged in while the MX5 restarted into" in text and "wait until the MX5 shows the update screen" in text, f"full speed: named, with cause and fix; after re-plugging it is checked again: {text}")
+    slow, text, waits = run([2], ["continue"])
+    ok(slow is True and waits == [] and "Going on over the slow connection." in text, "or the user goes on slowly")
+    slow, text, waits = run([1, 2, 3], ["check", "check"])
+    ok(slow is False and waits == [1, 1] and text.count("This USB connection is slow.") == 2, "low speed counts as slow too, and it asks as often as needed")
+    ok(FU.SLOW_SPEEDS == (1, 2) and FU._Usb.SPEEDS[2].startswith("full") and FU._Usb.SPEEDS[3].startswith("high"), "libusb's codes: 1 low, 2 full are slow; 3 high is not")
+    saved = FU.shared_usb
+    try:
+        class Usb:
+            def __init__(self, n, sp): self.n, self.sp = n, sp
+            def forget(self): pass
+            def find(self): return [object()] * self.n
+            def speed(self, found): return self.sp
+        FU.shared_usb = lambda: Usb(1, 2)
+        ok(FU.link_speed() == 2, "one device: its speed")
+        FU.shared_usb = lambda: Usb(2, 2)
+        ok(FU.link_speed() is None, "two devices: not told")
+        def broken(): raise FU.TransportError("no libusb")
+        FU.shared_usb = broken
+        ok(FU.link_speed() is None, "no libusb: not told, never an error")
+    finally:
+        FU.shared_usb = saved
+    code = open(os.path.join(ROOT, "hrpatch", "app.py"), encoding="utf-8").read()
+    inst = code[code.index("def install(args):"):code.index("def restore(args):")]
+    ok(inst.index("_warn_slow_usb(ui") < inst.index("_load_unlock(ui, mx5)") < inst.index("_flash_with_timer("), "the install warns before the unlock and before anything is sent")
+    usb = code[code.index("def usb_test(args):"):]
+    ok('"The USB connection works, but slow (' in usb and "_say_slow_usb(ui" in usb, "the USB test: works, but slow, with the same explanation")
+
+
+
+def test_ci_runs_the_suites_on_linux_next_to_the_platform_builds():
+    """The shell scripts made for the MX5 are only RUN by the tests on Linux. CI has a small job
+    for that: every suite, test_check first, with BusyBox for the MX5's awk, no SKIP allowed,
+    needing no platform build, and no installer is published unless it passed."""
+    wf = open(os.path.join(ROOT, ".github", "workflows", "desktop.yml"), encoding="utf-8").read()
+    job = wf[wf.index("\n  suites-linux:\n"):wf.index("\n  publish:\n")]
+    ok("runs-on: ubuntu-" in job and "needs:" not in job, "a Linux job that waits for no other job")
+    ok(job.index("python tests/test_check.py") < job.index("for t in roundtrip desktop spaces privacy; do") and 'python "tests/test_$t.py"' in job, "all five suites, test_check first")
+    ok("busybox-static" in job and "LC_ALL: C" in job and job.count('grep -n') == 2 and "SKIP" in job, "BusyBox's awk, untranslated tool output, and a SKIP fails it")
+    ok("needs: [compare, suites-linux]" in wf, "publishing waits for it")
 
 
 if __name__ == "__main__":

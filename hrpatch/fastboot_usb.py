@@ -511,6 +511,22 @@ def shared_usb():
         return _shared
 
 
+SLOW_SPEEDS = (1, 2)       # libusb's codes for low speed and full speed (USB 1.1)
+
+
+def link_speed():
+    """libusb's speed code for the ONE device in update mode, or None when that cannot be told
+    (libusb not usable, no device, more than one). Reads the device list only: nothing is opened,
+    claimed or sent."""
+    try:
+        usb = shared_usb()
+        usb.forget()
+        found = usb.find()
+        return usb.speed(found[0]) if len(found) == 1 else None
+    except Exception:
+        return None
+
+
 _TIMED_OUT = object()
 
 def bounded(what, fn, *args, deadline=CLOSE_DEADLINE):
@@ -760,11 +776,15 @@ class _Usb:
     SPEEDS = {1: "low (1.5 Mbit/s)", 2: "full (12 Mbit/s, USB 1.1)", 3: "high (480 Mbit/s, USB 2)",
               4: "super (5 Gbit/s, USB 3)", 5: "super+ (10 Gbit/s)"}
 
+    def speed(self, found):
+        """libusb's speed code for the device: 1 low, 2 full, 3 high, 4 super, 5 super+, 0 unknown."""
+        self.lib.libusb_get_device_speed.argtypes = [c_void_p]
+        return int(self.lib.libusb_get_device_speed(found.dev))
+
     def describe(self, found):
         """One line about the device for the log: speed, interface, endpoints (never the serial)."""
         try:
-            self.lib.libusb_get_device_speed.argtypes = [c_void_p]
-            sp = self.lib.libusb_get_device_speed(found.dev)
+            sp = self.speed(found)
             speed = self.SPEEDS.get(sp, f"unknown ({sp})")
         except Exception as e:
             speed = f"unknown ({e})"

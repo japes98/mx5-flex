@@ -76,6 +76,152 @@ mask() {
         -e 's/\(setenv  *[A-Za-z0-9_.]*[Ss]erial[A-Za-z0-9_.#]*  *\)[^ ;]*/\1<masked>/g'
 }
 
+# ---- DUAL BOOT GROUNDWORK, question 1 of 3: which footswitches were held at power-on?
+# READ-ONLY, and asked as early as this test can: before the long wait below.
+#
+# The footswitches belong to the control surface, a separate microcontroller that shows up as a USB
+# MIDI device ("HG04 Control Surface"). Both HeadRush apps ask it this same question at every
+# start, every 100 ms until it answers (requestPowerOnButtonState in
+# /usr/Evil/Assignments/HG04_Control_Surface_MIDI_1_Device.qml):
+#       F0 00 01 05 00 1A 41 00 00 F7
+# and it answers with one byte, one bit per control held when it got power:
+#       F0 00 01 05 00 1A 41 00 01 xx F7     FS1=01 FS2=02 FS3=04 encoder=10 pedal toe switch=20
+# What follows an answer (a factory reset on 06, the production test on 11) is done BY THE APP,
+# in that same script, and the app does not run in the test system. Nothing here acts on the
+# answer: it is written to the report and that is all.
+#
+# The ten bytes below are a constant and are sent ONCE. Nothing else is ever written to the
+# controller from this script. (Its update mode is a DIFFERENT message, ... 1A 72 ..., which the
+# build strips from the app's script and which must never appear here: a test holds that.)
+# The controller gives the real answer only to the first question after it got power and "nothing
+# held" (00) after that, until it loses power. So this question uses the answer up for THIS start
+# of the test system, where nobody else wants it. Every way out of the test system goes through
+# update mode, which means turning the MX5 off and on, so the next normal start is not affected.
+FS_WAIT_S="${AZ01_FS_WAIT_S:-20}"          # how long to wait for the controller to appear (1 s steps)
+FS_REPLY_S="${AZ01_FS_REPLY_S:-3}"         # how long to wait for its answer
+FS_CARD="${AZ01_FS_CARD:-Control Surface}"
+FS_RAW="$PROBE_DIR/fs.raw"
+FS_KV="$PROBE_DIR/fs.kv"
+up_s() { awk '{ print $1; exit }' "$PROC/uptime" 2>/dev/null; }
+fs_dev=""; fs_dev_up=""; fs_waited=0
+while :; do
+    c=$(awk -v w="$FS_CARD" 'index($0, w) && $1 ~ /^[0-9]+$/ { print $1; exit }' "$PROC/asound/cards" 2>/dev/null)
+    if [ -n "$c" ] && [ -e "$DEV/snd/midiC${c}D0" ]; then fs_dev="$DEV/snd/midiC${c}D0"; fs_dev_up=$(up_s); break; fi
+    [ "$fs_waited" -ge "$FS_WAIT_S" ] && break
+    fs_waited=$((fs_waited + 1)); sleep 1
+done
+: > "$FS_KV" 2>/dev/null || true
+if [ -n "$fs_dev" ]; then
+    (
+        # In a subshell: a device that cannot be opened ends the subshell, not the test.
+        exec 3<>"$fs_dev" || exit 0
+        : > "$FS_RAW"
+        dd bs=1 count=64 <&3 >> "$FS_RAW" 2>/dev/null &        # listen first, so the answer cannot be missed
+        rd=$!
+        sent=$(up_s)
+        printf '\360\000\001\005\000\032\101\000\000\367' >&3    # F0 00 01 05 00 1A 41 00 00 F7, once
+        echo "asked=yes"; echo "sent=$sent"
+        msg=""; reply=""; t=0
+        while [ "$t" -lt "$((FS_REPLY_S * 10))" ]; do
+            msg=$(od -An -v -tx1 "$FS_RAW" 2>/dev/null | tr -s ' \n' '  ' | awk '{
+                for (i = 1; i + 10 <= NF; i++)
+                    if ($i == "f0" && $(i+1) == "00" && $(i+2) == "01" && $(i+3) == "05" && $(i+4) == "00" && $(i+6) == "41")
+                        for (j = i + 7; j <= NF; j++)
+                            if ($j == "f7") {
+                                if (j < i + 10) break            # too short to carry the answer
+                                out = $i; for (k = i + 1; k <= j; k++) out = out " " $k
+                                print out; exit
+                            }
+            }')
+            if [ -n "$msg" ]; then reply=$(up_s); break; fi
+            t=$((t + 1)); sleep 0.1 2>/dev/null || { sleep 1; t=$((t + 9)); }
+        done
+        kill "$rd" 2>/dev/null; wait "$rd" 2>/dev/null
+        exec 3>&- 2>/dev/null
+        echo "bytes=$(wc -c < "$FS_RAW" 2>/dev/null | tr -cd '0-9')"
+        if [ -n "$msg" ]; then
+            echo "reply=$reply"; echo "hex=$msg"
+            echo "value=$(echo "$msg" | awk '{ print $10 }')"
+        else
+            echo "raw=$(od -An -v -tx1 "$FS_RAW" 2>/dev/null | tr -s ' \n' '  ' | cut -c1-96)"
+        fi
+    ) > "$FS_KV" 2>/dev/null &
+    ask=$!
+    # Bounded: if opening the controller's device ever blocked (someone else holding it), the
+    # question is given up and the rest of the test goes on.
+    n=0
+    while kill -0 "$ask" 2>/dev/null && [ "$n" -lt "$((FS_REPLY_S + 5))" ]; do n=$((n + 1)); sleep 1; done
+    kill "$ask" 2>/dev/null; wait "$ask" 2>/dev/null
+fi
+fs_get() { sed -n "s/^$1=//p" "$FS_KV" 2>/dev/null | head -n 1; }
+fs_sent_up=$(fs_get sent | tr -cd '0-9.'); fs_reply_up=$(fs_get reply | tr -cd '0-9.')
+fs_reply_hex=$(fs_get hex | tr -cd '0-9a-f '); fs_value=$(fs_get value | tr -cd '0-9a-f'); fs_bytes=$(fs_get bytes | tr -cd '0-9')
+fs_raw=$(fs_get raw | tr -cd '0-9a-f ')
+fs_was_asked=$(fs_get asked); rm -f "$FS_RAW" "$FS_KV" 2>/dev/null || true
+fs_asked=no; fs_why=no-controller; fs_held=""; fs_reply_ms=""
+if [ -n "$fs_dev" ]; then
+    fs_why=open-failed
+    if [ "$fs_was_asked" = yes ]; then
+        fs_asked=yes; fs_why=no-reply
+        if [ -n "$fs_value" ] && [ "${#fs_value}" = 2 ]; then
+            fs_why=ok
+            [ -n "$fs_sent_up" ] && [ -n "$fs_reply_up" ] && fs_reply_ms=$(awk -v a="$fs_sent_up" -v b="$fs_reply_up" 'BEGIN { printf "%d", (b - a) * 1000 + 0.5 }' 2>/dev/null)
+            v=$((0x$fs_value))
+            [ "$((v & 1))" -ne 0 ] && fs_held="$fs_held 1"
+            [ "$((v & 2))" -ne 0 ] && fs_held="$fs_held 2"
+            [ "$((v & 4))" -ne 0 ] && fs_held="$fs_held 3"
+            [ "$((v & 16))" -ne 0 ] && fs_held="$fs_held encoder"
+            [ "$((v & 32))" -ne 0 ] && fs_held="$fs_held toe"
+            fs_held=$(echo $fs_held | tr ' ' '+'); [ -n "$fs_held" ] || fs_held=none
+        fi
+    fi
+fi
+# the wait above comes out of the wait below, so the test takes no longer when a part is missing
+[ "$PROBE_WAIT_SLEEP" -gt 0 ] 2>/dev/null && PROBE_WAIT_TRIES=$((PROBE_WAIT_TRIES - fs_waited / PROBE_WAIT_SLEEP))
+[ "$PROBE_WAIT_TRIES" -ge 1 ] || PROBE_WAIT_TRIES=1
+
+# ---- DUAL BOOT GROUNDWORK, question 2 of 3: could this kernel hand over to another system (kexec)?
+# ONLY LOOKS: reads two files in /sys, the kernel's configuration if the kernel carries it, and
+# whether a kexec program exists. Nothing is loaded and the program is NOT run, not even for its
+# version; no kexec_load, no reboot call of any kind.
+KEXEC_PATHS="${AZ01_KEXEC_PATHS:-/usr/sbin/kexec /sbin/kexec /usr/bin/kexec /bin/kexec}"
+kx_loaded=absent; [ -e "$SYS/kernel/kexec_loaded" ] && kx_loaded=$(head -c 8 "$SYS/kernel/kexec_loaded" 2>/dev/null | tr -cd '0-9')
+kx_crash=absent; [ -e "$SYS/kernel/kexec_crash_loaded" ] && kx_crash=$(head -c 8 "$SYS/kernel/kexec_crash_loaded" 2>/dev/null | tr -cd '0-9')
+kx_tool=none
+for p in $KEXEC_PATHS; do
+    if [ -f "$p" ] && [ -x "$p" ]; then kx_tool=$p; break; fi
+done
+kx_cpu1=no; [ -e "$SYS/devices/system/cpu/cpu1/online" ] && kx_cpu1=yes      # a core can be taken offline
+kx_fdt=no; [ -e "$SYS/firmware/fdt" ] && kx_fdt=yes                          # the device tree as the bootloader passed it
+kx_config=absent; kx_config_lines=""
+if [ -e "$PROC/config.gz" ]; then
+    kx_config=unreadable
+    cfg=$( { zcat "$PROC/config.gz" 2>/dev/null || gunzip -c "$PROC/config.gz" 2>/dev/null; } | grep -E "^(# )?CONFIG_(KEXEC|KEXEC_CORE|KEXEC_FILE|ATAGS|ARM_ATAG_DTB_COMPAT|HOTPLUG_CPU|SMP|PM_SLEEP_SMP)[= ]")
+    if [ -n "$cfg" ]; then
+        kx_config=present
+        for k in KEXEC KEXEC_CORE KEXEC_FILE ATAGS ARM_ATAG_DTB_COMPAT HOTPLUG_CPU SMP PM_SLEEP_SMP; do
+            v=$(echo "$cfg" | sed -n "s/^CONFIG_$k=\([ymn0-9]*\).*/\1/p" | head -n 1)
+            kx_config_lines="$kx_config_lines
+result dualboot_config_$(echo "$k" | tr 'A-Z' 'a-z')=${v:-not-set}"
+        done
+    fi
+fi
+dualboot_kexec=no; [ "$kx_loaded" != absent ] && dualboot_kexec=yes
+
+# ---- DUAL BOOT GROUNDWORK, question 3 of 3: how much room is left in the system slot? Read-only:
+# the size of the partition this system runs from, and df of its filesystem.
+ROOT_MP="${AZ01_ROOT_MP:-/}"
+rootfs_slot_kb=""; rootfs_fs_kb=""; rootfs_used_kb=""; rootfs_free_kb=""
+mm=$(awk -v m="$ROOT_MP" '$5 == m { print $3; exit }' "$PROC/self/mountinfo" 2>/dev/null | tr -cd '0-9:')
+if [ -n "$mm" ] && [ -r "$SYS/dev/block/$mm/size" ]; then
+    v=$(head -c 20 "$SYS/dev/block/$mm/size" 2>/dev/null | tr -cd '0-9'); [ -n "$v" ] && rootfs_slot_kb=$((v / 2))
+fi
+v=$(df -k -P "$ROOT_MP" 2>/dev/null | tail -n 1 | awk '{ print $(NF-4) " " $(NF-3) " " $(NF-2) }' | tr -cd '0-9 ')
+if [ -n "$v" ]; then
+    set -- $v
+    rootfs_fs_kb="${1:-}"; rootfs_used_kb="${2:-}"; rootfs_free_kb="${3:-}"
+fi
+
 # The sound card and the USB control surface appear LATE (DT codec probe; USB enumeration), so a
 # probe that reads once early can wrongly report them missing. Load the ALSA sequencer (benign; no
 # hardware driver) and BOUNDED-wait for the HG04 card AND the seq port before reading. No `timeout`
@@ -523,6 +669,12 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo "result stock_usb_img=$stock_usb_img"
     echo "result stock_usb_img_bytes=$stock_usb_img_bytes"
     echo "result stock_usb_img_kb=$stock_usb_img_kb"
+    # is the stock drive's file fully allocated (within 4 MiB), or only partly (a sparse file: what a computer writes into the drive's empty space then takes real space on this partition)
+    stock_usb_img_reserved=none
+    if [ "$stock_usb_img" = yes ]; then
+        if [ "$((stock_usb_img_kb + 4096))" -ge "$((stock_usb_img_bytes / 1024))" ]; then stock_usb_img_reserved=full; else stock_usb_img_reserved=partial; fi
+    fi
+    echo "result stock_usb_img_reserved=$stock_usb_img_reserved"
     echo "result data_reserved_kb=$data_reserved_kb"
     echo "result space_free_mib=$space_free_mib"
     echo "result space_effective_mib=$space_effective_mib"
@@ -539,6 +691,31 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo "result board_overlay_file=$overlay_file"
     echo "result failed_units=$failed_units"
     echo "result waited=${waited}s"
+    echo "result dualboot_kexec=$dualboot_kexec"
+    echo "result dualboot_kexec_loaded=$kx_loaded"
+    echo "result dualboot_kexec_crash_loaded=$kx_crash"
+    echo "result dualboot_kexec_tool=$kx_tool"
+    echo "result dualboot_cpu1_can_go_offline=$kx_cpu1"
+    echo "result dualboot_fdt=$kx_fdt"
+    echo "result dualboot_config=$kx_config"
+    [ -n "$kx_config_lines" ] && echo "$kx_config_lines" | grep "^result "
+    echo "result dualboot_fs_asked=$fs_asked"
+    echo "result dualboot_fs_why=$fs_why"
+    echo "result dualboot_fs_waited_s=$fs_waited"
+    echo "result dualboot_fs_controller_up_s=$fs_dev_up"
+    echo "result dualboot_fs_sent_up_s=$fs_sent_up"
+    echo "result dualboot_fs_reply_up_s=$fs_reply_up"
+    echo "result dualboot_fs_reply_ms=$fs_reply_ms"
+    echo "result dualboot_fs_reply_hex=$fs_reply_hex"
+    echo "result dualboot_fs_value=$fs_value"
+    echo "result dualboot_fs_held=$fs_held"
+    echo "result dualboot_fs_no_reply_s=$( [ "$fs_why" = no-reply ] && echo "$FS_REPLY_S" )"
+    echo "result dualboot_fs_bytes_received=$fs_bytes"
+    echo "result dualboot_fs_raw=$fs_raw"
+    echo "result rootfs_slot_kb=$rootfs_slot_kb"
+    echo "result rootfs_fs_kb=$rootfs_fs_kb"
+    echo "result rootfs_used_kb=$rootfs_used_kb"
+    echo "result rootfs_free_kb=$rootfs_free_kb"
     echo
     echo "=== BOARD: device-tree model + compatible ==="
     echo "board_name: $board_name_words   (from the U-Boot environment, as the boot script sees it; board=$env_board)"
@@ -778,6 +955,9 @@ fi
             echo "--- key lines: the usb guard in this start (allowed or refused, and the free space it counted) ---"
             v=$(journalctl -D "$PREV_JOURNAL" -b "$b" -u az01-hybrid-usb-guard.service --no-pager --no-hostname 2>/dev/null | grep "az01-hybrid-usb-guard" | tail -n 6)
             if [ -n "$v" ]; then printf '%s\n' "$v"; else echo "(the usb guard logged nothing in this start: it did not run)"; fi
+            echo "--- key lines: the drive inside the MX5 drive in this start (used or not and why, how long the map took, memory before the app and at shutdown) ---"
+            v=$(journalctl -D "$PREV_JOURNAL" -b "$b" -u az01-hybrid-inside.service -o cat --no-pager 2>/dev/null | grep "^az01-hybrid-inside: " | tail -n 12)
+            if [ -n "$v" ]; then printf '%s\n' "$v"; else echo "(nothing logged: a firmware from before this step, or the step did not run)"; fi
             echo "--- key lines of the whole start (at most 120, the first ones first) ---"
             journalctl -D "$PREV_JOURNAL" -b "$b" --no-pager --no-hostname 2>&1 | grep -v -F "$PREV_NOISE" | grep -E "$PREV_KEY" | head -n 120
             echo "--- evil.service and az01-hybrid-usb-guard.service (the last lines) ---"
@@ -821,6 +1001,7 @@ publish "$PROBE_HEAD" "$PROBE_PREV" "$PROBE_DATA" "$PROBE_TAIL"
 # is already on the disk if systemd ends the unit first. The scan prints key=value lines; only
 # keys with plain numbers or words are let through.
 PROBE_FS="$PROBE_DIR/probe.fs"
+INSIDE_SCRIPT="${AZ01_INSIDE_SCRIPT:-/usr/local/sbin/az01-hybrid-inside.sh}"
 {
     stock_fs=missing
     : > "$PROBE_FS.kv" 2>/dev/null || true
@@ -849,6 +1030,21 @@ PROBE_FS="$PROBE_DIR/probe.fs"
     echo "dirty: yes when the boot sector's dirty bit is set (dirty_boot) or FAT entry 1 lacks its clean-shutdown bit (dirty_fat). fat_hard_error: FAT entry 1 lacks its no-disk-error bit."
     echo "fats / fats_match: how many copies of the FAT there are, and whether the second is byte for byte the first (single = there is only one)."
     echo "flex_img: is there a file flex.img in a folder FLEX at the top of the drive (yes, no, no-folder). With yes: its size (flex_img_bytes), the clusters of its chain, in how many unbroken pieces they lie (flex_img_pieces), and whether the chain fits the size (flex_img_chain)."
+    echo
+    echo "=== INSIDE THE MX5 DRIVE: would Flex Prime use FLEX/flex.img as its USB drive (read-only: nothing is written, mounted or checked) ==="
+    if [ -x "$INSIDE_SCRIPT" ] && [ "$stock_usb_img" = yes ]; then
+        AZ01_STAGE_MP="$DATA_STAGE" AZ01_STOCK_IMG="$DATA_STAGE/Evil/usb.img" AZ01_DATA_MP="$DATA_STAGE/$DATA_NS" AZ01_INSIDE_RUN="$PROBE_DIR/inside" \
+            "$INSIDE_SCRIPT" check 2>/dev/null < /dev/null | grep -E "^[a-z_]+=[A-Za-z0-9-]+$" | head -n 20 | sed -e 's/^/result inside_/'
+    else
+        echo "result inside_map=not-run"
+    fi
+    echo "--- what the lines mean ---"
+    echo "inside_flex_img: yes, no (a folder FLEX without the file), no-folder, unknown (the drive failed a check before its folders were read)."
+    echo "inside_map: yes = every check held and a READ-ONLY map of the file was built on a read-only loop and removed again; no = not built, and inside_reason says why (ok when built)."
+    echo "inside_scan_ms / inside_map_ms: how long reading the FAT and the folders took, and how long making and removing the map took. inside_mib, inside_pieces: the file's size and in how many unbroken runs it lies."
+    echo "inside_dio: 1 when the kernel took direct I/O for the loop under the map, 0 when not, unknown when no map was built."
+    echo "inside_verified: yes when this exact map already passed the whole-file comparison in a Flex Prime start (that comparison reads the file twice and is not run in this test)."
+    echo "inside_last_mode / inside_last_reason / inside_last_total_ms / inside_last_scan_ms: what the last Flex Prime start used (inside, alongside, none = no such start yet), why, and how long its map step took."
     echo
 } > "$PROBE_FS" 2>&1 || true
 publish "$PROBE_HEAD" "$PROBE_PREV" "$PROBE_FS" "$PROBE_DATA" "$PROBE_TAIL"

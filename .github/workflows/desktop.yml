@@ -310,9 +310,47 @@ jobs:
           print("COMPARE OK: all of", ", ".join(want), "built the same firmware and the same check image, and both are the pinned known-good ones")
           PY
 
-  # The installers become downloads only here, after compare passed for all platforms.
+  # ---- the test suites on Linux. Small, and independent of the platform builds above (it builds
+  # no tools and no app, and starts at once, next to them). It is the only leg that RUNS the shell
+  # scripts made for the MX5: the hardware test's probe, its read-only scan of the stock drive, and
+  # the "Inside the MX5 drive" map builder (hrpatch/assets/az01-*.sh). The macOS and Windows legs
+  # leave those tests out by name, so without this job they would run on one developer machine
+  # only. BusyBox is installed so the map reader also runs with the awk the MX5 has. On Linux
+  # nothing may be skipped: a SKIP line fails the job. No installer is published unless it passed.
+  suites-linux:
+    name: suites (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      LC_ALL: C
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Tools the suites use (e2fsprogs, 7-Zip, BusyBox)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends e2fsprogs p7zip-full busybox-static
+      - name: The MX5's shell scripts first (tests/test_check.py)
+        run: |
+          set -o pipefail
+          python tests/test_check.py 2>&1 | tee check.log
+          if grep -n "SKIP" check.log; then echo "::error::a test was skipped on Linux"; exit 1; fi
+      - name: The other suites
+        run: |
+          set -o pipefail
+          rc=0
+          for t in roundtrip desktop spaces privacy; do
+            python "tests/test_$t.py" 2>&1 | tee "$t.log" || rc=1
+            if grep -n "^ *SKIP" "$t.log"; then echo "::error::test_$t skipped a test on Linux"; rc=1; fi
+          done
+          exit $rc
+
+  # The installers become downloads only here, after compare passed for all platforms and the
+  # Linux suites passed.
   publish:
-    needs: compare
+    needs: [compare, suites-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -327,7 +365,7 @@ jobs:
   # Whatever happened above (a failure or a cancel included), the held installers are deleted, so
   # an installer that was not compared can never be picked up from this run.
   discard:
-    needs: [build, compare, publish]
+    needs: [build, compare, publish, suites-linux]
     if: always()
     runs-on: ubuntu-latest
     permissions:

@@ -15,14 +15,19 @@ Run Flex Prime firmware on your HeadRush MX5.
 > only to say what this works with.
 >
 > **MX5 only.** Don't use this on a Gigboard, Pedalboard or any other HeadRush pedal.
-> The tool can't tell them apart yet, and it could brick them.
+> MX5-flex refuses updater files that aren't the MX5's and the Flex Prime's, but it knows
+> the pedal on the USB cable only by its bootloader version (0.4), its power source and
+> the size of its system drive. Nobody has checked whether another HeadRush pedal would
+> fail those checks, so one might pass them, and MX5 firmware written to it could brick it.
 >
 > **Changing firmware can brick your MX5 and may void your warranty.** HeadRush's
 > license terms may not allow it either. Whether to do it is your decision, and you're
 > responsible for any damage or lost data. There is no warranty of any kind.
 >
-> **Tested on one MX5.** It's designed to be as safe and reversible as possible, and it can
-> put the original MX5 2.7 firmware back, but neither is guaranteed.
+> **Tested on several MX5s.** It has worked on the author's MX5 and on community testers'
+> units, installed from Macs and from Windows PCs. It's designed to be as safe and reversible
+> as possible, and it can put the original MX5 2.7 firmware back, but neither is guaranteed.
+> It stops with a clear reason if your unit differs from what it was tested on.
 >
 > **Please don't ask HeadRush for help with this firmware.** Put the original firmware
 > back first, or [open an issue here](https://github.com/japes98/mx5-flex/issues).
@@ -34,20 +39,23 @@ Run Flex Prime firmware on your HeadRush MX5.
 
 ## What you get
 
-Flex Prime 5.2.0 on your MX5, including Neural Amp Modeler (NAM) support. These
-all work on the MX5 we tested: sound, touchscreen, knobs, footswitches, lights,
-expression pedal, looper, drums, practice tool, NAM, USB Transfer and saved
+Flex Prime 5.2 (5.2.0) on your MX5, including Neural Amp Modeler (NAM) support. These
+all work on the MX5s it has been tested on: sound, touchscreen, knobs, footswitches,
+lights, expression pedal, looper, drums, practice tool, NAM, USB Transfer and saved
 presets.
+
+It comes with one drum kit and one practice song, which is what the Flex Prime firmware
+itself provides. Add more by USB Transfer.
 
 ## What's different from a real Flex Prime
 
 - **No Wi-Fi, Bluetooth or cloud features.** The MX5 doesn't appear to have the
   hardware. Add NAM files, drum kits and songs by USB Transfer instead.
-- **One drum kit and one practice song are included.** HeadRush lists 16 kits for
-  the Flex Prime, but its firmware file only contains one. You can add more by
-  USB Transfer.
 - **Updates from the MX5's menu do nothing.** Use this tool to change firmware.
-- **USB Transfer space is 256 MB.**
+- **USB Transfer space is smaller.** Flex Prime's own drive is 48 to 256 MB when it sits
+  Alongside the MX5's own drive, depending on the free space there, or the size you choose
+  when it sits Inside it (limited on MX5s whose drive is only partly reserved). See
+  [Storage](#storage-where-flex-primes-drive-lives).
 - **The lock screen and release notes say this is unofficial firmware.** To change
   the lock screen picture, replace `LockScreenLogo.png` on the HeadRush drive using
   USB Transfer. Ours is a 500 × 288 PNG. (Flex only copies our picture onto the drive
@@ -57,7 +65,10 @@ presets.
 ## Not tested
 
 - **USB audio** (using the MX5 as a sound card for your computer).
-- **Factory reset.** Avoid it for now: it may erase files you've added.
+
+**Factory reset** (hold footswitches 2 and 3 while you turn the MX5 on) has been run on an
+MX5. It erases the files you added to Flex Prime's drive, like on a real Flex Prime. With
+the drive Inside, it reformats that inner drive only and leaves the MX5's own files alone.
 
 ## How it works, and why it's built to be safe
 
@@ -70,7 +81,7 @@ Think of the MX5 as a small computer with three parts:
 - **A separate drive for your stuff:** rigs, presets, IRs and settings.
 
 The MX5 and the Flex Prime use the same processor, so the Flex Prime's system can run
-on the MX5. MX5-flex takes the Flex Prime system out of HeadRush's own Flex Prime 5.2.0
+on the MX5. MX5-flex takes the Flex Prime system out of HeadRush's own Flex Prime 5.2 (5.2.0)
 updater and adds two small files from HeadRush's MX5 2.7 updater: the startup
 instructions and the map of the MX5's hardware. It also makes a few small changes so it
 fits the MX5, such as the control mapping and blocking in-app updates. The Flex Prime
@@ -80,8 +91,12 @@ app itself is not modified at all. Then it writes the result to the MX5's system
 
 - **The startup chip is never touched,** so update mode always works, even if an
   install goes wrong.
-- **Only the system drive is ever written.** Your rigs and settings live on the other
+- **An install writes only the system drive.** Your rigs and settings live on the other
   drive, so they're still there when you go back.
+- **The MX5's own files are never changed or deleted.** There is one thing the app may add
+  to the MX5's own drive, and only if you choose it: a single file, `FLEX/FLEX.IMG`, that
+  holds Flex Prime's drive ("Inside"). It is written through the original firmware's own
+  USB Transfer, like any file you copy there yourself.
 - **Going back writes HeadRush's original MX5 2.7 system back to the system drive,**
   taken straight from HeadRush's own updater. It's the same system every MX5 on 2.7 has.
 - **Nothing is downloaded from us.** Everything is built on your own computer from
@@ -98,8 +113,10 @@ given the MX5's own boot pieces.
 
 **What the install actually is.** It keeps the **MX5's own bootloader untouched**
 (the golden safety rule), keeps the MX5's boot script and HG04 device tree, and
-puts the Flex Prime system on top. Only the **rootfs** partition is ever written —
-the tool physically cannot write any other partition.
+puts the Flex Prime system on top. In update mode only the **rootfs** partition is ever
+written — the flasher physically cannot write any other partition. (The optional Inside
+drive is not written in update mode: it is one ordinary file on the MX5's USB drive,
+copied while the original firmware runs.)
 
 **Built from your updaters.** MX5-flex opens each official updater, verifies it with
 the updater's own checksums, and changes the Flex rootfs **in place** so every
@@ -122,11 +139,13 @@ pedal's bootloader and power. If anything differs, it stops with a specific reas
   your rigs and settings. The install asks: "Did HeadRush's updater finish, and did your MX5
   start normally afterwards?" If the answer is no, get your MX5 working with HeadRush's
   updater first.
-- A **Mac or Linux computer** (on Windows, use WSL2 — Ubuntu). A USB cable to the
-  MX5. A guitar, to check the sound after.
+- A **Mac or a Windows PC**. The desktop app runs natively on both. (The terminal tool
+  runs on macOS and Linux; on Windows it needs WSL2 with Ubuntu, so use the desktop app
+  there.) A USB cable to the MX5. A guitar, to check the sound after.
 - **Both official HeadRush updaters, the Mac `.zip` version of each:** the
-  **MX5 2.7** updater and the **Flex Prime 5.2.0** updater, from
-  [headrushfx.com/downloads](https://www.headrushfx.com/downloads). Use the Mac
+  **MX5 2.7** updater and the **Flex Prime 5.2 (5.2.0)** updater, from
+  [headrushfx.com/downloads](https://www.headrushfx.com/downloads). HeadRush's page
+  lists it as "5.2"; the downloaded file is named 5.2.0. Use the Mac
   `.zip` whatever computer you're on. The tool only reads these files and never runs
   them, so the Mac version works on any computer.
 - **Safari may unzip the downloads for you**, leaving
@@ -141,12 +160,45 @@ pedal's bootloader and power. If anything differs, it stops with a specific reas
   Windows, with nothing extra to install: it carries its own 7-Zip.
 
 MX5-flex ships **no HeadRush firmware** — you provide the two updaters and it
-builds everything on your own computer. The toolkit runs on macOS and Linux (and on
-Windows under WSL2); it has only been run against a real MX5 on a Mac.
+builds everything on your own computer. Installs have worked from Macs and from
+Windows PCs.
 
-## Set up (one step)
+**Known issue:** some older Intel USB 3 (xHCI) controllers drop the connection during
+the install. HeadRush's own updater fails on them too. Try another USB port or another
+computer.
 
-Download or clone this toolkit, then from its folder run:
+**Tip:** plug in USB *after* the update screen appears. If the cable is already in while
+the MX5 restarts into update mode, the connection can fall back to slow USB 1.1. The app
+tells you when that has happened; unplug and plug in again.
+
+## Install
+
+The **desktop app** is the easiest way: **[download it](https://github.com/japes98/mx5-flex/releases)**
+and follow the **[install guide with screenshots](docs/INSTALL.md)**. Nothing is written to
+your MX5's system until you type **FLASH**.
+
+The app opens with a short introduction: what it will do, and the question whether
+HeadRush's own updater finished on your MX5. Then it walks you through four steps:
+
+1. **Your HeadRush updaters** — drag in the two updaters, in either order. The app
+   recognises each one by reading it (not by its filename).
+2. **Storage and backup** — with the MX5 on its original firmware in **USB Transfer**, the
+   app shows how full the MX5's drive is, backs up your files to a dated folder on your
+   computer (recommended; the backup itself only reads from the MX5), and lets you choose
+   where Flex Prime's own drive lives (see [Storage](#storage-where-flex-primes-drive-lives)).
+   It ejects the drive for you and asks you to tap **Sync** on the MX5 before it goes on.
+3. **Building your firmware** — it builds your firmware and proves it. You don't need to
+   do anything; it takes a few minutes on a Mac and longer on Windows.
+4. **Install** — put the MX5 into update mode (hold footswitches **1 and 2** while you
+   turn it on, **until you see the update screen**, then plug in USB), type **FLASH**,
+   and it installs.
+
+When it finishes, the MX5 restarts into Flex Prime.
+
+### Install from the terminal
+
+The same four steps run in a terminal on macOS and Linux (and on Windows under WSL2).
+Download or clone this toolkit, then from its folder run the one-step setup:
 
 ```sh
 ./setup.sh
@@ -157,37 +209,29 @@ system's package manager — **Homebrew** on macOS, **apt/dnf/pacman/zypper** on
 Linux — and checks Python 3 is present. It's safe to re-run. On a Mac, if Python 3
 is missing, run `xcode-select --install` first.
 
-## Install
-
-One command does the whole thing. Nothing is written to your MX5 until you type
-**FLASH**.
+Then one command does the whole thing:
 
 ```sh
 ./mx5-flex
 ```
 
-It walks you through four short steps:
-
-1. **Your updaters** — drag in the two Mac `.zip` updaters, **in either order**. It
-   recognises each one by reading it (not by its filename) and asks only for the one
-   it still needs.
-2. **Back up your sounds** — recommended. The tool can copy your rigs, presets and
-   other files off the MX5 for you: type `backup`, open **USB Transfer** on the MX5,
-   and it saves a copy to a dated folder on your computer (it only ever **reads** from
-   the MX5 — it never changes anything on it). When it's done it asks you to eject the
-   HeadRush drive and tap **Sync** on the MX5 before it goes on. Type `skip` to skip it.
-3. **Building** — it builds your firmware and proves it. This takes a few minutes;
-   you don't need to do anything.
-4. **Install** — put the MX5 into update mode (hold footswitches **1 and 2** while
-   you turn it on, **until you see the update screen**, then plug in USB), type
-   **FLASH**, and it installs.
-
-When it finishes, the MX5 restarts into Flex Prime.
+It asks the same questions as the app. At "Storage and backup" you type your answers
+(`backup` or `skip`, then the place for Flex Prime's drive), and nothing is written to
+your MX5's system until you type **FLASH**.
 
 **Your old MX5 rigs and presets won't show up in Flex Prime**, because it keeps its
 files in a separate place on the MX5. They come back if you restore the original
 firmware (below). This is why the backup step is worth doing: it keeps a copy on
 your computer either way.
+
+## Storage: where Flex Prime's drive lives
+
+Flex Prime keeps the files you add in a drive of its own, in one of two places. **Alongside**
+sits next to the MX5's own drive on the internal storage and is 48 to 256 MB, depending on the
+free space there. **Inside** is one hidden file in the empty space of the MX5's own drive, of
+the size you choose. The app recommends Alongside when a hardware test has shown that it gives
+the full 256 MB, and otherwise Inside when a Flex drive fits there and is larger than what
+Alongside would give; an Inside drive you already have is kept.
 
 ## Adding your own sounds
 
@@ -209,8 +253,16 @@ The MX5 has no Wi-Fi, so you add files from your computer with USB Transfer.
 
 **Good to know**
 
-- All the files you add share 256 MB. A song is usually a few MB, but a drum kit
-  can be much bigger.
+- All the files you add share Flex Prime's own drive. Its size depends on where you
+  put it at the install's storage step: **Alongside** the MX5's own drive it is 48
+  to 256 MB, whatever is free there; **Inside** the MX5's own drive it is the size
+  you chose. A song is usually a few MB, but a drum kit can be much bigger.
+- With the drive **Inside**: always eject on the computer before you unplug, also
+  in the original firmware's USB Transfer. If the MX5's own drive is left "not
+  closed properly", Flex Prime says so on the MX5's screen at its next start and
+  uses a drive Alongside until that is fixed (your files Inside are not lost). The
+  fix: go back to the original firmware (Revert), open USB Transfer, eject on the
+  computer, tap Sync, then Upgrade again.
 - You can download free NAM models from TONE3000 on your computer. Both NAM A1 and
   A2 files work, although A2 has fewer limits.
 - Each rig can use 1 A1 model, up to 2 A2 Full models, or up to 4 A2 Lite models.
@@ -220,12 +272,13 @@ The MX5 has no Wi-Fi, so you add files from your computer with USB Transfer.
 ## Found this on an MX5 you bought?
 
 Your pedal is running unofficial firmware. To go back to the original, do the
-[one-step setup](#set-up-one-step) on your computer, then follow the
-[restore steps](#restore) below.
+desktop app (**Revert**) on your computer, or the [one-step setup](#install-from-the-terminal)
+and the [restore steps](#restore) below.
 
 ## Restore
 
-To put the original HeadRush MX5 2.7 firmware back:
+To put the original HeadRush MX5 2.7 firmware back, choose **Revert** in the desktop app, or
+in the terminal:
 
 ```sh
 ./mx5-flex restore
@@ -279,12 +332,15 @@ five minutes, that is a result too: the MX5 didn't start the Flex Prime system f
 enough to report, which points at the start-up core (kernel) or the hardware
 description, not the app. The tool says so and takes you straight to restoring the
 original. If the report disk did appear but the tool didn't recognise it, it says
-that instead, and you can copy `REPORT.TXT` from the `MX5REPORT` drive yourself. In the desktop app this is the link **Install the hardware test** on the start
+that instead, and you can copy `REPORT.TXT` from the `MX5REPORT` drive yourself.
+
+In the desktop app this is the link **Install the hardware test** on the start
 screen, below Upgrade and Revert.
 
 ## Will it work on my MX5?
 
-Maybe — it has only been proven on one. MX5-flex pins the exact MX5 2.7 and Flex
+Probably, but not certainly. It has worked on several MX5s (the author's and community
+testers'), from Macs and from Windows PCs. MX5-flex pins the exact MX5 2.7 and Flex
 Prime 5.2.0 versions, the bootloader profile, the power source and the partition
 size, and **stops with a clear reason if your unit differs**. A mismatch means
 *untested*, not *go ahead anyway*. [docs/PORTABILITY.md](docs/PORTABILITY.md) lists
@@ -314,11 +370,18 @@ used its public notes as a reference. No code is shared.
 
 ## Tests
 
-Self-contained — no firmware, no network, no root:
+Five suites, all self-contained — no firmware, no network, no root:
 
 ```sh
-python3 tests/test_roundtrip.py
+python3 tests/test_roundtrip.py   # the build, the gates and the flash path
+python3 tests/test_check.py       # the hardware test, storage, the scripts that run on the MX5
+python3 tests/test_desktop.py     # the desktop app's engine and window
+python3 tests/test_privacy.py     # nothing personal in logs and reports
+python3 tests/test_spaces.py      # folders with spaces and odd names
 ```
+
+The tests of the shell scripts that run on the MX5 need Linux; on macOS and Windows they
+say so and are left out.
 
 ## License
 

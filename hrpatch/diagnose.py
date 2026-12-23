@@ -840,6 +840,148 @@ class Report:
         whole = size // 1048576 if size else total // 1024      # the drive as the MX5 shows it: the image file's size
         return f"Stock MX5 drive: {used // 1024} MB used of {whole} MB"
 
+    # Why the MX5 would not use a Flex drive inside its own drive, in plain words. The codes are
+    # the map builder's (hrpatch/assets/az01-hybrid-inside.sh); a test holds the two lists equal.
+    INSIDE_REASONS = {
+        "no-stock-image": "this MX5 has no drive of the original firmware",
+        "unreadable": "the MX5's own drive could not be read",
+        "no-fat32": "the MX5's own drive is not the FAT32 drive the original firmware makes",
+        "fat-unreadable": "the MX5's own drive could not be read whole",
+        "dirty-boot": "the MX5's own drive was not ejected before unplugging",
+        "dirty-fat": "the MX5's own drive was not ejected before unplugging",
+        "fat-error": "the MX5's own drive is marked as having had a read or write error",
+        "fats-differ": "the two copies of the MX5's own drive's file table differ",
+        "walk": "a folder of the MX5's own drive could not be followed",
+        "no-folder": "there is no FLEX folder",
+        "no-file": "there is no Flex drive file in the FLEX folder",
+        "ambiguous": "there is more than one FLEX folder or Flex drive file",
+        "size": "the Flex drive file is too small or not a whole number of MB",
+        "chain-broken": "the Flex drive file is incomplete",
+        "chain-size": "the Flex drive file's pieces do not add up to its size",
+        "shared": "a piece of the Flex drive file also belongs to another file",
+        "range": "a piece of the Flex drive file lies outside the space for files",
+        "differs": "reading the map gave different contents than reading the file",
+        "busy": "the devices the map needs were in use",
+        "dm": "the MX5's system could not build the map",
+        "format": "the Flex drive could not be formatted",
+    }
+
+    def dualboot_lines(self):
+        """The read-only dual boot questions of the hardware test, in plain words: could this
+        kernel hand over to another system (kexec: looked at, never tried), which footswitches the
+        controller says were held at power-on, and the room in the system slot. [] for a report
+        without those lines. Nothing is built on these answers yet."""
+        r = self.results
+        if "dualboot_kexec" not in r and "dualboot_fs_asked" not in r:
+            return []
+        lines = []
+        def num(key):
+            try:
+                v = float(r.get(key) or "")
+                return v if 0 <= v < 10 ** 9 else None
+            except ValueError:
+                return None
+        if "dualboot_kexec" in r:
+            tool = (r.get("dualboot_kexec_tool") or "none") != "none"
+            if r["dualboot_kexec"] != "yes":
+                words = "the kernel cannot hand over to another system (it has no kexec)"
+            elif r.get("dualboot_cpu1_can_go_offline") == "no":
+                words = "the kernel cannot hand over to another system (kexec is there, but its processor cores cannot be taken offline)"
+            elif not tool:
+                words = "the kernel can hand over to another system, but the kexec tool is missing from the system (looked at only, not tried)"
+            else:
+                words = "the kernel can hand over to another system (kexec and its tool are there; looked at only, not tried)"
+            if r.get("dualboot_kexec_loaded") not in (None, "", "0", "absent"):
+                words += ". UNEXPECTED: a kernel is already loaded for a hand-over"
+            lines.append("Dual boot check: " + words)
+        if "dualboot_fs_asked" in r:
+            why = r.get("dualboot_fs_why") or ""
+            value = r.get("dualboot_fs_value") or ""
+            if why == "ok" and re.fullmatch(r"[0-9a-f]{2}", value):
+                held = [x for x in (r.get("dualboot_fs_held") or "").split("+") if x and x != "none"]
+                names = {"1": "1", "2": "2", "3": "3", "encoder": "the encoder", "toe": "the pedal's toe switch"}
+                held = [names.get(x, x) for x in held]
+                said = "nothing held" if not held else (held[0] if len(held) == 1 else ", ".join(held[:-1]) + " and " + held[-1]) + " held"
+                ms, sent = num("dualboot_fs_reply_ms"), num("dualboot_fs_sent_up_s")
+                took = f"in {ms / 1000:.2f} s" if ms is not None else "(time unknown)"
+                when = f", asked {sent:.1f} s after the system started" if sent is not None else ""
+                lines.append(f"Dual boot check: the footswitch question was answered {took}{when}: {said} ({value.upper()})")
+            elif why == "no-reply":
+                n = num("dualboot_fs_no_reply_s")
+                lines.append("Dual boot check: the footswitch question got no reply" + (f" within {n:.0f} s" if n is not None else ""))
+            elif why == "open-failed":
+                lines.append("Dual boot check: the footswitch question was not asked (the controller's MIDI device could not be opened)")
+            else:
+                n = num("dualboot_fs_waited_s")
+                lines.append("Dual boot check: the footswitch question was not asked (the controller did not appear"
+                             + (f" within {n:.0f} s)" if n is not None else ")"))
+        slot, free = num("rootfs_slot_kb"), num("rootfs_free_kb")
+        if slot and free is not None:
+            lines.append(f"Dual boot check: the system slot is {slot / 1024:.0f} MB; the test system's filesystem has {free / 1024:.0f} MB free")
+        return lines
+
+    def inside_lines(self):
+        """The "Inside the MX5 drive" state as the hardware test saw it, read-only: is the Flex
+        drive file there, would the map be built (and if not, why), how long the look took, and
+        which place Flex Prime used at its last start. [] for a report without those lines."""
+        r = self.results
+        if "inside_map" not in r and "inside_flex_img" not in r:
+            return []
+        def num(key):
+            v = r.get(key) or ""
+            return int(v) if v.isdigit() and len(v) < 10 else None
+        if r.get("inside_map") == "not-run":
+            return ["Flex drive inside the MX5's drive: not checked (the check could not run)"]
+        if r.get("inside_flex_img") != "yes":
+            why = r.get("inside_reason") or ""
+            none = why in ("no-folder", "no-file", "")
+            lines = ["Flex drive inside the MX5's drive: none" if none else
+                     "Flex drive inside the MX5's drive: could not look (" + self.INSIDE_REASONS.get(why, "unknown reason") + ")"]
+        elif r.get("inside_map") == "yes":
+            ms, pieces, mib = num("inside_scan_ms"), num("inside_pieces"), num("inside_mib")
+            words = f"Flex drive inside the MX5's drive: {mib if mib is not None else '?'} MB, usable"
+            if pieces is not None:
+                words += f", in {pieces} piece{'s' if pieces != 1 else ''}"
+            if ms is not None:
+                words += f"; reading its map took {ms / 1000:.1f} s"
+            lines = [words]
+        else:
+            why = r.get("inside_reason") or ""
+            lines = ["Flex drive inside the MX5's drive: there, but Flex Prime would NOT use it: "
+                     + self.INSIDE_REASONS.get(why, "unknown reason") + f" ({why or 'no reason given'})"]
+        last = r.get("inside_last_mode") or ""
+        if last in ("inside", "alongside"):
+            words = "Flex Prime's last start used its drive " + ("Inside" if last == "inside" else "Alongside")
+            lr = r.get("inside_last_reason") or ""
+            if last == "alongside" and lr and lr not in ("no-folder", "no-file", "none", "ok"):
+                words += " (" + self.INSIDE_REASONS.get(lr, lr) + ")"
+            ms, scan = num("inside_last_total_ms"), num("inside_last_scan_ms")
+            if last == "inside" and ms is not None:
+                words += f"; building the map took {ms / 1000:.1f} s"
+            if scan:
+                words += ("; " if last != "inside" or ms is None else ", of which ") + f"reading the drive's file table {scan / 1000:.1f} s"
+            lines.append(words)
+        return lines
+
+    def stock_reserved_words(self):
+        """Is the original firmware's drive file fully allocated on the internal storage? In plain
+        words, or None when the report cannot tell. From the probe's own line, else from the
+        file's size and what is really on disk (reports from before that line)."""
+        r = self.results
+        def num(key):
+            v = r.get(key) or ""
+            return int(v) if v.isdigit() and len(v) < 14 else None
+        kb, size = num("stock_usb_img_kb"), num("stock_usb_img_bytes")
+        state = r.get("stock_usb_img_reserved")
+        if state not in ("full", "partial"):
+            if r.get("stock_usb_img") != "yes" or kb is None or not size:
+                return None
+            state = "full" if kb + 4096 >= size // 1024 else "partial"
+        if state == "full":
+            return "The MX5 drive's space is fully reserved"
+        part = f" ({kb // 1024} of {size // 1048576} MB)" if kb is not None and size else ""
+        return f"The MX5 drive's space is only partly reserved{part}: Inside uses real free space on the MX5"
+
     def space_words(self):
         """One plain line: is there room for Flex Prime's first start? None when unknown."""
         verdict, free, usb = self.space()
@@ -979,7 +1121,8 @@ report from the MX5 over USB.
 
 You'll need:
   - your MX5, its power supply and a USB cable
-  - "Flex Prime 5.2.0 Firmware Updater" (Mac or Windows)
+  - "Flex Prime 5.2 Firmware Updater" (Mac or Windows). HeadRush's page
+    calls it "5.2"; the file says 5.2.0
   - "MX5 2.7 Firmware Updater" (Mac or Windows)
 Download both from headrushfx.com/downloads.
 
@@ -1027,6 +1170,7 @@ def run(args):
         ui.say("     see the update screen.")
         ui.say("  3. Plug USB into " + ui.t("this computer", A._usb_port_words()) + ".")
         A._wait_for_mx5(ui)
+        A._warn_slow_usb(ui, "installing the hardware test")
         A._load_unlock(ui, mx5)
         ui.say("")
         for line in HARDWARE_TEST_NOTICE:
@@ -1057,6 +1201,8 @@ def run(args):
         try:
             report = _collect_report(ui, logger, disks, before)
             _show_report(ui, report)
+            from . import inside
+            inside.write_hint(bdir, report)         # the install's storage step shows this number
         except NoReport as e:
             _say_no_report(ui, logger, e)
             seen = e.seen
@@ -1208,6 +1354,12 @@ def _show_report(ui, report):
             ui.say("    " + (ui.red(report.space_words()) if report.data_low() else report.space_words()))
         if report.stock_drive_words():
             ui.say(f"    {report.stock_drive_words()}")
+        if report.stock_reserved_words():
+            ui.say(f"    {report.stock_reserved_words()}")
+        for line in report.inside_lines():
+            ui.say(f"    {line}")
+        for line in report.dualboot_lines():
+            ui.say(f"    {line}")
         if report.prev_words():
             ui.say(f"    {report.prev_words()}")
         if report.failed_units not in (None, "0", "unknown"):
@@ -1261,6 +1413,9 @@ def _offer_next(ui, logger, args, flex, mx5, report=None, checked=False, seen=Fa
     # BUILD (install) or extract (restore) the image BEFORE asking the user to enter update mode, so
     # they don't sit in update mode through a multi-minute build (item 6).
     if choice == "install":
+        ui.say("\n  Installing from here skips the storage step: Flex Prime's drive will be Alongside,")
+        ui.say("  or Inside if you already made a Flex drive there. To choose (and to back up")
+        ui.say("  first), go back to the original firmware and " + ui.t("run ./mx5-flex", "choose Upgrade") + " instead.")
         img, ref_sha, exp_size = A._build_or_reuse(ui, flex, mx5, bdir, "live")
         verb, flow, done = "install", "install", "restarting into Flex Prime"
     else:
@@ -1273,6 +1428,7 @@ def _offer_next(ui, logger, args, flex, mx5, report=None, checked=False, seen=Fa
     ui.say("     see the update screen.")
     ui.say("  3. Plug USB into this computer.")
     A._wait_for_mx5(ui)
+    A._warn_slow_usb(ui, "this")
     A._load_unlock(ui, mx5)
     ui.say("")
     ui.say("  " + ui.bold("Don't unplug or turn off the MX5 until this says it's finished."))

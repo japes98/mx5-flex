@@ -38,7 +38,7 @@ from __future__ import annotations
 import os, re, subprocess, hashlib, tempfile
 from . import hostos
 from . import ipath
-from . import slim, hybrid, neutralize, backup, stage0
+from . import slim, hybrid, neutralize, backup, stage0, loopdio
 
 ASSETS = os.path.join(os.path.dirname(__file__), "assets")
 
@@ -589,6 +589,128 @@ def assert_diagnostic(img: str):
                            "(product string set, inquiry strings 8 + at most 16 characters).")
 
 
+# ---------------------------------------------------------------- "Inside the MX5 drive"
+# Flex's USB drive as one file, FLEX/flex.img, in the free space of the ORIGINAL firmware's own
+# USB drive. The desktop app makes the file through the original firmware's USB Transfer; on the
+# MX5, az01-hybrid-inside.sh maps it at every start (see that script for every check it makes
+# first) and Flex's fixed path /data/Evil/usb.img becomes a link to the map. When any check does
+# not hold, Flex uses the Alongside image as before and the MX5 says why on its screen.
+#   both images   the script, the screen helper, the direct-I/O helper, and ONE line in
+#                 create_usb_img, so that Flex's own factory reset formats the inner drive again
+#                 where it would otherwise delete "usb.img" and make a small Alongside image
+#   live image    the unit that runs `start` before the free-space guard and the app, and `stop`
+#                 at shutdown
+#   check image   no unit: the probe runs `check` (read-only) and reports what it found
+INSIDE_PATH = "/usr/local/sbin/az01-hybrid-inside.sh"
+INSIDE_ASSET = "az01-hybrid-inside.sh"
+SCREEN_PATH = "/usr/local/sbin/az01-hybrid-screen.sh"
+SCREEN_ASSET = "az01-hybrid-screen.sh"
+INSIDE_SERVICE = "az01-hybrid-inside.service"
+INSIDE_DROPIN = f"/etc/systemd/system/{APP_UNIT}.d/05-az01-inside.conf"
+INSIDE_FOLDER = "FLEX"
+INSIDE_FILE = "FLEX.IMG"                    # written in capitals: a plain 8.3 name on every computer
+INSIDE_MIN_MIB = 64
+_INSIDE_HOOK_ANCHOR = ". /usr/Evil/Scripts/def_vars"
+_INSIDE_HOOK_LINE = (f"[ -x {INSIDE_PATH} ] && {INSIDE_PATH} create-hook   "
+                     "# hybrid inside (hrpatch Stage 1): while FLEX/flex.img is in use, a new USB drive means: format the inner drive")
+_INSIDE_SERVICE_BODY = (
+    "[Unit]\n"
+    "Description=Stage 1: use FLEX/flex.img inside the MX5 drive as Flex's USB drive when every check holds, else say so on the screen\n"
+    "DefaultDependencies=no\n"
+    f"After={hybrid.BIND_SERVICE} local-fs.target\n"
+    f"Before={USB_GUARD_SERVICE} {APP_UNIT} shutdown.target umount.target\n"
+    "Conflicts=shutdown.target umount.target\n"
+    "[Service]\n"
+    "Type=oneshot\n"
+    "RemainAfterExit=yes\n"
+    "Environment=AZ01_DATA_MP={data_mp}\n"
+    f"Environment=AZ01_STAGE_MP={hybrid.STAGE_MP}\n"
+    f"ExecStart={INSIDE_PATH} start\n"
+    f"ExecStop={INSIDE_PATH} stop\n"
+    "TimeoutStartSec=1200\n"
+    "TimeoutStopSec=60\n"
+)
+_INSIDE_DROPIN_BODY = (
+    "[Unit]\n"
+    f"Wants={INSIDE_SERVICE}\n"
+    f"After={INSIDE_SERVICE}\n"
+)
+
+
+def _write_bytes(img: str, path: str, data: bytes, mode: int = 0o100755):
+    parent = ipath.dirname(path)
+    if parent and parent != "/" and not hybrid._exists(img, parent):
+        hybrid._mkdir_p(img, parent)
+    tf = tempfile.NamedTemporaryFile("wb", delete=False)
+    try:
+        tf.write(data); tf.close()
+        lines = ([f'rm "{path}"'] if hybrid._exists(img, path) else []) + [
+            f'write {slim.dq(tf.name)} "{path}"', f'sif "{path}" mode 0{mode:o}',
+            f'sif "{path}" uid 0', f'sif "{path}" gid 0']
+        slim._run_debugfs_script(img, lines)
+    finally:
+        os.unlink(tf.name)
+
+
+def _inside_asset(name: str) -> str:
+    return open(os.path.join(ASSETS, name), encoding="utf-8").read()
+
+
+def install_inside(img: str, data_mp: str, mode: str, report: dict):
+    hybrid._write_file(img, INSIDE_PATH, _inside_asset(INSIDE_ASSET), mode=0o100755)
+    hybrid._write_file(img, SCREEN_PATH, _inside_asset(SCREEN_ASSET), mode=0o100755)
+    _write_bytes(img, loopdio.DEVICE_PATH, loopdio.program())
+    body = hybrid._cat(img, CREATE_USB_IMG)
+    if _INSIDE_HOOK_LINE not in body:
+        lines = body.splitlines()
+        at = [i for i, l in enumerate(lines) if l.strip() == _INSIDE_HOOK_ANCHOR]
+        if len(at) != 1:
+            raise RuntimeError(f"inside: the line `{_INSIDE_HOOK_ANCHOR}` is not in {CREATE_USB_IMG} exactly once; the script changed, refusing to build.")
+        lines.insert(at[0] + 1, _INSIDE_HOOK_LINE)
+        meta = slim.capture_metadata(img)
+        uid, gid, fmode = meta[CREATE_USB_IMG]
+        hybrid._write_file(img, CREATE_USB_IMG, "\n".join(lines) + "\n", mode=fmode, uid=uid, gid=gid)
+    if mode == "live":
+        hybrid._write_file(img, f"/etc/systemd/system/{INSIDE_SERVICE}", _INSIDE_SERVICE_BODY.format(data_mp=data_mp))
+        hybrid._mkdir_p(img, ipath.dirname(INSIDE_DROPIN))
+        hybrid._write_file(img, INSIDE_DROPIN, _INSIDE_DROPIN_BODY)
+    report.setdefault("changes", []).append(
+        f"inside: {INSIDE_PATH} (+ screen and direct-I/O helpers), one line in {CREATE_USB_IMG}"
+        + (f", {INSIDE_SERVICE} before {USB_GUARD_SERVICE} and {APP_UNIT}" if mode == "live" else "; run read-only by the probe"))
+
+
+def assert_inside(img: str, mode: str):
+    """FAIL unless the image carries exactly the tested map script and helpers, create_usb_img
+    calls the script once right after it reads its variables, and (live) the unit runs it before
+    the free-space guard and the app and stops it at shutdown; (check image) there is no unit,
+    because that image never writes."""
+    paths = set(slim.capture_metadata(img))
+    for p in (INSIDE_PATH, SCREEN_PATH, loopdio.DEVICE_PATH):
+        if p not in paths:
+            raise RuntimeError(f"inside: missing {p}.")
+    if hybrid._cat(img, INSIDE_PATH) != _inside_asset(INSIDE_ASSET) or hybrid._cat(img, SCREEN_PATH) != _inside_asset(SCREEN_ASSET):
+        raise RuntimeError("inside: the map script or the screen helper in the image is not the tested one.")
+    got = subprocess.run(["debugfs", "-R", f'cat "{loopdio.DEVICE_PATH}"', img], capture_output=True, env=hostos.c_env()).stdout
+    if got != loopdio.program():
+        raise RuntimeError("inside: the direct-I/O helper in the image is not the tested one.")
+    lines = [l.strip() for l in hybrid._cat(img, CREATE_USB_IMG).splitlines()]
+    if lines.count(_INSIDE_HOOK_LINE) != 1 or lines.count(_INSIDE_HOOK_ANCHOR) != 1 \
+       or lines.index(_INSIDE_HOOK_LINE) != lines.index(_INSIDE_HOOK_ANCHOR) + 1:
+        raise RuntimeError(f"inside: {CREATE_USB_IMG} does not call the map script right after it reads its variables.")
+    unit, dropin = f"/etc/systemd/system/{INSIDE_SERVICE}", INSIDE_DROPIN
+    if mode == "live":
+        if unit not in paths or dropin not in paths:
+            raise RuntimeError(f"inside: missing {unit} or {dropin}.")
+        svc = hybrid._cat(img, unit)
+        if f"Before={USB_GUARD_SERVICE} {APP_UNIT}" not in svc or f"ExecStart={INSIDE_PATH} start" not in svc \
+           or f"ExecStop={INSIDE_PATH} stop" not in svc or f"After={hybrid.BIND_SERVICE}" not in svc:
+            raise RuntimeError("inside: the unit does not run the map script after the data folder is in place and before the guard and the app.")
+        if f"Wants={INSIDE_SERVICE}" not in hybrid._cat(img, dropin):
+            raise RuntimeError("inside: the app does not pull the unit in.")
+    elif unit in paths or dropin in paths:
+        raise RuntimeError("inside: the check image must not carry the unit; it never writes.")
+
+
 # ---------------------------------------------------------------- live image
 def install_live(img: str, report: dict):
     """LIVE image: keep evil.service ENABLED (the app owns the USB from the start), ship NO backup
@@ -645,7 +767,11 @@ def assert_stage1_scripts_stock(img: str, mode: str):
         (USB_GUARD_SERVICE, _GUARD_SERVICE_BODY.format(
             data_mp=data_mp, usb_img=data_mp + "/Evil/usb.img", usb_flag=data_mp + "/Evil/new_usb_flag"), "unit"),
         (OVL_FRESH_SERVICE, _OVL_FRESH_SERVICE_BODY.format(data_mp=data_mp), "unit"),
+        (INSIDE_ASSET, _inside_asset(INSIDE_ASSET), "shell"),
+        (SCREEN_ASSET, _inside_asset(SCREEN_ASSET), "shell"),
     ]
+    if mode == "live":
+        items.append((INSIDE_SERVICE, _INSIDE_SERVICE_BODY.format(data_mp=data_mp), "unit"))
     # the data-bind script + unit, read from the image (always present after isolation)
     for p, kind in ((hybrid.BIND_SCRIPT, "shell"),
                     (f"/etc/systemd/system/{hybrid.BIND_SERVICE}", "unit")):
@@ -841,6 +967,7 @@ def apply_stage1(img: str, data_mp: str, mode: str, flex_rootfs_sha: str,
     install_usb_guard(img, data_mp, report)
     write_build_id(img, build_id_for(mode, flex_rootfs_sha), report)
     install_overlay_freshener(img, data_mp, report)
+    install_inside(img, data_mp, mode, report)
     if mode == "diag":
         install_diagnostic(img, report)
     else:
@@ -864,6 +991,7 @@ def assert_stage1(img: str, mode: str, swap_logo: bool = False, logo_png: str | 
     assert_usb_img_capped(img)
     assert_usb_guard(img)
     assert_overlay_freshener(img)
+    assert_inside(img, mode)
     assert_ext4_feature_parity(img)
     assert_controller_flash_blocked(img)
     assert_stage1_scripts_stock(img, mode)
