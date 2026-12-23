@@ -2630,19 +2630,24 @@ def _mk_stage1_flex_tree(work, name="flex1"):
         open(os.path.join(tree, "usr/bin", b), "wb").write(b"\x7fELF systemd\n")
     return tree, DMP
 
-def _synthetic_installer_pair(work):
+def _synthetic_installer_pair(work, flex_version="5.2.0"):
     """A Flex updater and an MX5 updater, both made up but REAL in shape (an AZ0x container and an
     FDT container, each holding a real small ext4), that the whole unchanged pipeline accepts: the
     build, the flash gate's reference build and the stock restore. Returns
     (flex_installer, flex_rootfs_sha256, mx5_installer, mx5_rootfs_sha256). The caller pins the two
-    hashes for the length of its test (and puts the pins back); the real pins are never used."""
+    hashes for the length of its test (and puts the pins back); the real pins are never used.
+    flex_version "5.1" makes a rootfs shaped like Flex Prime 5.1's: its newest release notes are
+    5.1.0.md and it has no 5.2.0.md (tests/test_check.py)."""
     tree, _dmp = _mk_stage1_flex_tree(work, "flexsrc")
     for d in ("usr/Evil/Resources", "usr/Evil/ReleaseNotes"):
         os.makedirs(os.path.join(tree, d), exist_ok=True)
     open(os.path.join(tree, "usr/Evil/Resources/LockScreenLogo.png"), "wb").write(
         b"\x89PNG\r\n\x1a\n" + b"ORIGINAL-LOGO" * 32)
-    open(os.path.join(tree, "usr/Evil/ReleaseNotes/5.2.0.md"), "wb").write(
-        b"Firmware v5.2.0\n\n### NAM (Neural Amp Modeler)\n- up to 2 NAM A2 Full\n")
+    open(os.path.join(tree, "usr/Evil/ReleaseNotes/5.1.0.md"), "wb").write(
+        b"Firmware v5.1.0\n\n## Introducing Neural Amp Modeler Support\n- Load 1 NAM A2 per rig\n")
+    if flex_version != "5.1":
+        open(os.path.join(tree, "usr/Evil/ReleaseNotes/5.2.0.md"), "wb").write(
+            b"Firmware v5.2.0\n\n### NAM (Neural Amp Modeler)\n- up to 2 NAM A2 Full\n")
     img = os.path.join(work, "flex-rootfs.img"); _mk_ext4(tree, img, blocks="32768")
     raw = open(img, "rb").read()
     payload = lzma.compress(raw, preset=1)

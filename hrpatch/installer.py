@@ -23,9 +23,9 @@ class Identity:
     """What an installer IS, decided from its CONTENTS (never its filename).
 
       product : 'mx5' | 'flex' | 'other' | None
-      label   : human string for the screen, e.g. 'Flex Prime 5.2.0', 'MX5 2.7',
+      label   : human string for the screen, e.g. 'Flex Prime 5.2.0', 'Flex Prime 5.1', 'MX5 2.7',
                 'a HeadRush HG12 installer (not the MX5)', 'not a HeadRush installer'
-      version : '2.7' | '5.2.0' | 'unknown' | ''
+      version : '2.7' | '5.2.0' | '5.1' | 'unknown' | ''
       ok      : True only for a usable, recognised official installer of a known product
       problem : None | 'not_installer' | 'damaged' | 'wrong_product' | 'unknown_version'
       rootfs_sha256 : set only when deep=True (needs decompression)
@@ -148,7 +148,12 @@ def _version_flex(ai, ident):
         return
     sha = hashlib.sha256(raw).hexdigest()
     ident.rootfs_sha256 = sha
-    if _S.is_known_flex_rootfs(sha):
+    version = _S.identified_flex_version(sha)
+    if version == "5.1":
+        # accepted, never advertised: see stage1.KNOWN_FLEX_51_ROOTFS_SHA256
+        ident.version = "5.1"; ident.label = "Flex Prime 5.1"; ident.ok = True
+        ident.detail = "The official HeadRush Flex Prime 5.1 installer (unsupported here)."
+    elif version:
         ident.version = "5.2.0"; ident.label = "Flex Prime 5.2.0"; ident.ok = True
         ident.detail = "The official HeadRush Flex Prime 5.2.0 installer."
     else:

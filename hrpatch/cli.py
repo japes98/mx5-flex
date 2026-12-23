@@ -45,7 +45,9 @@ def _require_logo_and_notice(img):
         raise ValueError("this Stage 1 image is missing the mx5-flex lock-screen logo "
                          f"(logo + release-notes notice are required): {e}")
     try:
-        S1.assert_release_notes_notice(img)
+        # the notice sits in the notes file of the Flex Prime the image was built from (its own
+        # build id says which; anything else is checked as 5.2.0, as before)
+        S1.assert_release_notes_notice(img, S1.flex_version_of_image(img))
     except Exception as e:
         raise ValueError("this Stage 1 image is missing the mx5-flex release-notes notice "
                          f"(logo + release-notes notice are required): {e}")

@@ -16,7 +16,7 @@ from __future__ import annotations
 import os, json, hashlib, time
 from . import installer as _installer
 
-RECEIPT_VERSION = 2
+RECEIPT_VERSION = 3          # 3: records which Flex Prime version the image was built from
 
 
 def receipt_dir() -> str:
@@ -65,11 +65,22 @@ def compute_fields(image_path: str, mode: str, flex_installer: str, mx5_installe
         "image_sha256": _sha256_file(image_path),
         "image_size": os.path.getsize(image_path),
         "mode": mode,
+        # which Flex Prime the image itself says it was built from (its build id): "5.2.0", "5.1",
+        # or "" for an image that is neither
+        "flex_version": _flex_version(image_path),
         # a file's own SHA-256, or for an unzipped updater folder a digest of everything in it
         "flex_installer_sha256": _installer.installer_digest(flex_installer),
         "mx5_installer_sha256": _installer.installer_digest(mx5_installer),
         "code_fingerprint": code_fingerprint(),
     }
+
+
+def _flex_version(image_path: str) -> str:
+    try:
+        from . import stage1
+        return stage1.flex_version_of_image(image_path) or ""
+    except Exception:  # noqa: BLE001 - a receipt field, never a reason to fail
+        return ""
 
 
 def _receipt_path(image_sha256: str) -> str:
@@ -102,7 +113,7 @@ def check_receipt(image_path: str, mode: str, flex_installer: str, mx5_installer
             have = json.load(f)
     except Exception as e:
         return False, f"receipt unreadable ({e}) — full check", img_sha, img_size
-    for k in ("hrpatch_receipt_version", "image_sha256", "image_size", "mode",
+    for k in ("hrpatch_receipt_version", "image_sha256", "image_size", "mode", "flex_version",
               "flex_installer_sha256", "mx5_installer_sha256", "code_fingerprint"):
         if have.get(k) != want[k]:
             return (False, f"receipt field {k!r} differs (have {have.get(k)!r}, now {want[k]!r}) "

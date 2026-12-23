@@ -632,6 +632,50 @@ def _problem_line(ident, want_label):
     return None
 
 
+# Flex Prime 5.1: accepted when someone brings its updater, never advertised (the intro and the
+# prompts name 5.2.0 only). Choosing it asks ONE question, once per run.
+UNSUPPORTED_NOTICE = ("Flex Prime {v} is unsupported here: it has been tested once, on one MX5.",
+                      "Use Flex Prime 5.2.0 unless you have a reason to use {v}.")
+UNSUPPORTED_CONTINUE, UNSUPPORTED_USE_DEFAULT = "Continue", "Use 5.2.0"
+
+
+def _accept_flex_version(ui, path, ident):
+    """Called for every Flex updater that was identified and is OK. Records which version it is
+    (for the log, and for the reuse check before a build), and for an unsupported version asks the
+    one-time confirmation. Returns False when the user chose to use 5.2.0 instead: the caller then
+    asks for the Flex updater again. The flash gate does not rely on any of this: it reads the
+    version from the updater's contents again."""
+    from . import stage1 as S1
+    version = ident.version
+    if version in S1.UNSUPPORTED_FLEX_VERSIONS and version not in getattr(ui, "_unsupported_confirmed", set()):
+        ui.say("")
+        for line in UNSUPPORTED_NOTICE:
+            ui.say("  " + line.format(v=version))
+        a = ui.ask_word(ui.t(f'  Type "continue" to go on with {version}, or "use 5.2.0": ',
+                             f"  Continue with {version}, or use 5.2.0? "),
+                        [UNSUPPORTED_CONTINUE, UNSUPPORTED_USE_DEFAULT])
+        if a != UNSUPPORTED_CONTINUE:
+            ui.say("  OK. Choose the Flex Prime 5.2.0 updater instead.")
+            if ui.logger:
+                ui.logger.write(f"Flex Prime {version} updater offered; the user chose to use 5.2.0 instead")
+            return False
+        ui._unsupported_confirmed = getattr(ui, "_unsupported_confirmed", set()) | {version}
+    if not hasattr(ui, "_flex_versions"):
+        ui._flex_versions = {}
+    ui._flex_versions[os.path.abspath(path)] = version
+    if ui.logger:
+        ui.logger.write(f"Flex Prime version of the chosen updater: {version}" +
+                        (" (UNSUPPORTED: accepted only as the pinned known-good build)"
+                         if version in S1.UNSUPPORTED_FLEX_VERSIONS else ""))
+    return True
+
+
+def _flex_version_hint(ui, flex):
+    """The version recorded when `flex` was chosen in this run ("5.2.0" if it was not)."""
+    from . import stage1 as S1
+    return getattr(ui, "_flex_versions", {}).get(os.path.abspath(flex), S1.DEFAULT_FLEX_VERSION)
+
+
 def _get_installer(ui, want, prompt):
     """Ask for ONE installer and keep asking until it is the wanted product ('flex'|'mx5'), using
     its CONTENTS (never its filename). Confirms the exact version."""
@@ -652,6 +696,8 @@ def _get_installer(ui, want, prompt):
             ui.say("  " + bad)
             continue
         ui.say("  " + ui.green(f"{ident.label} - OK"))
+        if ident.product == "flex" and not _accept_flex_version(ui, path, ident):
+            continue
         return path, ident
 
 
@@ -676,6 +722,8 @@ def _get_both_installers(ui):
             ui.say("  " + bad)
             continue
         ui.say("  " + ui.green(f"{ident.label} - OK"))
+        if ident.product == "flex" and not _accept_flex_version(ui, path, ident):
+            continue
         paths[ident.product] = os.path.abspath(path)
         idents[ident.product] = ident
     # Second file: ask only for the one we still need.
@@ -707,6 +755,8 @@ def _get_both_installers(ui):
             ui.say("  " + bad)
             continue
         ui.say("  " + ui.green(f"{ident.label} - OK"))
+        if ident.product == "flex" and not _accept_flex_version(ui, path, ident):
+            continue
         paths[need] = os.path.abspath(path)
         return paths["flex"], paths["mx5"]
 
@@ -1280,6 +1330,15 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
     built = "firmware" if mode == "live" else "test system"
     out_base = os.path.join(build_dir, f"{mode}.img")
     img = out_base + ".rootfs.img"
+    # Which Flex Prime the chosen updater is (identified by content when it was chosen). It picks
+    # the pins a finished image is compared with below; the build and the flash gate read the
+    # version from the updater's contents themselves.
+    version = _flex_version_hint(ui, flex)
+
+    def _log_version(how):
+        if ui.logger:
+            ui.logger.write(f"{mode} image {how}: built from Flex Prime {S1.flex_version_of_image(img) or 'unknown'}"
+                            f" (the chosen updater is Flex Prime {version})")
 
     # reuse?  only with a valid receipt (same installers + code, incl. the logo asset) AND
     # the current logo actually present in the image. The receipt/logo CHECK may fail for all
@@ -1306,6 +1365,7 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
                         ["use", "rebuild"])
         if a == "use":
             ui.say(f"  Using the {built} already built.")
+            _log_version("reused (receipt)")
             return img, R.sha256_file(img), os.path.getsize(img)
     elif os.path.isfile(img):
         # No receipt for this version of the tool (a new version always starts without one). The
@@ -1313,13 +1373,15 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
         # pinned description (hrpatch/knowngood.py). An exact match needs no build and no gate;
         # anything else is rebuilt and gated as usual. Stop here still means stop.
         from . import knowngood as KG
-        if mode in KG.KNOWN_GOOD:
+        if mode in KG.KNOWN_GOOD_BY_VERSION.get(version, {}):
             # The hash is taken BEFORE the check and again after it: only if both are the same
             # is the file that was checked provably the file whose hash goes to the flash (which
             # compares the file with that hash once more right before it writes).
             with Stage(ui, f"Checking the {built} you already built"):
                 sha_before = R.sha256_file(img)
-                same, why = KG.check(img, mode)
+                # this version's own pins, never another's (5.2.0: the call it has always been)
+                same, why = (KG.check(img, mode) if version == S1.DEFAULT_FLEX_VERSION
+                             else KG.check(img, mode, version=version))
                 sha_after = R.sha256_file(img)
                 if same and sha_after != sha_before:
                     same, why = False, "the image file changed while it was being checked"
@@ -1329,7 +1391,8 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
                                 ["use", "rebuild"])
                 if a == "use":
                     ui.say(f"  Using the {built} you already built (checked: identical to the known-good {built}).")
-                    return img, sha_before, KG.KNOWN_GOOD[mode]["size"]
+                    _log_version("reused (identical to the known-good image)")
+                    return img, sha_before, KG.KNOWN_GOOD_BY_VERSION[version][mode]["size"]
             else:
                 ui.say(f"  The {built} already here can't be reused, so it will be built again.")
                 if ui.logger:
@@ -1351,9 +1414,22 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
         tmpdirs.remove_tree(work)                     # the unpacked updaters: GBs, and only an input
     _prune_cache(cache)
     # build_one wrote out_base + ".rootfs.img" (and a sidecar). Prove it, then receipt.
-    with Stage(ui, f"Checking the {built} is correct"):
-        B.assert_stage1_matches_reference(img, flex, mx5, mode, swap_logo=True)
-        RC.save_receipt(img, mode, flex, mx5)
+    try:
+        with Stage(ui, f"Checking the {built} is correct"):
+            B.assert_stage1_matches_reference(img, flex, mx5, mode, swap_logo=True)
+            RC.save_receipt(img, mode, flex, mx5)
+    except B.UnsupportedVersionNotVerified as e:
+        # An unsupported version (5.1) that is not exactly its pinned known-good image: refused,
+        # with no other check to fall back on. The image is removed so it cannot be picked up.
+        if ui.logger:
+            ui.logger.write(f"Flex Prime {e.version} {mode} image refused: {e.why}")
+        for f in (img, img + R.FLASH_SIDECAR_SUFFIX):
+            try: os.unlink(f)
+            except OSError: pass
+        raise AppError(f"Flex Prime {e.version} is unsupported, and the {built} built from it could not be "
+                       f"verified with this version of the app. It was not installed.",
+                       next_steps=f"Use the official Flex Prime {S1.DEFAULT_FLEX_VERSION} updater instead.")
+    _log_version("built and verified")
     return img, R.sha256_file(img), os.path.getsize(img)
 
 

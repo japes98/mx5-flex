@@ -46,6 +46,85 @@ KNOWN_GOOD = {
 }
 
 
+# ---- Flex Prime 5.1: UNSUPPORTED ("tested once, your mileage may vary") --------------------------
+# The same two images built from HeadRush's official Flex Prime 5.1 updater (stage1.py has its
+# URLs and hashes). These pins are the ONLY way a 5.1 image is ever accepted: the flash gate has no
+# reference rebuild for 5.1 (build._assert_unsupported_is_pinned), CI neither builds nor compares
+# 5.1, and when a change to the build alters what comes out of the 5.1 updater these pins simply
+# stop matching and 5.1 is refused until it has been tested on an MX5 again and re-pinned
+# (tests/test_flex51.py says so, loudly).
+#
+# What each value is, measured on a Linux build of this code from the official 5.1 and MX5 2.7
+# updaters (the 5.2.0 build made the same way on the same machine reproduces the 5.2.0 pins above):
+#   size        448 MiB, as 5.2.0 (5.1's rootfs is the same 486400 blocks before the slim step)
+#   entries     one fewer than 5.2.0 in each image: 5.1 has no ReleaseNotes/5.2.0.md (the web
+#               page's script, its licence text and the web-server client library are there under
+#               other names, one for one)
+#   tree        differs from 5.2.0's: 5.1's own programs, kernel build and libraries, the notice in
+#               5.1.0.md instead of 5.2.0.md, and a build id derived from the 5.1 rootfs
+#   hardlinks   the SAME value as 5.2.0: the hash covers only which paths share an inode, and the
+#               221 groups (712 paths) are the same paths in both versions. (That is why _pin()
+#               tells two versions' pins apart by their tree, and check() also reads the image's
+#               build id.)
+# NOT YET PROVEN ON HARDWARE when this was written: the values are what the code builds, and they
+# become "known-good" with the one test on an MX5. If that test fails, empty these pins: 5.1 is
+# then refused, which is the state to be in.
+# "made_with" ties the pins to the build they were measured on: the 5.2.0 tree this code built at
+# the same time (CI proves that one on every platform) and a digest of what is 5.1's alone. When
+# either moves, the 5.1 pins are stale (stale()).
+KNOWN_GOOD_51 = {
+    "live": {
+        "size": 469762048,                         # 448 MiB
+        "entries": 7951,                           # 5.2.0's 7952 less ReleaseNotes/5.2.0.md
+        "tree_sha256": "0d4ec94c0fb7e5dbd0d8eaf480e709e1fd69e42e8cc5b7ed72c51b7da6bdb7d9",
+        "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
+    },
+    "diag": {
+        "size": 469762048,                         # 448 MiB
+        "entries": 7956,                           # the 5.1 firmware's 7951 + the same 5 as 5.2.0's test image
+        "tree_sha256": "65af30528b36485312f388e2ae268600a84e376313ad9e1bbe88b286cf1337c6",
+        "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
+    },
+}
+KNOWN_GOOD_51_MADE_WITH = {
+    "live_5_2_0_tree_sha256": "844b473b5fe4512595e3ff0b7c2d48d64b02568d82e524a32e737fa8d82f98a2",
+    "diag_5_2_0_tree_sha256": "63948f9255ecd66237bb4ce92389b35f9b61719ae843c11136417607536dedce",
+    "specifics_sha256": "caac052a53d52b7bf87df5c53aa609929cedeab2ac3645990d9ce3aaa081a1df",
+}
+
+# Every pinned build, keyed by Flex Prime version. "5.2.0" IS the KNOWN_GOOD dict above (the same
+# object), so there is one set of 5.2.0 pins. A build is only ever compared with the pins of the
+# version it was built from (check()'s `version`), never with another version's.
+KNOWN_GOOD_BY_VERSION = {"5.2.0": KNOWN_GOOD, "5.1": KNOWN_GOOD_51}
+_PIN_FIELDS = ("size", "entries", "tree_sha256", "hardlinks_sha256")
+
+
+def specifics_sha256(version="5.1"):
+    """A digest of what the build does for `version` alone (which release-notes file carries the
+    notice, and its words) plus that version's rootfs pin: part of what the pins were made with."""
+    from . import stage1
+    path, notice = stage1._relnotes(version)
+    blob = json.dumps({"version": version, "rootfs_sha256": stage1.flex_rootfs_sha256_of(version),
+                       "relnotes_path": path, "relnotes_notice": notice}, sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def stale(version="5.1"):
+    """Reasons the pins of an unsupported version no longer describe what this code builds ([] when
+    they still do, as far as can be told WITHOUT the updater): they were measured next to other
+    5.2.0 pins than today's, or what is that version's alone has changed. A stale pin is safe (the
+    image this code builds is then refused); this exists so that somebody notices."""
+    if version != "5.1":
+        return [f"no unsupported version {version!r} is pinned"]
+    why = []
+    for mode in ("live", "diag"):
+        if KNOWN_GOOD_51_MADE_WITH.get(f"{mode}_5_2_0_tree_sha256") != KNOWN_GOOD.get(mode, {}).get("tree_sha256"):
+            why.append(f"the 5.2.0 {mode} pin has changed since the 5.1 {mode} pin was measured")
+    if KNOWN_GOOD_51_MADE_WITH.get("specifics_sha256") != specifics_sha256(version):
+        why.append("what the build does for 5.1 alone (its rootfs pin or release-notes notice) has changed")
+    return why
+
+
 def tree_sha256(img):
     """(sha256, entries, tree) of the image's file tree: the value CI compares between platforms."""
     from . import backup
@@ -69,12 +148,33 @@ def describe(img):
             "hardlinks_sha256": hardlinks_sha256(img)}
 
 
-def check(img, mode):
-    """(True, "") if `img` is identical to the known-good firmware for `mode`, else (False, why).
-    Never raises for a bad image: any problem is a "no"."""
-    pin = KNOWN_GOOD.get(mode)
-    if not pin or any(not pin.get(k) for k in ("size", "entries", "tree_sha256", "hardlinks_sha256")):
-        return False, f"no known-good firmware is pinned for {mode!r}"
+def _pin(mode, version):
+    """(pin, "") for `mode` of `version`, or (None, why). Refuses pins that are mixed up: the same
+    image description under two versions can only be a mistake, and then neither is trusted."""
+    pins = KNOWN_GOOD_BY_VERSION.get(version)
+    if pins is None:
+        return None, f"no known-good firmware is pinned for Flex Prime {version!r}"
+    pin = pins.get(mode)
+    if not pin or any(not pin.get(k) for k in _PIN_FIELDS):
+        return None, f"no known-good firmware is pinned for {mode!r}"
+    for other, opins in KNOWN_GOOD_BY_VERSION.items():
+        if other == version:
+            continue
+        o = (opins or {}).get(mode) or {}
+        if opins is pins or o.get("tree_sha256") == pin["tree_sha256"]:
+            return None, (f"the {mode!r} pins of Flex Prime {version} and {other} are the same image: "
+                          f"the pins are mixed up, so neither is used")
+    return pin, ""
+
+
+def check(img, mode, version="5.2.0"):
+    """(True, "") if `img` is identical to the known-good firmware for `mode` built from Flex
+    Prime `version`, else (False, why). Never raises for a bad image: any problem is a "no".
+    The image is compared with that version's pins ONLY, and an image that says itself (by its
+    build id) that it was built from another known version is refused before any comparison."""
+    pin, why = _pin(mode, version)
+    if pin is None:
+        return False, why
     try:
         if not os.path.isfile(img):
             return False, "there is no finished image"
@@ -89,6 +189,10 @@ def check(img, mode):
         if r.returncode != 0:
             return False, f"e2fsck is not clean (rc={r.returncode})"
         stage1.assert_ext4_feature_parity(img)
+        built_from = stage1.flex_version_of_image(img)
+        if built_from is not None and built_from != version:
+            return False, (f"it was built from Flex Prime {built_from}, so it is not compared with the "
+                           f"known-good Flex Prime {version} firmware")
         sha, entries, _tree = tree_sha256(img)
         if entries != pin["entries"] or sha != pin["tree_sha256"]:
             return False, f"its file tree is {sha} ({entries} entries), not the known-good {pin['tree_sha256']}"

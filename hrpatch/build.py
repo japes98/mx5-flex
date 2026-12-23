@@ -184,6 +184,8 @@ def _build_base(flex_installer, mx5_installer, work, *, include_optional=False,
     mx5_sha = mx5["sha256"] if mx5 else "none"
 
     ctx = {"flex_sha": flex_sha, "mx5": mx5,
+           # "5.2.0", or "5.1" for the pinned 5.1 rootfs; any other rootfs is built as 5.2.0 always was
+           "flex_version": _stage1.flex_version_of(flex_sha) or _stage1.DEFAULT_FLEX_VERSION,
            "compatible": mx5["compatible"] if mx5 else "inmusic,hg04",
            "devices_hex": mx5["devices_hex"] if mx5 else "0763301a",
            "description": mx5["description"] if mx5 else "HG04 upgrade image"}
@@ -274,14 +276,19 @@ def _finish_mode(base_img, out_img, ctx, mode, *, make_update_img=True, timer=No
         rc = subprocess.run(["e2fsck", "-fy", mode_img], capture_output=True, text=True, env=hostos.c_env()).returncode
         if rc != 0:
             raise RuntimeError(f"e2fsck not clean after Stage 1 {mode} edits (rc={rc})")
+    flex_version = ctx.get("flex_version") or _stage1.DEFAULT_FLEX_VERSION
     with timer.step(f"assert gates ({mode})"):
-        _stage1.assert_stage1(mode_img, mode, swap_logo=swap_logo, logo_png=logo_png)
+        _stage1.assert_stage1(mode_img, mode, swap_logo=swap_logo, logo_png=logo_png,
+                              flex_version=flex_version)
 
     raw = open(mode_img, "rb").read()
     rootfs_out = out_img + ".rootfs.img"
     shutil.copyfile(mode_img, rootfs_out)
+    extra = {"logo_swapped": bool(swap_logo)} if swap_logo else {}
+    if flex_version != _stage1.DEFAULT_FLEX_VERSION:
+        extra["flex_version"] = flex_version         # a note for people; the gate never reads it
     recon.write_flash_sidecar(rootfs_out, kind=STAGE1_KIND[mode], flash_ready=False,
-                              extra={"logo_swapped": bool(swap_logo)} if swap_logo else None)
+                              extra=extra or None)
 
     update_img_mib = None
     if make_update_img:
@@ -295,7 +302,7 @@ def _finish_mode(base_img, out_img, ctx, mode, *, make_update_img=True, timer=No
             update_img_mib = len(img) / 2**20
 
     os.unlink(mode_img)
-    return {"mode": mode, "kind": STAGE1_KIND[mode],
+    return {"mode": mode, "kind": STAGE1_KIND[mode], "flex_version": flex_version,
             "out": out_img if make_update_img else None, "rootfs_img": rootfs_out,
             "rootfs_sha256": recon.sha256_file(rootfs_out), "rootfs_size": len(raw),
             "slim_raw_mib": len(raw) / 2**20, "update_img_mib": update_img_mib,
@@ -358,7 +365,8 @@ def build_stage1(flex_installer, mx5_installer, out_diag, out_live, *, work=None
     live = _finish_mode(base_img, out_live, ctx, "live", make_update_img=make_update_img,
                         timer=timer, swap_logo=swap_logo, logo_png=logo_png)
     return {"diag": diag, "live": live, "base_from_cache": ctx.get("from_cache", False),
-            "flex_sha": ctx["flex_sha"], "timings": timer.report()}
+            "flex_sha": ctx["flex_sha"], "flex_version": ctx.get("flex_version"),
+            "timings": timer.report()}
 
 
 @owned_work("hrstage1-")
@@ -430,10 +438,18 @@ def assert_stage1_matches_reference(candidate_rootfs_img, flex_installer, mx5_in
     # 1. the Flex baseline must be the pinned official rootfs
     _say(progress, "1/6 pinning the Flex installer (official rootfs SHA-256) …")
     flex_rootfs_img, flex_sha = _extract_flex_rootfs(flex_installer, os.path.join(work, "fx"))
-    if flex_sha != _stage1.KNOWN_FLEX_ROOTFS_SHA256:
+    flex_version = _stage1.flex_version_of(flex_sha)
+    if flex_version is None:
         raise RuntimeError(f"Stage 1 flash gate: the --flex installer's rootfs (sha256 {flex_sha}) is "
                            f"NOT the known-good official Flex 5.2.0 rootfs — refusing to use it as the "
                            f"comparison baseline.")
+    if flex_version in _stage1.UNSUPPORTED_FLEX_VERSIONS:
+        # An UNSUPPORTED version (Flex Prime 5.1) has NO reference gate. A reference rebuilt by
+        # this code only proves "this code built it", and nobody has tested what this code builds
+        # from 5.1 unless it is exactly the image that was tested. So the one and only way in is
+        # an exact match with that version's OWN pinned known-good image.
+        return _assert_unsupported_is_pinned(candidate_rootfs_img, mx5_installer, mode, flex_version,
+                                             progress=progress)
     # 1b. PIN THE MX5 INSTALLER too (v7.1.2 review finding 2): its boot files (kernel/DTB) go into
     #     the reference, so a doctored MX5 installer could otherwise define the "known-good" image.
     #     Require its rootfs to be a known-good official stock MX5 rootfs, like the stock-restore path.
@@ -463,6 +479,38 @@ def assert_stage1_matches_reference(candidate_rootfs_img, flex_installer, mx5_in
 
     return _assert_stage1_tree_matches(candidate_rootfs_img, ref_rootfs, flex_rootfs_img,
                                        progress=progress)
+
+
+class UnsupportedVersionNotVerified(RuntimeError):
+    """An image built from an unsupported Flex Prime version is not that version's pinned
+    known-good image. str() is the plain sentence for the user; .why is the detail for the log."""
+    def __init__(self, version, why):
+        self.version, self.why = version, why
+        super().__init__(unsupported_message(version))
+
+
+def unsupported_message(version):
+    return (f"Flex Prime {version} is unsupported, and this firmware could not be verified with this "
+            f"version of the app. Nothing was installed. Use the official Flex Prime "
+            f"{_stage1.DEFAULT_FLEX_VERSION} updater instead.")
+
+
+def _assert_unsupported_is_pinned(candidate_rootfs_img, mx5_installer, mode, flex_version, progress=False):
+    """The whole flash gate for an unsupported Flex Prime version: the MX5 installer is pinned as
+    always, and the candidate must be EXACTLY that version's own pinned known-good image
+    (knowngood.check: size, clean ext4, stock feature set, file tree, hardlinks). No fallback of
+    any kind: a stale pin, a missing pin or any difference is a refusal."""
+    from . import knowngood
+    _say(progress, "2/3 pinning the MX5 installer (known-good stock rootfs) …")
+    mx5_sha, _mx5_size = backup.stock_rootfs_sha256(mx5_installer)
+    if not recon.is_known_stock_rootfs(mx5_sha):
+        raise RuntimeError(f"Stage 1 flash gate: the --stock installer's rootfs (sha256 {mx5_sha}) is "
+                           f"NOT a known-good official MX5 rootfs — refusing.")
+    _say(progress, f"3/3 comparing with the pinned known-good Flex Prime {flex_version} {mode} image …")
+    same, why = knowngood.check(candidate_rootfs_img, mode, version=flex_version)
+    if not same:
+        raise UnsupportedVersionNotVerified(flex_version, why)
+    return True
 
 
 def _assert_stage1_tree_matches(candidate_rootfs_img, ref_rootfs, flex_rootfs_img, progress=False):

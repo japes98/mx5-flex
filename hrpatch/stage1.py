@@ -46,6 +46,52 @@ ASSETS = os.path.join(os.path.dirname(__file__), "assets")
 # flash gate rebuilds the reference from. (Matches the Stage 1 groundwork report.)
 KNOWN_FLEX_ROOTFS_SHA256 = "4190eafbbdbc7b72cd2e013a927c474ae2324b380bd7909a6dc16c26bebbafa7"
 
+# The official Flex Prime 5.1 rootfs (updater "5.1.0", build jenkins-…-37962), carved from HeadRush's
+# own Mac and Windows updaters, which hold the same rootfs:
+#   https://cdn.inmusicbrands.com/Software/SGEE/51/HeadRush%20Flex%20Prime%205.1.0%20Firmware%20Updater%20-%20Mac.zip
+#       sha256 2d21ace09a1ca781490258d77194eb3581435fd62cd4fb7a29d97923898b341f
+#   https://cdn.inmusicbrands.com/Software/SGEE/51/HeadRush%20Flex%20Prime%205.1.0%20Firmware%20Updater%20-%20Win.exe.zip
+#       sha256 0f34886d045e1640077a642e9844ec68e6241e1d5b80322076d8f96c0af9cc2a
+# 5.1 is UNSUPPORTED ("tested once, your mileage may vary"): it is accepted when someone brings its
+# updater, it is never advertised, and 5.2.0 stays the default and the version named everywhere.
+# A 5.1 image is flashed ONLY when it is exactly the pinned known-good 5.1 image
+# (knowngood.KNOWN_GOOD_BY_VERSION["5.1"]); there is no reference-rebuild gate for it.
+KNOWN_FLEX_51_ROOTFS_SHA256 = "b199770cf4abd947114c5932bdbbe49045d07144a6f5be1e4ec6bca3092884a2"
+
+DEFAULT_FLEX_VERSION = "5.2.0"
+UNSUPPORTED_FLEX_VERSIONS = ("5.1",)
+
+
+def flex_version_of(sha256: str):
+    """The Flex Prime version a rootfs SHA-256 IS, for building and for the flash gate: "5.2.0",
+    "5.1", or None for anything that is not one of the exact known rootfs images. Read from the
+    module's pins at call time (the tests pin a made-up rootfs for the length of a test). If the
+    two pins were ever the same value, nothing is known: a build must never be taken for both."""
+    s = (sha256 or "").lower()
+    v52, v51 = KNOWN_FLEX_ROOTFS_SHA256.lower(), KNOWN_FLEX_51_ROOTFS_SHA256.lower()
+    if not s or v52 == v51:
+        return None
+    if s == v52:
+        return DEFAULT_FLEX_VERSION
+    if s == v51:
+        return "5.1"
+    return None
+
+
+def flex_rootfs_sha256_of(version: str):
+    """The pinned rootfs SHA-256 of a known version (None for an unknown one)."""
+    return {DEFAULT_FLEX_VERSION: KNOWN_FLEX_ROOTFS_SHA256, "5.1": KNOWN_FLEX_51_ROOTFS_SHA256}.get(version)
+
+
+def identified_flex_version(sha256: str):
+    """The version installer identification shows for a Flex rootfs SHA-256: the two pins above, or
+    "5.2.0" for a hash registered for identification (register_known_flex_rootfs). None: unknown."""
+    v = flex_version_of(sha256)
+    if v:
+        return v
+    return DEFAULT_FLEX_VERSION if is_known_flex_rootfs(sha256) else None
+
+
 # Accepted Flex-rootfs hashes for INSTALLER IDENTIFICATION ONLY (the friendly "Flex Prime
 # 5.2.0 - OK" label). Starts with the one pinned value; AUGMENTABLE so tests can register a
 # synthetic installer's hash. This does NOT relax the flash gate: build.assert_stage1_matches_reference
@@ -623,6 +669,23 @@ def build_id_for(mode: str, flex_rootfs_sha: str) -> str:
     return f"{mode}-" + hashlib.sha256(f"{mode}:{flex_rootfs_sha}".encode()).hexdigest()[:12]
 
 
+def flex_version_of_image(img: str):
+    """Which known Flex Prime a finished Stage 1 image was BUILT FROM, read from the image itself:
+    its build id is derived from the Flex rootfs SHA-256 (build_id_for). Returns "5.2.0", "5.1",
+    or None when the build id is missing or is not one of the known builds'. Never raises."""
+    try:
+        got = backup._dump_bytes(img, BUILD_ID_PATH).decode("ascii", "replace").strip()
+    except Exception:  # noqa: BLE001 - an unreadable image is simply not a known build
+        return None
+    if not got:
+        return None
+    for version in (DEFAULT_FLEX_VERSION,) + tuple(UNSUPPORTED_FLEX_VERSIONS):
+        sha = flex_rootfs_sha256_of(version)
+        if sha and got in {build_id_for(m, sha) for m in MODES}:
+            return version
+    return None
+
+
 # ---------------------------------------------------------------- lock-screen logo swap
 # The MX5's power-on splash is on the stock `splash`/`recoverysplash` PARTITIONS, drawn by the
 # bootloader — those are NEVER touched (not in the rootfs). The ONLY logo that lives in the rootfs
@@ -683,33 +746,51 @@ RELNOTES_NOTICE = (
     "supported by HeadRush. For help, or to go back to the original MX5 firmware:\n"
     "**github.com/japes98/mx5-flex**\n"
 )
+# Flex Prime 5.1 shows its own notes file (the newest one in its rootfs; it has no 5.2.0.md), and
+# the notice names the version that is really running. Nothing else in Stage 1 differs for 5.1.
+RELNOTES_BY_VERSION = {
+    DEFAULT_FLEX_VERSION: (RELNOTES_PATH, RELNOTES_NOTICE),
+    "5.1": ("/usr/Evil/ReleaseNotes/5.1.0.md", RELNOTES_NOTICE.replace("Flex Prime 5.2.0", "Flex Prime 5.1")),
+}
+
+
+def _relnotes(flex_version=None):
+    """(path, notice) for a Flex version. The 5.2.0 pair is read from the two module values, as
+    always; an unknown version is an error, never a silent 5.2.0."""
+    v = flex_version or DEFAULT_FLEX_VERSION
+    if v == DEFAULT_FLEX_VERSION:
+        return RELNOTES_PATH, RELNOTES_NOTICE
+    if v not in RELNOTES_BY_VERSION:
+        raise RuntimeError(f"release-notes notice: no notes file is known for Flex Prime {v!r}.")
+    return RELNOTES_BY_VERSION[v]
 _RELNOTES_VERSION_RE = re.compile(rb"^Firmware v\d")
 
 
-def _relnotes_block() -> bytes:
+def _relnotes_block(flex_version=None) -> bytes:
     # blank line, the notice, blank line, then the `---` divider.
-    return b"\n" + RELNOTES_NOTICE.encode() + b"\n---\n"
+    return b"\n" + _relnotes(flex_version)[1].encode() + b"\n---\n"
 
 
-def compose_release_notes(official: bytes) -> bytes:
+def compose_release_notes(official: bytes, flex_version=None) -> bytes:
     """official + exactly the unofficial notice. Keeps a version-marker first line first if present,
     with a blank-line-separated `---` divider between the notice and the HeadRush body."""
-    notice = RELNOTES_NOTICE.encode()
+    notice = _relnotes(flex_version)[1].encode()
     if notice in official:
         raise RuntimeError("release-notes notice: the official text already contains the notice — refusing.")
-    block = _relnotes_block()
+    block = _relnotes_block(flex_version)
     nl = official.find(b"\n")
     if nl != -1 and _RELNOTES_VERSION_RE.match(official):
         return official[:nl + 1] + block + official[nl + 1:]
     return notice + b"\n---\n\n" + official
 
 
-def inject_release_notes_notice(img: str, report: dict):
+def inject_release_notes_notice(img: str, report: dict, flex_version=None):
     """Prepend the unofficial-firmware notice to the rootfs release notes, in place via debugfs."""
+    RELNOTES_PATH = _relnotes(flex_version)[0]            # this version's own notes file
     official = backup._dump_bytes(img, RELNOTES_PATH)
     if not official.strip():
         raise RuntimeError(f"release-notes notice: {RELNOTES_PATH} not present in the Flex rootfs — refusing.")
-    modified = compose_release_notes(official)
+    modified = compose_release_notes(official, flex_version)
     fd, tmp = tempfile.mkstemp(prefix="hrrelnotes-"); os.close(fd)
     try:
         with open(tmp, "wb") as f:
@@ -724,15 +805,16 @@ def inject_release_notes_notice(img: str, report: dict):
     report.setdefault("changes", []).append(f"release notes: {RELNOTES_PATH} <- unofficial notice prepended")
 
 
-def assert_release_notes_notice(img: str):
+def assert_release_notes_notice(img: str, flex_version=None):
     """The on-image release notes must equal the official text with EXACTLY the unofficial notice
     prepended (one copy, correctly placed). Any other diff is caught by the reference-rebuild gate."""
+    RELNOTES_PATH, _notice = _relnotes(flex_version)
     data = backup._dump_bytes(img, RELNOTES_PATH)
-    notice = RELNOTES_NOTICE.encode()
+    notice = _notice.encode()
     if data.count(notice) != 1:
         raise RuntimeError(
             f"release-notes notice: expected exactly one copy of the unofficial notice in {RELNOTES_PATH}.")
-    block = _relnotes_block()
+    block = _relnotes_block(flex_version)
     nl = data.find(b"\n")
     if nl != -1 and _RELNOTES_VERSION_RE.match(data):
         if data[nl + 1: nl + 1 + len(block)] != block:
@@ -763,16 +845,22 @@ def apply_stage1(img: str, data_mp: str, mode: str, flex_rootfs_sha: str,
         install_diagnostic(img, report)
     else:
         install_live(img, report)
+    # which Flex Prime this rootfs is decides ONE thing here: which release-notes file carries the
+    # notice. Anything that is not the pinned 5.1 rootfs is handled as 5.2.0, as it always was.
+    flex_version = flex_version_of(flex_rootfs_sha) or DEFAULT_FLEX_VERSION
+    report["flex_version"] = flex_version
     if swap_logo:
         swap_lockscreen_logo(img, report, logo_png)
-        inject_release_notes_notice(img, report)
+        inject_release_notes_notice(img, report, flex_version)
     report["logo_swapped"] = bool(swap_logo)
     report["relnotes_notice"] = bool(swap_logo)
     return report
 
 
-def assert_stage1(img: str, mode: str, swap_logo: bool = False, logo_png: str | None = None):
-    """Every Stage 1 gate for the given mode."""
+def assert_stage1(img: str, mode: str, swap_logo: bool = False, logo_png: str | None = None,
+                  flex_version: str | None = None):
+    """Every Stage 1 gate for the given mode (flex_version: which Flex Prime the image was built
+    from, for the release-notes gate; 5.2.0 unless said otherwise)."""
     assert_usb_img_capped(img)
     assert_usb_guard(img)
     assert_overlay_freshener(img)
@@ -781,7 +869,7 @@ def assert_stage1(img: str, mode: str, swap_logo: bool = False, logo_png: str | 
     assert_stage1_scripts_stock(img, mode)
     if swap_logo:
         assert_logo_swapped(img, logo_png)
-        assert_release_notes_notice(img)
+        assert_release_notes_notice(img, flex_version)
     if mode == "diag":
         assert_diagnostic(img)
     else:

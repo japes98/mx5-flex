@@ -2328,6 +2328,391 @@ def test_live_and_check_images_carry_the_stock_board_overlay_byte_for_byte():
         shutil.rmtree(work, ignore_errors=True)
 
 
+# --------------------------------------------------------------------------- Flex Prime 5.1 (accepted, unsupported)
+PINS_5_2_0 = {
+    "live": {"size": 469762048, "entries": 7952,
+             "tree_sha256": "844b473b5fe4512595e3ff0b7c2d48d64b02568d82e524a32e737fa8d82f98a2",
+             "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d"},
+    "diag": {"size": 469762048, "entries": 7957,
+             "tree_sha256": "63948f9255ecd66237bb4ce92389b35f9b61719ae843c11136417607536dedce",
+             "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d"},
+}
+
+
+def test_flex_5_2_0_is_unchanged_by_the_5_1_support():
+    """The 5.2.0 pins, its rootfs hash, its notes file and its notice are exactly what they were,
+    5.2.0 is the default everywhere, and its pins are ONE object under both names."""
+    import hashlib, inspect
+    from hrpatch import build as B, stage1 as S1
+    ok(KG.KNOWN_GOOD == PINS_5_2_0, f"the 5.2.0 pins are identical: {KG.KNOWN_GOOD}")
+    ok(KG.KNOWN_GOOD_BY_VERSION["5.2.0"] is KG.KNOWN_GOOD and set(KG.KNOWN_GOOD_BY_VERSION) == {"5.2.0", "5.1"},
+       "the pins are keyed by version, and 5.2.0's are the same object as before")
+    ok(S1.KNOWN_FLEX_ROOTFS_SHA256 == "4190eafbbdbc7b72cd2e013a927c474ae2324b380bd7909a6dc16c26bebbafa7", "the 5.2.0 rootfs pin is unchanged")
+    ok(S1.DEFAULT_FLEX_VERSION == "5.2.0" and S1.UNSUPPORTED_FLEX_VERSIONS == ("5.1",), "5.2.0 is the default; 5.1 is the one unsupported version")
+    ok(S1.RELNOTES_PATH == "/usr/Evil/ReleaseNotes/5.2.0.md" and S1._relnotes() == S1._relnotes("5.2.0") == (S1.RELNOTES_PATH, S1.RELNOTES_NOTICE),
+       "5.2.0's notice goes into 5.2.0.md, as before")
+    ok(hashlib.sha256(S1.RELNOTES_NOTICE.encode()).hexdigest() == "7c714a241ac74d3a36209c7864e8840e77fd58336ab0098861b6a99135c8da3e"
+       and "modified to run Flex Prime 5.2.0. It is not made or" in S1.RELNOTES_NOTICE, "the 5.2.0 notice is byte for byte what it was")
+    ok(inspect.signature(KG.check).parameters["version"].default == "5.2.0"
+       and inspect.signature(S1.assert_stage1).parameters["flex_version"].default is None, "every check is a 5.2.0 check unless a version is given")
+    ok(S1.build_id_for("live", S1.KNOWN_FLEX_ROOTFS_SHA256) != S1.build_id_for("live", S1.KNOWN_FLEX_51_ROOTFS_SHA256), "each version has its own build id")
+    # the 5.1 pins: complete, its own trees, never 5.2.0's
+    p51 = KG.KNOWN_GOOD_BY_VERSION["5.1"]
+    ok(p51 is KG.KNOWN_GOOD_51 and set(p51) == {"live", "diag"}, "5.1 has its own pins for both images")
+    for mode in ("live", "diag"):
+        p = p51[mode]
+        ok(set(p) == {"size", "entries", "tree_sha256", "hardlinks_sha256"} and re.fullmatch(r"[0-9a-f]{64}", p["tree_sha256"])
+           and re.fullmatch(r"[0-9a-f]{64}", p["hardlinks_sha256"]) and p["size"] == 469762048, f"5.1 {mode} pin is complete: {p}")
+        ok(p["tree_sha256"] != KG.KNOWN_GOOD[mode]["tree_sha256"] and p["entries"] == KG.KNOWN_GOOD[mode]["entries"] - 1,
+           f"5.1 {mode}: its own tree, one entry fewer than 5.2.0 (no ReleaseNotes/5.2.0.md)")
+        ok(KG._pin(mode, "5.1")[0] is p and KG._pin(mode, "5.2.0")[0] is KG.KNOWN_GOOD[mode], f"{mode}: each version is looked up in its own pins")
+    ok(KG._pin("live", "4.1.1") == (None, "no known-good firmware is pinned for Flex Prime '4.1.1'"), "a version without pins has none")
+    ok(S1.KNOWN_FLEX_51_ROOTFS_SHA256 == "b199770cf4abd947114c5932bdbbe49045d07144a6f5be1e4ec6bca3092884a2"
+       and S1.flex_version_of(S1.KNOWN_FLEX_51_ROOTFS_SHA256) == "5.1" and S1.flex_version_of(S1.KNOWN_FLEX_ROOTFS_SHA256) == "5.2.0"
+       and S1.flex_version_of("0" * 64) is None and S1.flex_version_of("") is None, "the two exact rootfs images are known; nothing else is")
+    ok(S1._relnotes("5.1") == ("/usr/Evil/ReleaseNotes/5.1.0.md", S1.RELNOTES_NOTICE.replace("Flex Prime 5.2.0", "Flex Prime 5.1"))
+       and "Flex Prime 5.1. It is not made" in S1._relnotes("5.1")[1], "5.1's notice goes into 5.1.0.md and names 5.1")
+    try:
+        S1._relnotes("4.1.1"); ok(False, "an unknown version has no notes file")
+    except RuntimeError as e:
+        ok("no notes file is known" in str(e), "an unknown version is an error, never a silent 5.2.0")
+    ok("unsupported" in B.unsupported_message("5.1") and "could not be verified with this version of the app" in B.unsupported_message("5.1")
+       and "5.2.0" in B.unsupported_message("5.1"), "the refusal is one plain sentence")
+
+
+def test_flex_5_1_is_not_advertised_and_not_in_ci():
+    """Nothing a user reads before choosing a file names 5.1, and CI neither downloads, builds nor
+    compares it."""
+    read = lambda *parts: open(os.path.join(ROOT, *parts), encoding="utf-8").read()
+    for name, text in (("the terminal intro", A.INSTALL_INTRO), ("the app intro", A.APP_INSTALL_INTRO),
+                       ("the app's start page", read("desktop", "ui", "index.html")), ("README.md", read("README.md"))):
+        ok(not re.search(r"5\.1(?!\d)", text) and "5.2.0" in text, f"{name} names 5.2.0 and never 5.1")
+    ok(not re.search(r"5\.1(?!\d)", read("desktop", "README.md")), "desktop/README.md does not mention 5.1")
+    for doc in sorted(os.listdir(os.path.join(ROOT, "docs"))):
+        if doc.endswith(".md"):
+            ok(not re.search(r"Flex(?: Prime)? 5\.1(?!\d)", read("docs", doc)), f"docs/{doc} does not mention Flex Prime 5.1")
+    src = read("hrpatch", "app.py")
+    ok('"Flex Prime 5.2.0" if want == "flex"' in src and "Now drag in the Flex Prime 5.2.0 updater" in src, "the prompts ask for 5.2.0")
+    for name, text in ((".github/workflows/desktop.yml", read(".github", "workflows", "desktop.yml")), ("desktop/ci/smoke.py", read("desktop", "ci", "smoke.py"))):
+        ok(not re.search(r"5\.1(?!\d)|SGEE/51|KNOWN_GOOD_51|KNOWN_GOOD_BY_VERSION|test_flex51", text), f"{name}: no 5.1 build, compare or test")
+
+
+def _debugfs_cat(img, path):
+    from hrpatch import backup
+    return backup._dump_bytes(img, path)
+
+
+def test_flex_5_1_is_identified_built_and_accepted_only_as_its_own_pinned_image():
+    """Real builds from made-up updaters of the real shape. A 5.1-shaped rootfs pinned as 5.1 is
+    identified as "Flex Prime 5.1" and built with 5.1's own notice; the flash gate accepts it ONLY
+    when it is exactly 5.1's pinned image, without ever building a reference; a stale pin, a changed
+    image, the other version's pins and an unknown rootfs are all refused; 5.2.0 goes through the
+    reference gate as always."""
+    for t in ("mke2fs", "debugfs", "e2fsck", "tune2fs"):
+        ok(shutil.which(t), f"{t} is needed for this test (in CI: the bundled tools)")
+    import test_roundtrip as T
+    from hrpatch import build as B, installer as I, receipt as RC, stage1 as S1
+    work = tempfile.mkdtemp(prefix="hrtest-flex51-")
+    saved = (S1.KNOWN_FLEX_ROOTFS_SHA256, S1.KNOWN_FLEX_51_ROOTFS_SHA256, set(R.KNOWN_STOCK_ROOTFS_SHA256),
+             {m: dict(v) for m, v in KG.KNOWN_GOOD.items()}, {m: dict(v) for m, v in KG.KNOWN_GOOD_51.items()}, B._build_base)
+    try:
+        d51 = os.path.join(work, "u51"); d52 = os.path.join(work, "u52"); dxx = os.path.join(work, "uxx")
+        for d in (d51, d52, dxx): os.makedirs(d)
+        flex51, sha51, mx5, mx5_sha = T._synthetic_installer_pair(d51, flex_version="5.1")
+        flex52, sha52, _mx5b, mx5b_sha = T._synthetic_installer_pair(d52)
+        # a third Flex-shaped updater that is neither known rootfs
+        tree, _ = T._mk_stage1_flex_tree(dxx, "flexsrc")
+        os.makedirs(os.path.join(tree, "usr/Evil/ReleaseNotes")); os.makedirs(os.path.join(tree, "usr/Evil/Resources"), exist_ok=True)
+        open(os.path.join(tree, "usr/Evil/ReleaseNotes/5.0.1.md"), "wb").write(b"Firmware v5.0.1\n\nolder\n")
+        ximg = os.path.join(dxx, "x.img"); T._mk_ext4(tree, ximg, blocks="32768")
+        import lzma, struct, hashlib
+        raw = open(ximg, "rb").read(); payload = lzma.compress(raw, preset=1); off = 0x400
+        buf = bytearray(off + len(payload)); buf[0:4] = b"AZ0x"; buf[0x38:0x3e] = b"rootfs"; buf[0xa0:0xa4] = b"PART"
+        buf[0xa4:0xc0] = struct.pack("<IQQQ", 1, off, len(payload), 0); buf[0xc0:0xe0] = hashlib.sha256(payload).digest(); buf[off:] = payload
+        flexxx = os.path.join(dxx, "flex-other.img"); open(flexxx, "wb").write(bytes(buf))
+        ok(len({sha51, sha52, hashlib.sha256(raw).hexdigest()}) == 3, "three different Flex rootfs images")
+        for f in (flex51, flex52, flexxx):                   # name the product in the header, as the real updaters do ("HG12")
+            with open(f, "r+b") as fh:
+                fh.seek(0x50); fh.write(b"HG12")
+
+        S1.KNOWN_FLEX_ROOTFS_SHA256, S1.KNOWN_FLEX_51_ROOTFS_SHA256 = sha52, sha51
+        R.register_known_stock_rootfs(mx5_sha); R.register_known_stock_rootfs(mx5b_sha)
+
+        # ---- identified by content
+        i51, i52, ixx = I.identify(flex51, deep=True), I.identify(flex52, deep=True), I.identify(flexxx, deep=True)
+        ok((i51.product, i51.version, i51.label, i51.ok, i51.problem) == ("flex", "5.1", "Flex Prime 5.1", True, None), f"5.1 is identified as Flex Prime 5.1: {i51}")
+        ok((i52.product, i52.version, i52.label, i52.ok) == ("flex", "5.2.0", "Flex Prime 5.2.0", True), f"5.2.0 is identified as before: {i52}")
+        ok(ixx.problem == "unknown_version" and not ixx.ok and "5.2.0" in ixx.detail and "5.1" not in ixx.detail,
+           f"any other Flex rootfs is still refused, and the message names 5.2.0 only: {ixx.detail}")
+        ok(A._problem_line(ixx, "Flex Prime 5.2.0") == ixx.detail and A._problem_line(i51, "Flex Prime 5.2.0") is None, "the app refuses the unknown one and takes 5.1")
+
+        # ---- built, with 5.1's own notice and build id
+        imgs = {}
+        for version, flex, sha in (("5.1", flex51, sha51), ("5.2.0", flex52, sha52)):
+            for mode in ("live", "diag"):
+                base = os.path.join(work, f"{version}-{mode}.img")
+                rep = B.build_one(flex, mx5, base, mode)
+                img = imgs[version, mode] = base + ".rootfs.img"
+                ok(rep["flex_version"] == version and rep["report"]["flex_version"] == version, f"{version} {mode}: the build reports its version")
+                ok(S1.flex_version_of_image(img) == version and _debugfs_cat(img, S1.BUILD_ID_PATH).decode().strip() == S1.build_id_for(mode, sha),
+                   f"{version} {mode}: the image's build id says which version it was built from")
+                side = json.load(open(img + R.FLASH_SIDECAR_SUFFIX))
+                ok(side.get("flex_version") == ("5.1" if version == "5.1" else None), f"{version} {mode}: the sidecar notes 5.1 (and is unchanged for 5.2.0)")
+                ok(RC.compute_fields(img, mode, flex, mx5)["flex_version"] == version, f"{version} {mode}: the receipt records the version")
+        n51 = _debugfs_cat(imgs["5.1", "live"], "/usr/Evil/ReleaseNotes/5.1.0.md")
+        ok(n51.startswith(b"Firmware v5.1.0\n\n### This MX5 is running MX5-flex, an UNOFFICIAL firmware\nThis pedal has been modified to run Flex Prime 5.1. It is")
+           and n51.count(b"UNOFFICIAL") == 1 and b"5.2.0" not in n51, "5.1: the notice is in 5.1.0.md and names 5.1")
+        ok(not B._dbg_exists(imgs["5.1", "live"], "/usr/Evil/ReleaseNotes/5.2.0.md"), "5.1: no 5.2.0.md is made up")
+        n52 = _debugfs_cat(imgs["5.2.0", "live"], "/usr/Evil/ReleaseNotes/5.2.0.md")
+        ok(n52.startswith(b"Firmware v5.2.0\n\n### This MX5 is running MX5-flex") and b"modified to run Flex Prime 5.2.0." in n52
+           and b"UNOFFICIAL" not in _debugfs_cat(imgs["5.2.0", "live"], "/usr/Evil/ReleaseNotes/5.1.0.md"), "5.2.0: the notice is in 5.2.0.md only, as before")
+        for mode in ("live", "diag"):
+            S1.assert_stage1(imgs["5.1", mode], mode, swap_logo=True, flex_version="5.1"); ok(True, f"5.1 {mode}: every Stage 1 gate passes")
+            S1.assert_stage1(imgs["5.2.0", mode], mode, swap_logo=True); ok(True, f"5.2.0 {mode}: every Stage 1 gate passes, called as before")
+            try:
+                S1.assert_stage1(imgs["5.1", mode], mode, swap_logo=True); ok(False, "a 5.1 image is not a 5.2.0 image")
+            except RuntimeError as e:
+                ok("release-notes notice" in str(e), f"5.1 {mode}: checked as 5.2.0 it fails")
+
+        # ---- the flash gate. 5.1: its own pins and NOTHING else
+        refs = []
+        def counting_base(*a, **k):
+            refs.append(1); return saved[5](*a, **k)
+        B._build_base = counting_base
+        for mode in ("live", "diag"):
+            img = imgs["5.1", mode]
+            # (1) the pins are not this image's (as after any change to the build: a stale pin)
+            try:
+                B.assert_stage1_matches_reference(img, flex51, mx5, mode, swap_logo=True); ok(False, "a 5.1 image that is not the pinned one must be refused")
+            except B.UnsupportedVersionNotVerified as e:
+                ok(str(e) == "Flex Prime 5.1 is unsupported, and this firmware could not be verified with this version of the app. "
+                             "Nothing was installed. Use the official Flex Prime 5.2.0 updater instead." and e.version == "5.1" and "file tree" in e.why,
+                   f"5.1 {mode}: not the pinned image: refused in plain words ({e.why[:60]})")
+            # (2) pinned exactly: accepted
+            KG.KNOWN_GOOD_51[mode] = KG.describe(img)
+            ok(B.assert_stage1_matches_reference(img, flex51, mx5, mode, swap_logo=True) is True, f"5.1 {mode}: exactly its own pinned image is accepted")
+            ok(KG.check(img, mode, version="5.1") == (True, ""), f"5.1 {mode}: known-good against 5.1's pins")
+            # (3) never against 5.2.0's pins, even if those were this very image's description
+            same, why = KG.check(img, mode)
+            ok(not same and "built from Flex Prime 5.1" in why, f"5.1 {mode}: never compared with 5.2.0's pins: {why}")
+            KG.KNOWN_GOOD[mode] = KG.describe(img)
+            ok(not KG.check(img, mode)[0] and not KG.check(img, mode, version="5.1")[0] and "mixed up" in KG.check(img, mode, version="5.1")[1],
+               f"5.1 {mode}: the same description under both versions is refused for both")
+            try:
+                B.assert_stage1_matches_reference(img, flex51, mx5, mode, swap_logo=True); ok(False, "mixed pins must be refused")
+            except B.UnsupportedVersionNotVerified as e:
+                ok("mixed up" in e.why, f"5.1 {mode}: the gate refuses mixed pins")
+            KG.KNOWN_GOOD[mode] = dict(saved[3][mode])
+            # (4) one changed file: refused
+            bad = os.path.join(work, f"bad-{mode}.img"); shutil.copyfile(img, bad)
+            extra = os.path.join(work, "extra.txt"); open(extra, "w").write("x")
+            TD._debugfs_w(bad, [f'write "{extra}" /usr/extra.txt'])
+            try:
+                B.assert_stage1_matches_reference(bad, flex51, mx5, mode, swap_logo=True); ok(False, "a changed 5.1 image must be refused")
+            except B.UnsupportedVersionNotVerified as e:
+                ok("file tree" in e.why, f"5.1 {mode}: a changed image is refused")
+            # (5) a 5.2.0 image offered with the 5.1 updater: refused, and not by a 5.2.0 rule
+            try:
+                B.assert_stage1_matches_reference(imgs["5.2.0", mode], flex51, mx5, mode, swap_logo=True); ok(False, "a 5.2.0 image is not a 5.1 image")
+            except B.UnsupportedVersionNotVerified as e:
+                ok("built from Flex Prime 5.2.0" in e.why, f"{mode}: a 5.2.0 image is never compared with 5.1's pins: {e.why}")
+        ok(refs == [], "for 5.1 the gate never builds a reference: there is no fallback to the reference gate")
+
+        # ---- 5.2.0: the reference gate, as always; and never 5.1's pins
+        for mode in ("live", "diag"):
+            n = len(refs)
+            ok(B.assert_stage1_matches_reference(imgs["5.2.0", mode], flex52, mx5, mode, swap_logo=True) is True and len(refs) == n + 1,
+               f"5.2.0 {mode}: proven against a rebuilt reference, as before")
+            same, why = KG.check(imgs["5.2.0", mode], mode, version="5.1")
+            ok(not same and "built from Flex Prime 5.2.0" in why, f"5.2.0 {mode}: never compared with 5.1's pins")
+            try:
+                B.assert_stage1_matches_reference(imgs["5.1", mode], flex52, mx5, mode, swap_logo=True); ok(False, "a 5.1 image must not pass as 5.2.0")
+            except B.UnsupportedVersionNotVerified:
+                ok(False, "the 5.2.0 gate is the reference gate")
+            except RuntimeError as e:
+                ok("differ" in str(e) or "file set" in str(e), f"{mode}: a 5.1 image offered as 5.2.0 fails the reference gate")
+
+        # ---- an unknown Flex rootfs: refused by the gate before anything is compared
+        n = len(refs)
+        try:
+            B.assert_stage1_matches_reference(imgs["5.2.0", "live"], flexxx, mx5, "live", swap_logo=True); ok(False, "an unknown rootfs must be refused")
+        except B.UnsupportedVersionNotVerified:
+            ok(False, "an unknown version is not 'unsupported': it is unknown")
+        except RuntimeError as e:
+            ok("NOT the known-good official Flex" in str(e) and len(refs) == n, f"an unknown Flex rootfs is refused outright: {str(e)[:90]}")
+        # the two rootfs pins set to ONE value: nothing is known any more
+        S1.KNOWN_FLEX_51_ROOTFS_SHA256 = sha52
+        ok(S1.flex_version_of(sha52) is None and S1.flex_version_of(sha51) is None, "one rootfs pinned as both versions: neither is known")
+        try:
+            B.assert_stage1_matches_reference(imgs["5.2.0", "live"], flex52, mx5, "live", swap_logo=True); ok(False, "mixed rootfs pins must be refused")
+        except RuntimeError as e:
+            ok("NOT the known-good official Flex" in str(e), "and the gate refuses")
+    finally:
+        B._build_base = saved[5]
+        S1.KNOWN_FLEX_ROOTFS_SHA256, S1.KNOWN_FLEX_51_ROOTFS_SHA256 = saved[0], saved[1]
+        R.KNOWN_STOCK_ROOTFS_SHA256.clear(); R.KNOWN_STOCK_ROOTFS_SHA256.update(saved[2])
+        KG.KNOWN_GOOD.clear(); KG.KNOWN_GOOD.update(saved[3]); KG.KNOWN_GOOD_51.clear(); KG.KNOWN_GOOD_51.update(saved[4])
+        shutil.rmtree(work, ignore_errors=True)
+    ok(KG.KNOWN_GOOD == PINS_5_2_0, "the real pins are back")
+
+
+def test_choosing_flex_5_1_asks_once_and_a_refused_build_says_so_plainly():
+    """The app's one-time question (Continue / Use 5.2.0), in the terminal and in the window; the
+    log records the version; and a 5.1 build that is not the pinned image ends in one plain
+    sentence, with the image removed and no other check tried."""
+    from hrpatch import build as B, installer as I, receipt as RC, stage1 as S1
+    work = tempfile.mkdtemp(prefix="hrtest-ask51-")
+    saved = (A._identify_file, B.build_one, B.assert_stage1_matches_reference, RC.check_receipt, RC.save_receipt, KG.check, A.Stage)
+    class Quiet:                                   # the spinner is not what is tested here
+        def __init__(self, ui, label): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    class Log:
+        def __init__(self): self.lines = []; self.path = os.path.join(work, "x.log")
+        def write(self, t): self.lines.append(str(t))
+        def scrub(self, t): return t
+        def register_secret(self, v): pass
+    try:
+        f51, f52, mx5 = (os.path.join(work, n) for n in ("five-one.zip", "five-two.zip", "mx5.zip"))
+        for f in (f51, f52, mx5): open(f, "w").write(f)
+        ids = {f51: I.Identity(product="flex", label="Flex Prime 5.1", version="5.1", ok=True),
+               f52: I.Identity(product="flex", label="Flex Prime 5.2.0", version="5.2.0", ok=True),
+               mx5: I.Identity(product="mx5", label="MX5 2.7", version="2.7", ok=True)}
+        A._identify_file = lambda ui, path: ids[os.path.abspath(path)]
+        A.Stage = Quiet
+
+        def run(picks, words):
+            """Drive _get_both_installers through the app's screen: `picks` answer the file
+            prompts in order, `words` the questions."""
+            picks, words, answers = list(picks), list(words), []
+            ui, out = TD._ui([]); ui.logger = Log()
+            asked = []
+            def raw(prompt):
+                meta = ui._meta or {}
+                asked.append((meta.get("kind"), J._split_spans(str(prompt))[0], meta.get("accept")))
+                return ('"' + picks.pop(0) + '"') if meta.get("kind") == "path" else words.pop(0)
+            ui._raw_input = raw
+            says = []
+            real_say = ui.say
+            ui.say = lambda m="": (says.append(J._split_spans(str(m))[0]), real_say(m))[1]
+            flex, m = A._get_both_installers(ui)
+            return flex, m, asked, says, ui
+
+        # 5.1 then MX5, Continue
+        flex, m, asked, says, ui = run([f51, mx5], ["Continue"])
+        qs = [a for a in asked if a[0] == "word"]
+        ok(os.path.abspath(flex) == f51 and os.path.abspath(m) == mx5, "5.1 is taken after Continue")
+        ok(len(qs) == 1 and qs[0][2] == ["Continue", "Use 5.2.0"] and qs[0][1] == "  Continue with 5.1, or use 5.2.0? ", f"one question, two buttons: {qs}")
+        text = "\n".join(says)
+        ok("Flex Prime 5.1 - OK" in text and "Flex Prime 5.1 is unsupported here: it has been tested once, on one MX5." in text
+           and "Use Flex Prime 5.2.0 unless you have a reason to use 5.1." in text, f"it says what 5.1 is: {text}")
+        ok(text.index("Flex Prime 5.1 - OK") < text.index("unsupported here"), "after the file was identified")
+        ok(any("Flex Prime version of the chosen updater: 5.1 (UNSUPPORTED" in l for l in ui.logger.lines), "the log records the version")
+        ok(A._flex_version_hint(ui, f51) == "5.1" and A._flex_version_hint(ui, f52) == "5.2.0", "and the run remembers it for the build")
+        # asked once per run: the same updater chosen again (the hardware test, then the install) does not ask again
+        ident = ids[f51]
+        ok(A._accept_flex_version(ui, f51, ident) is True and len([a for a in asked if a[0] == "word"]) == 1, "the question is asked once")
+
+        # MX5 first, then 5.1 -> "Use 5.2.0" -> 5.2.0: no 5.1 is used, and 5.2.0 asks nothing
+        flex, m, asked, says, ui = run([mx5, f51, f52], ["Use 5.2.0"])
+        ok(os.path.abspath(flex) == f52, "Use 5.2.0: the 5.1 updater is put aside and 5.2.0 is taken")
+        ok(len([a for a in asked if a[0] == "word"]) == 1 and [a[0] for a in asked].count("path") == 3, "one question, then the Flex updater is asked for again")
+        ok(all("5.2.0" in a[1] and "5.1" not in a[1] for a in asked if a[0] == "path" and "Flex" in a[1]), "the prompts name 5.2.0 only")
+        ok("OK. Choose the Flex Prime 5.2.0 updater instead." in "\n".join(says) and A._flex_version_hint(ui, f52) == "5.2.0"
+           and f51 not in getattr(ui, "_flex_versions", {}), "and says so")
+        ok(any("chose to use 5.2.0 instead" in l for l in ui.logger.lines) and any(l == "Flex Prime version of the chosen updater: 5.2.0" for l in ui.logger.lines),
+           "the log records both")
+
+        # 5.2.0 only: nothing new on the screen
+        flex, m, asked, says, ui = run([f52, mx5], [])
+        ok(not [a for a in asked if a[0] == "word"] and "unsupported" not in "\n".join(says), "5.2.0: no question, no notice")
+
+        # the terminal asks the same thing in words
+        import test_roundtrip as T
+        old_stdin = sys.stdin
+        try:
+            tui = T._ui_nontty(T._typed(f51) + "continue\n" + T._typed(mx5)); tui.logger = Log()
+            prompts = []
+            real_raw = tui._raw_input
+            tui._raw_input = lambda p: (prompts.append(p), real_raw(p))[1]
+            flex, m = A._get_both_installers(tui)
+            ok(os.path.abspath(flex) == f51 and any('Type "continue" to go on with 5.1, or "use 5.2.0": ' in p for p in prompts), f"terminal: {prompts}")
+        finally:
+            sys.stdin = old_stdin
+
+        # ---- a 5.1 build that is not the pinned image: one plain sentence, image removed
+        bdir = os.path.join(work, "build"); os.makedirs(bdir)
+        img = os.path.join(bdir, "live.img.rootfs.img")
+        calls = []
+        def fake_build(flex, mx5_, out_base, mode, **k):
+            open(out_base + ".rootfs.img", "wb").write(b"image"); open(out_base + ".rootfs.img" + R.FLASH_SIDECAR_SUFFIX, "w").write("{}")
+            calls.append("build")
+        def refuse(*a, **k):
+            calls.append("gate"); raise B.UnsupportedVersionNotVerified("5.1", "its file tree is abc (1 entries), not the known-good def")
+        B.build_one, B.assert_stage1_matches_reference = fake_build, refuse
+        RC.check_receipt = lambda *a, **k: (False, "none", None, None)
+        RC.save_receipt = lambda *a, **k: calls.append("receipt")
+        _f, _m, _a, _s, ui = run([f51, mx5], ["Continue"])
+        try:
+            A._build_or_reuse(ui, f51, mx5, bdir, "live"); ok(False, "a 5.1 image that is not the pinned one must stop the install")
+        except A.AppError as e:
+            ok(e.message == "Flex Prime 5.1 is unsupported, and the firmware built from it could not be verified with this version of the app. It was not installed."
+               and e.next_steps == "Use the official Flex Prime 5.2.0 updater instead." and not e.device_written, f"plain words: {e.message} / {e.next_steps}")
+        ok(calls == ["build", "gate"] and not os.path.exists(img) and not os.path.exists(img + R.FLASH_SIDECAR_SUFFIX), f"no receipt, and the refused image is removed: {calls}")
+        ok(any("Flex Prime 5.1 live image refused: its file tree is abc" in l for l in ui.logger.lines), "the reason is in the log")
+
+        # a finished image in the folder is compared with the pins of the CHOSEN version only
+        seen = []
+        def check(img_, mode, version="5.2.0"):
+            seen.append(version); return False, "not it"
+        KG.check = check
+        open(img, "wb").write(b"old image")
+        try:
+            A._build_or_reuse(ui, f51, mx5, bdir, "live")
+        except A.AppError:
+            pass
+        ok(seen == ["5.1"], f"with the 5.1 updater an existing image is checked against 5.1's pins only: {seen}")
+        B.assert_stage1_matches_reference = lambda *a, **k: calls.append("gate ok")
+        _f, _m, _a, _s, ui2 = run([f52, mx5], [])
+        open(img, "wb").write(b"old image"); seen.clear()
+        A._build_or_reuse(ui2, f52, mx5, bdir, "live")
+        ok(seen == ["5.2.0"], f"and with the 5.2.0 updater against 5.2.0's only: {seen}")
+        ok(any("live image built and verified: built from Flex Prime" in l for l in ui2.logger.lines), "the log records what the installed image was built from")
+    finally:
+        (A._identify_file, B.build_one, B.assert_stage1_matches_reference, RC.check_receipt, RC.save_receipt, KG.check, A.Stage) = saved
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_flex_5_1_pin_goes_stale_with_the_build_and_says_so():
+    """The 5.1 pins record what they were measured with. When the 5.2.0 pins move (every change to
+    the build that alters the image moves them, and CI makes sure they are right) or 5.1's own
+    part changes, the 5.1 pins are stale. Here that is a loud REMINDER, not a failure: a stale pin
+    is safe, 5.1 is simply refused. tests/test_flex51.py is the test that fails."""
+    from hrpatch import stage1 as S1
+    saved = (dict(KG.KNOWN_GOOD["live"]), dict(KG.KNOWN_GOOD_51_MADE_WITH), S1.RELNOTES_BY_VERSION["5.1"])
+    try:
+        ok(set(KG.KNOWN_GOOD_51_MADE_WITH) == {"live_5_2_0_tree_sha256", "diag_5_2_0_tree_sha256", "specifics_sha256"}, "the pins say what they were made with")
+        KG.KNOWN_GOOD_51_MADE_WITH.update(live_5_2_0_tree_sha256=KG.KNOWN_GOOD["live"]["tree_sha256"],
+                                          diag_5_2_0_tree_sha256=KG.KNOWN_GOOD["diag"]["tree_sha256"], specifics_sha256=KG.specifics_sha256("5.1"))
+        ok(KG.stale("5.1") == [], "made with today's build: current")
+        KG.KNOWN_GOOD["live"] = dict(saved[0], tree_sha256="1" * 64)
+        ok(KG.stale("5.1") == ["the 5.2.0 live pin has changed since the 5.1 live pin was measured"], f"a new 5.2.0 pin makes the 5.1 pin stale: {KG.stale('5.1')}")
+        KG.KNOWN_GOOD["live"] = dict(saved[0])
+        S1.RELNOTES_BY_VERSION["5.1"] = (saved[2][0], saved[2][1] + "one more line\n")
+        ok(KG.stale("5.1") == ["what the build does for 5.1 alone (its rootfs pin or release-notes notice) has changed"], "so does a change to 5.1's own notice")
+        S1.RELNOTES_BY_VERSION["5.1"] = saved[2]
+        ok(KG.stale("9.9") != [], "an unknown version is never 'current'")
+    finally:
+        KG.KNOWN_GOOD["live"] = dict(saved[0]); KG.KNOWN_GOOD_51_MADE_WITH.clear(); KG.KNOWN_GOOD_51_MADE_WITH.update(saved[1])
+        S1.RELNOTES_BY_VERSION["5.1"] = saved[2]
+    why = KG.stale("5.1")
+    if why:
+        print("\n" + "!" * 100 + "\nREMINDER (not a failure): the Flex Prime 5.1 pins in hrpatch/knowngood.py are STALE:\n  - " + "\n  - ".join(why) +
+              "\nThe app now refuses Flex Prime 5.1 (that is the safe outcome). To accept it again: build it from the official 5.1\n"
+              "updater, test it on an MX5, and re-pin (python3 tests/test_flex51.py says how).\n" + "!" * 100 + "\n")
+    ok(True, "the reminder is printed when the pins are stale")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
