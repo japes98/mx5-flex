@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 
-const FLOWS: [&str; 4] = ["install", "restore", "diagnose", "usb-test"];
+const FLOWS: [&str; 5] = ["install", "restore", "diagnose", "diagnose-trial", "usb-test"];
 
 #[derive(Default)]
 struct Engine {

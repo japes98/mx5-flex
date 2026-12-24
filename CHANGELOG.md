@@ -4,6 +4,21 @@ Unofficial, and at your own risk. Tested on several MX5s. Nothing is flashed, pu
 the toolkit — you do those steps yourself.
 
 ## Unreleased
+- **Experimental: a dual boot trial (stage 1a), in a variant of the hardware test only.**
+  "Install the hardware test with the dual boot trial" (`./mx5-flex diagnose --dual-boot-trial`)
+  installs the usual test system plus HeadRush's own MX5 2.7 kernel and system, taken from the
+  MX5 2.7 updater you chose and checked by SHA-256. Turned on with footswitches 1 and 3 held,
+  the test system hands the MX5 over to that kernel with kexec, and the 2.7 firmware starts
+  from memory without being installed. The MX5's start-up program, its settings and its boot
+  script are not read or written, and 1 and 2 at power-on gives the update screen as always.
+  Any other footswitches, no answer from the controller, a wrong hash or a refused kexec: the
+  normal hardware test. A hand-over that was not seen to reach the 2.7 app is never followed by
+  another at the next start. Under the trial the 2.7 firmware cannot update the controller:
+  its firmware file is covered, the update-mode message is taken out of its controller script,
+  and its updater program is covered by one that does nothing. The next hardware test reports
+  how the last hand-over went, with times. Installing anything else removes the trial. Flex
+  Prime 5.2.0 only. The normal hardware test and the firmware do not carry any of it. Tested
+  in an emulator up to the 2.7 firmware's own start-up; not yet on an MX5.
 - **Inside: a Flex Prime start no longer reads the whole file table of the MX5's drive every
   time.** On an MX5 whose Flex drive lies in 23,412 pieces that read took 30.7 s at every
   start. After a start in which every check held, the reader's result is now saved together

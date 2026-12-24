@@ -671,8 +671,60 @@ def poll_for_report(disks, before_ids, *, deadline, now=time.time, sleep=time.sl
         sleep(1.0)
 
 
+# What the hardware test says about the dual boot trial, in plain words (hrpatch/dualboot.py;
+# the reasons are the ones az01-dualboot-trial.sh and az01-dualboot-init.sh write).
+TRIAL_THIS_START = {
+    "normal:not-1-and-3": "not asked for at this start (footswitches 1 and 3 were not both held, or others were too)",
+    "normal:no-answer": "not started: the controller did not say which footswitches were held",
+    "normal:previous-hand-over-not-confirmed": "refused once: the last hand-over was not seen to reach the 2.7 app. The next try is allowed.",
+    "normal:stock-drive-not-there": "refused: the 2.7 firmware's own drive is not on this MX5, and 2.7 would make a new one",
+    "normal:too-little-memory": "refused: not enough memory",
+    "normal:kernel-hash-wrong": "refused: the 2.7 kernel in the test system is damaged",
+    "normal:ramdisk-hash-wrong": "refused: the 2.7 system in the test system is damaged",
+    "normal:kexec-load-refused": "refused by the kernel when loading (kexec)",
+    "normal:kexec-start-refused": "loaded, but the shutdown for the hand-over was refused",
+    "normal:kexec-did-not-start": "loaded, but the hand-over did not happen within two minutes",
+}
+TRIAL_LAST = {
+    "never": "no hand-over has been tried yet",
+    "stock-app-seen": "the 2.7 app was running after the hand-over",
+    "stock-started-app-not-seen": "the 2.7 system was started, but its app was not seen running",
+    "stopped-in-ramdisk": "the 2.7 kernel started, then it stopped before the 2.7 system did",
+    "no-sign-of-the-stock-kernel": "the hand-over was started, and the 2.7 kernel left no sign of having run",
+}
+
+
 class Report:
     """Parsed probe results: a pass/fail sign for each part, the main board, plus the raw text."""
+    def trial_words(self):
+        """Lines about the dual boot trial; none when no trial is installed and none was run."""
+        r = self.results
+        installed, last = r.get("dualboot_trial_installed"), r.get("dualboot_trial_last") or "never"
+        if installed != "yes" and last == "never":
+            return []
+        out = []
+        if installed == "yes":
+            files = r.get("dualboot_trial_files", "")
+            out.append("dual boot trial: installed, its 2.7 files are " + ("intact" if files == "ok" else f"NOT intact ({files})"))
+            this = r.get("dualboot_trial_this_start", "")
+            out.append("  this start: " + TRIAL_THIS_START.get(this, f"not started ({this})"))
+        else:
+            out.append("dual boot trial: not installed in this test system")
+        if last.startswith("ramdisk-stopped:"):
+            words = f"the 2.7 kernel started, then stopped and restarted the MX5 ({last.split(':', 1)[1]})"
+        elif last.startswith("not-started:"):
+            words = f"it was loaded but never started ({last.split(':', 1)[1]})"
+        else:
+            words = TRIAL_LAST.get(last, last)
+        out.append("  last hand-over: " + words)
+        names = (("ramdisk", "ramdisk"), ("unpacked", "2.7 system unpacked"), ("ready", "ready"),
+                 ("switch", "2.7 start-up"), ("app_seen", "2.7 app seen"))
+        times = [f"{words_} {r[f'dualboot_trial_last_{k}_up_s']}" for k, words_ in names
+                 if r.get(f"dualboot_trial_last_{k}_up_s")]
+        if times:
+            out.append("  seconds after the 2.7 kernel started: " + ", ".join(times))
+        return out
+
     def __init__(self, raw: bytes):
         self.raw = raw
         text = raw.decode("utf-8", "replace")
@@ -1114,6 +1166,43 @@ HARDWARE_TEST_NOTICE = (
     "Prime if every part passed. Your rigs, presets and settings are not changed.",
 )
 
+# ---- the dual boot trial (stage 1a): `diagnose --dual-boot-trial`, in the app "Install the
+# hardware test with the dual boot trial". The same test system plus the trial (hrpatch/dualboot.py).
+TRIAL_FLAG = "--dual-boot-trial"
+TRIAL_INTRO = (
+    "WITH THE DUAL BOOT TRIAL. This is the same hardware test, with one addition:",
+    "when you turn the MX5 on while holding footswitches 1 and 3, the test system",
+    "hands over to HeadRush's own MX5 2.7 firmware without installing it. The MX5's",
+    "start-up program is not touched, and holding 1 and 2 at power-on still gives",
+    "the update screen. It is a trial: it may simply not work on your MX5.",
+)
+TRIAL_STEPS = (
+    "The dual boot trial, step by step:",
+    "  The first start after the install does NOT count: you held 1 and 2 for it, and the",
+    "  MX5 remembers that. That start was the normal test you just saw.",
+    "  1. Unplug USB. Turn the MX5 off.",
+    "  2. Hold footswitches 1 and 3 and turn it on. Keep holding for 5 seconds, then let go.",
+    "  3. Within about half a minute the screen says DUAL BOOT TRIAL. Then it may go dark or",
+    "     keep that text for a minute or two while the 2.7 firmware is unpacked.",
+    "  4. If it works, the MX5 2.7 firmware starts as you know it, with your 2.7 rigs.",
+    "  5. If nothing has changed 3 minutes after DUAL BOOT TRIAL appeared, it hung: turn the",
+    "     MX5 off and on (no footswitches). The hardware test starts as usual.",
+    "  If the screen never says DUAL BOOT TRIAL, the hand-over was refused and the normal",
+    "  test is running; the next report says why.",
+    "To get back from the 2.7 firmware: turn the MX5 off and on. It starts the test system",
+    "again. Nothing was installed by the trial.",
+    "To read how it went: install the hardware test again. Its report shows the last hand-over.",
+    "While in the 2.7 firmware, do not use its factory reset and do not update from its menu.",
+)
+LATER_WORD = "Leave the test system on for the trial"
+
+
+def _say_trial_steps(ui):
+    ui.say("")
+    for line in TRIAL_STEPS:
+        ui.say("  " + line)
+
+
 DIAGNOSE_INTRO = "\n".join(HARDWARE_TEST_NOTICE) + """
 
 The test tells you whether Flex Prime will see your MX5's screen, graphics,
@@ -1154,9 +1243,15 @@ def run(args):
     from . import app as A
     ui, logger = A._start("diagnose", args)
     state = {"on_check_image": False}
+    trial = TRIAL_FLAG in args
+    mode = "trial" if trial else "diag"
     try:
         A._intro(ui, "Install Hardware Test",
                  ui.t(DIAGNOSE_INTRO, APP_DIAGNOSE_INTRO))
+        if trial:
+            for line in TRIAL_INTRO:
+                ui.say("  " + line)
+            ui.say("")
         if _popup_line(ui):
             ui.say(_popup_line(ui))
             ui.say("")
@@ -1170,7 +1265,20 @@ def run(args):
         ui.say("  This takes a few minutes. You don't need to do anything.")
         bdir = A._build_dir(args)
         A._check_free_space(ui, bdir)
-        diag_img, ref_sha, exp_size = A._build_or_reuse(ui, flex, mx5, bdir, "diag")
+        if trial:
+            from . import stage1 as S1, dualboot as DB
+            if A._flex_version_hint(ui, flex) != S1.DEFAULT_FLEX_VERSION:
+                ui.say("  " + ui.red(f"The dual boot trial is only made for Flex Prime {S1.DEFAULT_FLEX_VERSION}."))
+                ui.say("  Nothing was built and nothing on your MX5 changed.")
+                return 1
+            try:
+                diag_img, ref_sha, exp_size = A._build_or_reuse(ui, flex, mx5, bdir, mode)
+            except DB.TrialNotPossible as e:
+                ui.say("  " + ui.red(str(e)))
+                ui.say("  Nothing on your MX5 changed.")
+                return 1
+        else:
+            diag_img, ref_sha, exp_size = A._build_or_reuse(ui, flex, mx5, bdir, mode)
 
         ui.say("")
         ui.say(ui.bold("3 of 3 - Install the hardware test"))
@@ -1217,7 +1325,9 @@ def run(args):
             seen = e.seen
         except ReportUnreadable as e:
             _say_unreadable(ui, logger, e)
-        return _offer_next(ui, logger, args, flex, mx5, report=report, checked=True, seen=seen)
+        if trial:
+            _say_trial_steps(ui)
+        return _offer_next(ui, logger, args, flex, mx5, report=report, checked=True, seen=seen, trial=trial)
     except (A.AppAbort, KeyboardInterrupt):
         if state["on_check_image"]:
             return _on_abort_after_flash(ui)
@@ -1365,6 +1475,8 @@ def _show_report(ui, report):
             ui.say(f"    {report.stock_drive_words()}")
         if report.stock_reserved_words():
             ui.say(f"    {report.stock_reserved_words()}")
+        for line in report.trial_words():
+            ui.say(f"    {line}")
         for line in report.inside_lines():
             ui.say(f"    {line}")
         for line in report.dualboot_lines():
@@ -1393,7 +1505,7 @@ def _and(words):
 INSTALL_WORD, RESTORE_WORD, SAVE_WORD = "Install Flex Prime", "Go back to the original firmware", "Save report to share"
 
 
-def _offer_next(ui, logger, args, flex, mx5, report=None, checked=False, seen=False):
+def _offer_next(ui, logger, args, flex, mx5, report=None, checked=False, seen=False, trial=False):
     """The end of the flow, always: install Flex Prime (only when every part passed), go back to
     the original firmware (always), or save the report to share. It never ends with the MX5 on
     the test system without saying how to leave it."""
@@ -1405,8 +1517,10 @@ def _offer_next(ui, logger, args, flex, mx5, report=None, checked=False, seen=Fa
         ui.say("")
         if ui.in_app:
             accept = ([INSTALL_WORD] if can_install else []) + [RESTORE_WORD] + ([] if saved else [SAVE_WORD])
+            if trial:                       # only with the dual boot trial: the app has no "quit"
+                accept = [LATER_WORD] + accept
             choice = ui.ask_word("  What next? ", accept)
-            choice = {INSTALL_WORD: "install", RESTORE_WORD: "restore", SAVE_WORD: "save"}[choice]
+            choice = {INSTALL_WORD: "install", RESTORE_WORD: "restore", SAVE_WORD: "save", LATER_WORD: "quit"}[choice]
         else:
             accept = (["install"] if can_install else []) + ["restore"] + ([] if saved else ["save"]) + ["quit"]
             choice = ui.ask_word(f"  What next? [{'/'.join(accept)}] ", accept)
@@ -1415,8 +1529,9 @@ def _offer_next(ui, logger, args, flex, mx5, report=None, checked=False, seen=Fa
         save_report(ui, logger, args, report, seen=seen)
         saved = True
     if choice == "quit":
-        ui.say("\n  Done. Your MX5 is on the temporary test system and can't be used as a pedal. Run")
-        ui.say("  ./mx5-flex (to install Flex Prime) or ./mx5-flex restore (to go back to stock).")
+        ui.say("\n  Done. Your MX5 is on the temporary test system and can't be used as a pedal. " + ui.t("Run", "Choose"))
+        ui.say("  " + ui.t("./mx5-flex (to install Flex Prime) or ./mx5-flex restore (to go back to stock).",
+                           "Upgrade (to install Flex Prime) or Revert (to go back to the original firmware)."))
         return 0
     bdir = A._build_dir(args)
     # BUILD (install) or extract (restore) the image BEFORE asking the user to enter update mode, so

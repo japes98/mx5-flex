@@ -4743,6 +4743,7 @@ _HOST_PATH_CALLS = {
                "os.path.dirname(path)",                                        # the log file's folder
                "os.path.dirname(os.path.abspath(p))"],                         # is a tool in the app's tools folder?
     "backup.py": ["os.path.dirname(__file__)"],
+    "dualboot.py": ["os.path.dirname(__file__)"],                              # the assets folder on this computer
     "cli.py": ["os.path.basename(path)"],                                      # the updater file the user named
     "diagnose.py": ["os.path.dirname(p)",                                      # walking up /sys on this computer
                     "os.path.dirname(os.path.dirname(os.path.abspath(__file__)))",

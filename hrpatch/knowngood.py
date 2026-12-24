@@ -65,8 +65,26 @@ KNOWN_GOOD = {
         # Then four files changed and nothing else: the three of the firmware image above (the
         # test image carries the same builder, guard and create_usb_img) and the probe (the
         # guard's new sum, and what the saved map's lines mean).
+        # Then the probe alone, for the dual boot trial: it calls the trial's script if one is
+        # installed (in this image none is, so that is one failed file test) and reports what a
+        # trial left in its log. Same entries, size and hardlinks; the firmware image did not change.
         "entries": 7960,
-        "tree_sha256": "6ce2e59aad3a8967aed7ecfb885763284ff008ed3bed1d9f2192384d4929bdd6",
+        "tree_sha256": "b3a70162f02035c0b61e9417541bfbbe3a6355ab845ed9442c49e190ace6cb8a",
+        "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
+    },
+    # The hardware test WITH THE DUAL BOOT TRIAL (stage1-trial-rootfs, hrpatch/dualboot.py): the
+    # test image above, less the drum kit (3 entries, 70 MB, only the app plays it and the app
+    # never runs here), plus 6: the folders /usr/local/share/az01-dualboot with HeadRush's MX5 2.7
+    # kernel, the ramdisk (HeadRush's MX5 2.7 system as it is in the 2.7 updater, HeadRush's
+    # BusyBox and C library, /init) and their pins, and the hand-over script. Checked file by
+    # file against the test image: nothing else differs but the build id.
+    # Measured on a Linux build from the official Flex Prime 5.2.0 and MX5 2.7 updaters (twice,
+    # the same). No macOS or Windows build had made it when this was written, and it had not run
+    # on an MX5. There is no trial for Flex Prime 5.1.
+    "trial": {
+        "size": 469762048,                         # 448 MiB
+        "entries": 7963,
+        "tree_sha256": "076a41e1084a0c38dd7b30072e9651b69c0251e8f247c5f9d08bf14fa4092bfa",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
 }
@@ -108,13 +126,13 @@ KNOWN_GOOD_51 = {
     "diag": {
         "size": 469762048,                         # 448 MiB
         "entries": 7959,                           # 5.2.0's test image (7960) less ReleaseNotes/5.2.0.md
-        "tree_sha256": "08ade2175416e85c3d76340577a51ecc69e1cea0b5a83d69247574c5d1e0e9a1",
+        "tree_sha256": "3e1d94983d7cfafde140582f2b0fc6c96d1bcff3930771a0bcbf040ccf47c94e",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
 }
 KNOWN_GOOD_51_MADE_WITH = {
     "live_5_2_0_tree_sha256": "f07c3326239815d0c4327687b230fc200fa1800ab6091cc158631f2c6b0f5960",
-    "diag_5_2_0_tree_sha256": "6ce2e59aad3a8967aed7ecfb885763284ff008ed3bed1d9f2192384d4929bdd6",
+    "diag_5_2_0_tree_sha256": "b3a70162f02035c0b61e9417541bfbbe3a6355ab845ed9442c49e190ace6cb8a",
     "specifics_sha256": "caac052a53d52b7bf87df5c53aa609929cedeab2ac3645990d9ce3aaa081a1df",
 }
 

@@ -8,7 +8,7 @@ so every provider is tested on every platform.
 
 Run:  python3 tests/test_check.py
 """
-import io, json, os, plistlib, re, shutil, subprocess, sys, tempfile
+import hashlib, io, json, os, plistlib, re, shutil, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT); sys.path.insert(0, HERE)
@@ -2341,8 +2341,12 @@ def test_screen_copy_is_plain_and_says_what_to_click():
     ok(link in flat, "the hardware test is a text link with JP's sentence, styled like the USB test line")
     ok(flat.index('<p class="needs">') < flat.index(link) < flat.index('<div class="backup-row">') < flat.index('data-flow="usb-test"'),
        "it sits right below the downloads line")
-    ok(len(re.findall(r'data-flow="diagnose"', html)) == 1 and len(re.findall(r'<p class="fineprint">', html)) == 2 and "writes nothing" in flat[flat.index('data-flow="usb-test"'):],
-       "one link to it, next to the USB test line's own")
+    ok(len(re.findall(r'data-flow="diagnose"', html)) == 1 and len(re.findall(r'<p class="fineprint">', html)) == 3 and "writes nothing" in flat[flat.index('data-flow="usb-test"'):],
+       "one link to it, next to the USB test line's own and the dual boot trial's")
+    trial = ('<p class="fineprint">Experimental: <button class="link" data-flow="diagnose-trial">Install the hardware test with the dual boot trial</button>: '
+             'the same test, and holding footswitches 1 and 3 at power-on then tries to start the MX5 2.7 firmware without installing it.</p>')
+    ok(trial in flat and flat.index(link) < flat.index(trial) < flat.index('<div class="backup-row">') and len(re.findall(r'data-flow="diagnose-trial"', html)) == 1,
+       "the dual boot trial is one more text link right below it, marked experimental")
     ok('<p class="risk">Unofficial, and at your own risk. Nothing on your MX5 changes until you confirm.</p>' in html and "FLASH" not in html and "TEST for" not in html,
        "the footer names no word to type")
     # the full notice and the word TEST stay on the hardware test's own screen
@@ -2366,8 +2370,8 @@ def test_screen_copy_is_plain_and_says_what_to_click():
 # --------------------------------------------------------------------------- pins, CI
 def test_check_image_is_pinned_and_compared_like_the_firmware():
     pin = KG.KNOWN_GOOD
-    ok(set(pin) == {"live", "diag"}, f"both images are pinned: {set(pin)}")
-    for mode in ("live", "diag"):
+    ok(set(pin) == {"live", "diag", "trial"}, f"the firmware, the test image and the test image with the dual boot trial are pinned: {set(pin)}")
+    for mode in ("live", "diag", "trial"):
         p = pin[mode]
         ok(set(p) == {"size", "entries", "tree_sha256", "hardlinks_sha256"} and re.fullmatch(r"[0-9a-f]{64}", p["tree_sha256"])
            and re.fullmatch(r"[0-9a-f]{64}", p["hardlinks_sha256"]) and p["size"] == 469762048 and p["entries"] > 7000, f"{mode} pin is complete: {p}")
@@ -2476,8 +2480,12 @@ PINS_5_2_0 = {
              "tree_sha256": "f07c3326239815d0c4327687b230fc200fa1800ab6091cc158631f2c6b0f5960",
              "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d"},
     "diag": {"size": 469762048, "entries": 7960,
-             "tree_sha256": "6ce2e59aad3a8967aed7ecfb885763284ff008ed3bed1d9f2192384d4929bdd6",
+             "tree_sha256": "b3a70162f02035c0b61e9417541bfbbe3a6355ab845ed9442c49e190ace6cb8a",
              "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d"},
+    # the hardware test with the dual boot trial (5.2.0 only)
+    "trial": {"size": 469762048, "entries": 7963,
+              "tree_sha256": "076a41e1084a0c38dd7b30072e9651b69c0251e8f247c5f9d08bf14fa4092bfa",
+              "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d"},
 }
 
 
@@ -3698,6 +3706,297 @@ def test_ci_runs_the_suites_on_linux_next_to_the_platform_builds():
     ok(job.index("python tests/test_check.py") < job.index("for t in roundtrip desktop spaces privacy; do") and 'python "tests/test_$t.py"' in job, "all five suites, test_check first")
     ok("busybox-static" in job and "LC_ALL: C" in job and job.count('grep -n') == 2 and "SKIP" in job, "BusyBox's awk, untranslated tool output, and a SKIP fails it")
     ok("needs: [compare, suites-linux]" in wf, "publishing waits for it")
+
+
+# ---------------------------------------------------------------- dual boot trial (stage 1a)
+def _trial_world(work, *, reply_ok=True):
+    """A made-up MX5 for az01-dualboot-trial.sh: the data partition, the trial's files with true
+    pins, /sys and /proc, and stand-ins for kexec and systemctl that only write down what they
+    were asked."""
+    shutil.rmtree(work, ignore_errors=True)
+    def put(rel, data, mode=None):
+        p = os.path.join(work, rel); os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "wb").write(data if isinstance(data, bytes) else data.encode())
+        if mode: os.chmod(p, mode)
+        return p
+    z, i = b"KERNEL" * 100, b"070701" + b"RAMDISK" * 100
+    put("share/zImage", z); put("share/initrd", i)
+    put("share/pins", f"stock=2.7\nzimage_sha256={hashlib.sha256(z).hexdigest()}\ninitrd_sha256={hashlib.sha256(i).hexdigest()}\n")
+    put("data/hybrid/keep", ""); put("data/Evil/usb.img", b"\0" * 64); put("data/Evil/new_usb_flag", "fat32\n")
+    put("sys/kernel/kexec_loaded", "0\n"); put("sys/firmware/fdt", b"\xd0\x0d\xfe\xed")
+    put("proc/cmdline", "console=ttyS2 root=PARTUUID=aaaa rootwait ro\n"); put("proc/uptime", "9.42 17.0\n")
+    put("proc/meminfo", "MemTotal:        2048000 kB\nMemAvailable:    1900000 kB\n")
+    put("bin/kexec", '#!/bin/sh\necho "$@" >> "$W/kexec.calls"\ncase "$1" in\n'
+        '  -l) [ -n "${FAKE_KEXEC_FAILS:-}" ] && { echo "kexec_load failed: Operation not permitted" >&2; exit 1; }\n'
+        '      [ -n "${FAKE_KEXEC_NO_FLAG:-}" ] || echo 1 > "$W/sys/kernel/kexec_loaded" ;;\n'
+        '  -u) echo 0 > "$W/sys/kernel/kexec_loaded" ;;\nesac\nexit 0\n', 0o755)
+    # a shutdown stops the script: the stand-in does the same, unless told to refuse or to do nothing
+    put("bin/systemctl", '#!/bin/sh\necho "$@" >> "$W/systemctl.calls"\n[ -n "${FAKE_SYSTEMCTL_FAILS:-}" ] && exit 1\n'
+        '[ -n "${FAKE_SYSTEMCTL_IDLE:-}" ] || kill -9 $PPID\nexit 0\n', 0o755)
+    put("bin/screen", '#!/bin/sh\nprintf "%s\\n" "$@" > "$W/screen.said"\n', 0o755)
+    return work
+
+
+def _trial_run(work, reply, **env):
+    script = os.path.join(ROOT, "hrpatch", "assets", "az01-dualboot-trial.sh")
+    e = dict(os.environ, W=work, AZ01_DB_SHARE=os.path.join(work, "share"), AZ01_DB_DATA=os.path.join(work, "data"),
+             AZ01_DB_RUN=os.path.join(work, "run"), AZ01_DB_SYS=os.path.join(work, "sys"), AZ01_DB_PROC=os.path.join(work, "proc"),
+             AZ01_DB_KEXEC=os.path.join(work, "bin", "kexec"), AZ01_DB_SYSTEMCTL=os.path.join(work, "bin", "systemctl"),
+             AZ01_DB_SCREEN=os.path.join(work, "bin", "screen"), AZ01_DB_DATA_WAIT_S="0", AZ01_DB_GONE_WAIT_S="0", LC_ALL="C")
+    e.update(env)
+    for f in ("kexec.calls", "systemctl.calls", "screen.said"):
+        try: os.remove(os.path.join(work, f))
+        except OSError: pass
+    shutil.rmtree(os.path.join(work, "run"), ignore_errors=True)
+    r = subprocess.run(["sh", script, "handover", reply], env=e, capture_output=True, text=True)
+    def read(rel):
+        p = os.path.join(work, rel)
+        return open(p).read() if os.path.isfile(p) else None
+    this = read("run/this-start") or ""
+    said = ":".join(re.findall(r"(?m)^(?:decision|reason)=(.*)$", this))
+    return r, said, read
+
+
+TRIAL_13 = "f0 00 01 05 00 1a 41 00 01 05 f7"
+
+
+def test_dualboot_trial_hands_over_only_on_1_and_3_and_fails_safe():
+    """The trial's hand-over script on a made-up MX5: only the exact answer "1 and 3" loads and
+    starts HeadRush's kernel, with exactly the files, device tree and command line it should;
+    everything else, and every failed check, ends in the normal test with the reason; a hand-over
+    that was not seen to reach the stock app is never followed by another at the next start."""
+    from hrpatch import dualboot as DB
+    code = open(os.path.join(ROOT, "hrpatch", "assets", "az01-dualboot-trial.sh"), encoding="utf-8").read()
+    body = "\n".join(l for l in code.splitlines() if not l.lstrip().startswith("#"))
+    ok(f'WANT="{DB.HANDOVER_REPLY}"' in body and DB.HANDOVER_REPLY == TRIAL_13, "the one answer that starts a hand-over is footswitches 1 and 3, nothing else")
+    ok(">&3" not in body and "midiC" not in body and "/dev/snd" not in body and "printf '\\3" not in body and r"\162" not in body and "1A 72" not in body
+       and "1a 72" not in body, "the script sends nothing to the controller and never opens its device")
+    for w in ("fw_setenv", "fw_printenv", "mkfs", "dd ", "of=", "losetup", "mount ", "umount", "reboot", "boot.scr", "/boot/", "mmcblk", "rm -rf"):
+        ok(w not in body, f"nothing in it touches the start-up program, its settings, the boot script or a disk: {w!r}")
+    ok(re.findall(r'"\$KEXEC" (-\S+)', body).count("-l") == 1 and set(re.findall(r'"\$KEXEC" (-\S+)', body)) == {"-l", "-u"} and body.count('"$KEXEC"') == len(re.findall(r'"\$KEXEC" -[lu] ', body)) + 1
+       and re.findall(r'"\$SYSTEMCTL" ([^>\n]*?) >', body) == ["--no-block kexec"],
+       "kexec is run to load once and to unload; the hand-over itself is the system's own clean shutdown (systemctl kexec)")
+    ok(body.index('"$KEXEC" -l') > max(body.index(w) for w in ("not-1-and-3", "previous-hand-over-not-confirmed", "kernel-hash-wrong", "ramdisk-hash-wrong",
+       "stock-drive-not-there", "too-little-memory", "no-device-tree")), "every check comes before anything is loaded")
+    from hrpatch import hybrid
+    ok(f'DATA="${{AZ01_DB_DATA:-{hybrid.STAGE_MP}}}"' in code and 'D="$DATA/' + DB.STATE_DIR_IN_DATA + '"' in code and DB.STATE_DIR_IN_DATA.startswith(hybrid.HYBRID_NS + "/"),
+       "the marker and the log live inside Flex's own folder on the data partition")
+    if not sys.platform.startswith("linux"):
+        print("     SKIP: the hand-over script is a Linux shell script (it runs on the MX5); it is run on the Linux leg only")
+        return
+    work = tempfile.mkdtemp(prefix="hrtest-trial-")
+    try:
+        w = _trial_world(os.path.join(work, "a"))
+        # ---- not 1 and 3: the normal test, nothing loaded, nothing written but the reason
+        for reply, why in (("f0 00 01 05 00 1a 41 00 01 03 f7", "normal:not-1-and-3"), ("f0 00 01 05 00 1a 41 00 01 00 f7", "normal:not-1-and-3"),
+                           ("f0 00 01 05 00 1a 41 00 01 07 f7", "normal:not-1-and-3"), ("f0 00 01 05 00 1a 41 00 01 15 f7", "normal:not-1-and-3"),
+                           ("f0 00 01 05 00 1a 41 00 01 05 05 f7", "normal:not-1-and-3"), ("", "normal:no-answer")):
+            r, said, read = _trial_run(w, reply)
+            ok(r.returncode == 0 and said == why and read("kexec.calls") is None and read("systemctl.calls") is None and read("screen.said") is None
+               and not os.path.exists(os.path.join(w, "data", "hybrid", "dualboot", "attempt")), f"{reply or 'no answer'}: {why}, kexec not run: {said} {r.stderr[-200:]}")
+        # ---- 1 and 3: loaded with exactly these, the marker and the log on the disk, then the shutdown
+        r, said, read = _trial_run(w, TRIAL_13)
+        calls = (read("kexec.calls") or "").splitlines()
+        ok(calls == [f"-l {w}/share/zImage --initrd={w}/share/initrd --dtb={w}/sys/firmware/fdt --command-line=console=ttyS2 root=PARTUUID=aaaa rootwait ro"],
+           f"the kernel, the ramdisk, this start's own device tree and this start's own command line, unchanged: {calls}")
+        ok(read("systemctl.calls") == "--no-block kexec\n" and said == "handover:started" and r.returncode != 0, f"then the clean shutdown, which ends the script: {said}")
+        ok(read("data/hybrid/dualboot/attempt").startswith("id=1\nflex_up=9.42\n") and read("data/hybrid/dualboot/count") == "1\n"
+           and re.fullmatch(r"id=1 who=flex stage=loaded up=9\.42 kexec_loaded=1\nid=1 who=flex stage=starting up=9\.42\n", read("data/hybrid/dualboot/log")),
+           "the marker and two log lines were written before it started")
+        ok("DUAL BOOT TRIAL" in read("screen.said") and "3 MINUTES, TURN THE MX5 OFF" in read("screen.said") and read("screen.said") == read("screen.said").upper(),
+           "the screen says what is happening and what to do if nothing changes")
+        # ---- the next start, 1 and 3 again, the stock app was never seen: refused once, then allowed
+        open(os.path.join(w, "sys", "kernel", "kexec_loaded"), "w").write("0\n")
+        r, said, read = _trial_run(w, TRIAL_13)
+        ok(said == "normal:previous-hand-over-not-confirmed" and read("kexec.calls") is None and read("systemctl.calls") is None
+           and read("data/hybrid/dualboot/attempt") is None and read("data/hybrid/dualboot/last").endswith("confirmed=no\n"),
+           f"a hand-over that was not seen to reach the stock app is not followed by another at the next start: {said}")
+        r, said, read = _trial_run(w, TRIAL_13)
+        ok(said == "handover:started" and read("data/hybrid/dualboot/attempt").startswith("id=2\n"), "the start after that may try again (hand-over 2)")
+        # ---- the stock app WAS seen after hand-over 2: the next one is allowed at once
+        open(os.path.join(w, "data/hybrid/dualboot/log"), "a").write("id=2 who=ramdisk stage=switch-root up=40.1\nid=2 who=stock stage=app-seen up=61.0\n")
+        open(os.path.join(w, "sys", "kernel", "kexec_loaded"), "w").write("0\n")
+        r, said, read = _trial_run(w, TRIAL_13)
+        ok(said == "handover:started" and read("data/hybrid/dualboot/attempt").startswith("id=3\n") and read("data/hybrid/dualboot/last").endswith("confirmed=yes\n"),
+           f"a confirmed hand-over does not block the next: {said}")
+        # ---- a start without 1 and 3 settles the last one too, and stays the normal test
+        open(os.path.join(w, "sys", "kernel", "kexec_loaded"), "w").write("0\n")
+        r, said, read = _trial_run(w, "f0 00 01 05 00 1a 41 00 01 00 f7")
+        ok(said == "normal:not-1-and-3" and read("data/hybrid/dualboot/attempt") is None and read("data/hybrid/dualboot/last").startswith("id=3\n")
+           and read("data/hybrid/dualboot/last").endswith("confirmed=no\n"), "a normal start in between settles the last hand-over")
+        # ---- every check that fails: the normal test, with its reason, and nothing left loaded
+        def broken(name, why, change, **env):
+            ww = _trial_world(os.path.join(work, name)); change(ww)
+            r, said, read = _trial_run(ww, TRIAL_13, **env)
+            loaded = open(os.path.join(ww, "sys", "kernel", "kexec_loaded")).read().strip() if os.path.exists(os.path.join(ww, "sys", "kernel", "kexec_loaded")) else "0"
+            # ("al": something else had a kernel loaded already; the script refuses and leaves that alone)
+            ok(r.returncode == 0 and said == why and (loaded != "1" or name == "al") and read("data/hybrid/dualboot/attempt") is None, f"{name}: {why}: {said} {r.stderr[-200:]}")
+            return read
+        rm = lambda rel: (lambda ww: os.remove(os.path.join(ww, rel)))
+        app = lambda rel, data: (lambda ww: open(os.path.join(ww, rel), "ab").write(data))
+        for name, why, change in (
+                ("z", "normal:kernel-hash-wrong", app("share/zImage", b"x")), ("i", "normal:ramdisk-hash-wrong", app("share/initrd", b"x")),
+                ("nz", "normal:missing-file", rm("share/zImage")), ("np", "normal:missing-file", rm("share/pins")),
+                ("bp", "normal:bad-pins", lambda ww: open(os.path.join(ww, "share/pins"), "w").write("zimage_sha256=12\n")),
+                ("nk", "normal:no-kexec-program", rm("bin/kexec")), ("nl", "normal:kexec-not-available", rm("sys/kernel/kexec_loaded")),
+                ("al", "normal:kexec-not-available", lambda ww: open(os.path.join(ww, "sys/kernel/kexec_loaded"), "w").write("1\n")),
+                ("nf", "normal:no-device-tree", rm("sys/firmware/fdt")), ("nc", "normal:no-command-line", rm("proc/cmdline")),
+                ("mem", "normal:too-little-memory", lambda ww: open(os.path.join(ww, "proc/meminfo"), "w").write("MemTotal:  700000 kB\n")),
+                ("nu", "normal:stock-drive-not-there", rm("data/Evil/usb.img")), ("nflag", "normal:stock-drive-not-there", rm("data/Evil/new_usb_flag")),
+                ("nd", "normal:no-data-folder", lambda ww: shutil.rmtree(os.path.join(ww, "data", "hybrid")))):
+            read = broken(name, why, change)
+            ok(read("kexec.calls") is None and read("systemctl.calls") is None, f"{name}: refused before anything was loaded")
+        read = broken("lf", "normal:kexec-load-refused", lambda ww: None, FAKE_KEXEC_FAILS="1")
+        ok(read("kexec.calls").splitlines()[-1] == "-u" and read("systemctl.calls") is None and "Operation not permitted" in read("run/kexec-said"),
+           "the kernel refuses the load: unloaded, never started, and what it said is kept for the report")
+        read = broken("lnf", "normal:kexec-did-not-load", lambda ww: None, FAKE_KEXEC_NO_FLAG="1")
+        ok(read("kexec.calls").splitlines()[-1] == "-u" and read("systemctl.calls") is None, "loaded but the kernel does not say so: unloaded, never started")
+        read = broken("sf", "normal:kexec-start-refused", lambda ww: None, FAKE_SYSTEMCTL_FAILS="1")
+        ok(read("kexec.calls").splitlines()[-1] == "-u" and "stage=not-started" in read("data/hybrid/dualboot/log"), "the shutdown is refused: unloaded, marker removed, the normal test goes on")
+        read = broken("idle", "normal:kexec-did-not-start", lambda ww: None, FAKE_SYSTEMCTL_IDLE="1")
+        ok(read("kexec.calls").splitlines()[-1] == "-u" and "why=still-running" in read("data/hybrid/dualboot/log"), "the shutdown never comes: unloaded, marker removed, the normal test goes on")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_dualboot_trial_ramdisk_and_build_rules():
+    """What the build puts into the trial: a ramdisk that is the same bytes everywhere, stock's
+    controller script without its update-mode line, an /init that makes a controller update
+    impossible in three ways and writes nothing but its log; and the trial is its own build
+    variant, pinned for Flex Prime 5.2.0 only."""
+    from hrpatch import dualboot as DB, stage1 as S1, build as B, knowngood as KG, hybrid, neutralize
+    # ---- the cpio writer
+    entries = [("bin", 0o040755, b"", None), ("dev/console", 0o020600, b"", (5, 1)), ("init", 0o100755, b"#!/bin/sh\n", None),
+               ("bin/sh", 0o120777, b"busybox", None), ("stock/data", 0o100644, b"abcde", None)]
+    a = DB.cpio_newc(entries)
+    ok(a == DB.cpio_newc(entries) and len(a) % 512 == 0 and a.startswith(b"070701") and a.count(b"TRAILER!!!") == 1, "the same entries give the same archive, padded to 512")
+    pos, seen = 0, []
+    while True:
+        f = [int(a[pos + 6 + 8 * k: pos + 14 + 8 * k], 16) for k in range(13)]
+        name = a[pos + 110: pos + 110 + f[11] - 1].decode(); pos = (pos + 110 + f[11] + 3) & ~3
+        data = a[pos: pos + f[6]]; pos = (pos + f[6] + 3) & ~3
+        if name == "TRAILER!!!": break
+        seen.append((name, f[1], data, (f[9], f[10]), f[5], f[2], f[3]))
+    ok([(n, m, d) for n, m, d, _r, _t, _u, _g in seen] == [(n, m, d) for n, m, d, _r in entries] and seen[1][3] == (5, 1)
+       and all(t == 0 and u == 0 and g == 0 for *_x, t, u, g in seen), "names, modes, contents and the console node are as given; times 0, owner root")
+    # ---- stock's controller script without the update-mode line
+    qml = ('Item {\n\tonEnterDFUModeChanged: {\n\t\tif (enterDFUMode)\n\t\t{\n\t\t\tconsole.log("MIDI: Entering DFU Mode");\n'
+           '\t\t\tMidi.sendSysEx("F0 00 01 05 00 1A 72 00 00 F7");\n\t\t}\n\t}\n\tfunction ask() { Midi.sendSysEx("F0 00 01 05 00 1A 41 00 00 F7"); }\n}\n')
+    out = DB.strip_update_message(qml)
+    ok("1A 72" not in out and "F0 00 01 05 00 1A 41 00 00 F7" in out and len(out.splitlines()) == len(qml.splitlines()) - 1 and DB.DFU_MARK == neutralize.DFU_SYSEX_MARK,
+       "exactly the one line with the update-mode message goes; the power-on question stays")
+    for bad in (qml.replace("1A 72", "1A 73"), qml + qml, qml.replace("1A 41", "1A 40")):
+        try: DB.strip_update_message(bad); ok(False, "a controller script that is not the expected one is refused")
+        except DB.TrialNotPossible: pass
+    # ---- /init
+    init = DB.init_script()
+    body = "\n".join(l for l in init.splitlines() if not l.lstrip().startswith("#"))
+    ok(f'DATA_PARTUUID="{hybrid.DATA_PARTUUID}"' in body and f"ROOT_BYTES={DB.PINS['rootfs_size']}" in body, "the data partition's id and the system's size are the pinned ones")
+    ok(body.index("sha256sum /sr/rootfs.img") < body.index("losetup -r /dev/loop7") < body.index("exec switch_root /newroot /sbin/init")
+       and "fail system-hash-wrong" in body and "/dev/loop1" not in body and "/dev/loop0" not in body,
+       "the unpacked system is checked against HeadRush's 2.7 before it is mounted, read-only, on a loop device stock's scripts do not use")
+    for check in ("fail controller-a-check", "fail controller-b-check", "fail controller-c-check", "grep -q '1A 72' \"/newroot$QML\" && fail", "cmp -s /stock/stub \"/newroot$UPDATER\" || fail"):
+        ok(check in body and body.index(check) < body.index("exec switch_root"), f"no hand-over to stock's start-up unless a controller update is impossible: {check}")
+    ok(f"QML={neutralize.QML_ASSIGNMENT}" in body and "UPDATER=/usr/sbin/midifirmup" in body and "FW=/usr/Evil/Firmware" in body, "the three things that are covered")
+    for w in ("fw_setenv", "fw_printenv", "mkfs", " of=", "boot.scr", "kexec", ">&3", "midiC", "/dev/snd", "1A 72\" >", "rm -rf", "e2label", "resize"):
+        ok(w not in body, f"/init never writes a disk, the start-up program's settings or the controller: {w!r}")
+    ok(re.findall(r">>? ?\"?(\$DD/log|/dev/console|/sr/rootfs\.img|\$L)\"?", body) and set(re.findall(r">>?\s*\"?([^\s\"&;]+)", body)) <= {"$DD/log", "/dev/console", "/sr/rootfs.img", "$L", "/dev/null", "/dev/null;"},
+       f"what it writes: its log, the console, and the system in memory: {sorted(set(re.findall(chr(62) + chr(62) + '?' + chr(92) + 's*' + chr(34) + '?([^' + chr(92) + 's' + chr(34) + '&;]+)', body)))}")
+    ok(body.count("reboot -f") == 2 and "fail() {" in body, "every failure restarts the MX5; the controller then says nothing was held, and the test starts as usual")
+    # ---- a build variant of its own
+    ok(S1.MODES == ("diag", "live", "trial") and S1.DIAG_MODES == ("diag", "trial") and B.STAGE1_KIND["trial"] == "stage1-trial-rootfs"
+       and len(set(B.STAGE1_KIND.values())) == 3, "the trial is a third kind of image, never mistaken for the test or the firmware")
+    ok({S1.build_id_for(m, "x") for m in S1.MODES}.__len__() == 3, "and it has its own build id")
+    pin = KG.KNOWN_GOOD.get("trial") or {}
+    ok(pin.get("size") == 469762048 and len(pin.get("tree_sha256", "")) == 64 and pin["tree_sha256"] not in (KG.KNOWN_GOOD["diag"]["tree_sha256"], KG.KNOWN_GOOD["live"]["tree_sha256"])
+       and "trial" not in KG.KNOWN_GOOD_51 and KG.check(os.devnull, "trial", version="5.1")[0] is False,
+       "pinned for Flex Prime 5.2.0; there is no trial for 5.1, and a 5.1 trial image is refused")
+    ok(DB.PINS["rootfs_sha256"] in {h.lower() for h in __import__("hrpatch.recon", fromlist=["x"]).KNOWN_STOCK_ROOTFS_SHA256}, "the stock system it carries is a pinned official MX5 system")
+    probe = open(os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh"), encoding="utf-8").read()
+    ok(f'DB_TRIAL="${{AZ01_DB_TRIAL:-{DB.SCRIPT_PATH}}}"' in probe and f'DB_SHARE="${{AZ01_DB_SHARE:-{DB.SHARE}}}"' in probe
+       and f'DB_STATE="${{AZ01_DB_STATE:-{hybrid.STAGE_MP}/{DB.STATE_DIR_IN_DATA}}}"' in probe
+       and probe.count('"$DB_TRIAL" handover "$fs_reply_hex"') == 1 and probe.index('"$DB_TRIAL" handover') > probe.index("fs_held=none"),
+       "the hardware test calls the trial once, with the controller's answer, and only if the trial is installed")
+
+
+def test_dualboot_trial_in_the_hardware_test_report():
+    """The hardware test's report about the trial: installed or not, its files' hashes, what this
+    start did, and how the last hand-over went with its times. The app says it in plain words."""
+    def words(**kv):
+        return D.Report(_report(extra="".join(f"result {k}={v}\n" for k, v in kv.items()))).trial_words()
+    ok(D.Report(_report()).trial_words() == [] and words(dualboot_trial_installed="no", dualboot_trial_last="never") == [], "no trial installed and none run: not a word")
+    w = words(dualboot_trial_installed="yes", dualboot_trial_files="ok", dualboot_trial_this_start="normal:not-1-and-3", dualboot_trial_last="never")
+    ok(w == ["dual boot trial: installed, its 2.7 files are intact",
+             "  this start: not asked for at this start (footswitches 1 and 3 were not both held, or others were too)",
+             "  last hand-over: no hand-over has been tried yet"], f"installed, nothing tried: {w}")
+    w = words(dualboot_trial_installed="yes", dualboot_trial_files="ramdisk-hash-wrong", dualboot_trial_this_start="normal:ramdisk-hash-wrong", dualboot_trial_last="stock-app-seen",
+              dualboot_trial_last_ramdisk_up_s="2.31", dualboot_trial_last_unpacked_up_s="31.0", dualboot_trial_last_ready_up_s="31.9",
+              dualboot_trial_last_switch_up_s="32.0", dualboot_trial_last_app_seen_up_s="55.5")
+    ok(w[0].endswith("NOT intact (ramdisk-hash-wrong)") and "refused: the 2.7 system in the test system is damaged" in w[1]
+       and w[2] == "  last hand-over: the 2.7 app was running after the hand-over"
+       and w[3] == "  seconds after the 2.7 kernel started: ramdisk 2.31, 2.7 system unpacked 31.0, ready 31.9, 2.7 start-up 32.0, 2.7 app seen 55.5", f"a result with times: {w}")
+    w = words(dualboot_trial_installed="no", dualboot_trial_last="ramdisk-stopped:too-little-memory")
+    ok(w == ["dual boot trial: not installed in this test system", "  last hand-over: the 2.7 kernel started, then stopped and restarted the MX5 (too-little-memory)"],
+       f"the normal test still reports what a trial left: {w}")
+    ok(D.TRIAL_FLAG == "--dual-boot-trial" and any("1 and 3" in l for l in D.TRIAL_STEPS) and any("does NOT count" in l for l in D.TRIAL_STEPS)
+       and any("3 minutes" in l for l in D.TRIAL_STEPS) and any("factory reset" in l for l in D.TRIAL_STEPS), "the steps say when to hold 1 and 3, how long to wait and how to get back")
+    if not sys.platform.startswith("linux"):
+        print("     SKIP: the probe is a Linux shell script (it runs on the MX5); it is run on the Linux leg only")
+        return
+    work = tempfile.mkdtemp(prefix="hrtest-trialrep-")
+    try:
+        # ---- the normal hardware test: no trial, and a log an earlier trial left is reported and left alone
+        log = ("id=4 who=flex stage=loaded up=9.1 kexec_loaded=1\nid=4 who=flex stage=starting up=9.2\n"
+               "id=4 who=ramdisk stage=ramdisk-started up=2.50 kernel=5.10.96 data=mmcblk1p8 waited_s=0 avail_kb=1900000\n"
+               "id=4 who=ramdisk stage=system-unpacked up=30.25 avail_kb=1600000\nid=4 who=ramdisk stage=system-ready up=31.00 avail_kb=1600000\n"
+               "id=4 who=ramdisk stage=switch-root up=31.10\nid=3 who=stock stage=app-seen up=1.0\n")
+        state = os.path.join(work, "state")
+        def run(name, log, marker="attempt", **env):
+            shutil.rmtree(state, ignore_errors=True); os.makedirs(state)
+            if log is not None:
+                open(os.path.join(state, "log"), "w").write(log); open(os.path.join(state, marker), "w").write("id=4\nflex_up=9.2\nkernel=6.1.139\n")
+            r, disk = _run_probe(os.path.join(work, name), probe_env=dict({"AZ01_DB_TRIAL": os.path.join(work, "no-such-script"), "AZ01_DB_STATE": state,
+                                 "AZ01_DB_RUN": os.path.join(work, "run-" + name), "AZ01_DB_SHARE": os.path.join(work, "share")}, **env))
+            rep = D.Report(D.report_bytes(disk))
+            ok(r.returncode == 0 and rep.state == "pass", f"{name}: the probe finishes: {r.stderr[-300:]}")
+            return rep
+        rep = run("none", None); res = rep.results
+        ok(res["dualboot_trial_installed"] == "no" and res["dualboot_trial_files"] == "not-installed" and res["dualboot_trial_last"] == "never"
+           and res["dualboot_trial_this_start"] == "" and rep.trial_words() == [], "the normal test, no trial ever: installed=no, never, and the app says nothing")
+        rep = run("left", log); res = rep.results
+        ok(res["dualboot_trial_installed"] == "no" and res["dualboot_trial_last"] == "stock-started-app-not-seen" and res["dualboot_trial_last_id"] == "4"
+           and res["dualboot_trial_last_stock_app_seen"] == "no" and res["dualboot_trial_last_flex_up_s"] == "9.2" and res["dualboot_trial_last_ramdisk_up_s"] == "2.50"
+           and res["dualboot_trial_last_unpacked_up_s"] == "30.25" and res["dualboot_trial_last_switch_up_s"] == "31.10" and res["dualboot_trial_last_app_seen_up_s"] == ""
+           and "result dualboot_trial_log=id=4 who=ramdisk stage=switch-root up=31.10\n" in rep.text and "id=3 who=stock" not in rep.text,
+           f"an earlier hand-over, by its own lines only: started stock, app not seen: {res.get('dualboot_trial_last')}")
+        ok(open(os.path.join(state, "log")).read() == log and os.path.isfile(os.path.join(state, "attempt")), "the test only reads the log")
+        for more, want in (("id=4 who=stock stage=app-seen up=52.0\nid=4 who=stock stage=app-still-running up=82.5\n", "stock-app-seen"),
+                           ("id=4 who=ramdisk stage=failed up=33.0 reason=controller-b-check\n", "ramdisk-stopped:controller-b-check")):
+            rep = run("more", log + more, marker="last")
+            ok(rep.results["dualboot_trial_last"] == want and (rep.results["dualboot_trial_last_stock_app_seen"] == "yes") is (want == "stock-app-seen"), f"{want}: {rep.results['dualboot_trial_last']}")
+        rep = run("early", "id=4 who=flex stage=loaded up=9.1 kexec_loaded=1\nid=4 who=flex stage=starting up=9.2\n")
+        ok(rep.results["dualboot_trial_last"] == "no-sign-of-the-stock-kernel", "started, and the stock kernel never wrote a line")
+        rep = run("ns", "id=4 who=flex stage=starting up=9.2\nid=4 who=flex stage=not-started up=130.0 why=still-running\n", marker="last")
+        ok(rep.results["dualboot_trial_last"] == "not-started:still-running", "loaded and never started")
+        # ---- the trial variant: the script is called once with the controller's answer, and its files are checked
+        share = os.path.join(work, "share"); os.makedirs(share)
+        z, i = b"Z" * 1000, b"I" * 1000
+        open(os.path.join(share, "zImage"), "wb").write(z); open(os.path.join(share, "initrd"), "wb").write(i)
+        open(os.path.join(share, "pins"), "w").write(f"zimage_sha256={hashlib.sha256(z).hexdigest()}\ninitrd_sha256={hashlib.sha256(i).hexdigest()}\n")
+        fake = os.path.join(work, "trial.sh")
+        open(fake, "w").write('#!/bin/sh\necho "$#|$1|$2" >> "$CALLS"\nmkdir -p "$AZ01_DB_RUN"\nprintf "decision=normal\\nreason=not-1-and-3\\n" > "$AZ01_DB_RUN/this-start"\n')
+        os.chmod(fake, 0o755)
+        calls = os.path.join(work, "calls")
+        rep = run("inst", None, AZ01_DB_TRIAL=fake, CALLS=calls); res = rep.results
+        ok(open(calls).read() == "2|handover|\n", f"called once; no controller in this made-up MX5, so no answer to pass on: {open(calls).read()!r}")
+        ok(res["dualboot_trial_installed"] == "yes" and res["dualboot_trial_files"] == "ok" and res["dualboot_trial_this_start"] == "normal:not-1-and-3"
+           and rep.trial_words()[0] == "dual boot trial: installed, its 2.7 files are intact", f"installed, files intact, this start: {res.get('dualboot_trial_this_start')}")
+        open(os.path.join(share, "initrd"), "ab").write(b"x")
+        ok(run("bad", None, AZ01_DB_TRIAL=fake, CALLS=calls).results["dualboot_trial_files"] == "ramdisk-hash-wrong", "a damaged ramdisk is said")
+        os.remove(os.path.join(share, "zImage"))
+        ok(run("gone", None, AZ01_DB_TRIAL=fake, CALLS=calls).results["dualboot_trial_files"] == "missing", "a missing kernel is said")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -212,7 +212,10 @@ STOCK_EXT4_FEATURES = frozenset({
     "dir_index", "dir_nlink", "ext_attr", "extent", "extra_isize", "filetype", "flex_bg",
     "huge_file", "large_file", "metadata_csum", "resize_inode", "sparse_super"})
 
-MODES = ("diag", "live")
+MODES = ("diag", "live", "trial")
+# The modes that are the hardware test: "diag" is the test itself, "trial" is the same test plus
+# the dual boot trial (dualboot.py). Everything said about the test image holds for both.
+DIAG_MODES = ("diag", "trial")
 
 
 # ---------------------------------------------------------------- usb.img cap
@@ -783,7 +786,10 @@ def assert_stage1_scripts_stock(img: str, mode: str):
                     (f"/etc/systemd/system/{hybrid.BIND_SERVICE}", "unit")):
         if hybrid._exists(img, p):
             items.append((ipath.basename(p), hybrid._cat(img, p), kind))
-    if mode == "diag":
+    if mode == "trial":
+        from . import dualboot
+        items.append((dualboot.SCRIPT_ASSET, dualboot.trial_script(), "shell"))
+    if mode in DIAG_MODES:
         items.append((STAGE1_PROBE_ASSET, open(os.path.join(ASSETS, STAGE1_PROBE_ASSET)).read(), "shell"))
         items.append((STAGE1_PROBE_SERVICE, _STAGE1_PROBE_SERVICE_BODY, "unit"))
         # the injected backup gadget script + unit, read from the image
@@ -958,7 +964,7 @@ def assert_release_notes_notice(img: str, flex_version=None):
 
 def apply_stage1(img: str, data_mp: str, mode: str, flex_rootfs_sha: str,
                  report: dict | None = None, swap_logo: bool = False,
-                 logo_png: str | None = None) -> dict:
+                 logo_png: str | None = None, mx5: dict | None = None) -> dict:
     """Apply the shared Stage 1 pieces (cap, guard, overlay freshener, build-id) + the mode image
     (diagnostic or live) to the slimmed+neutralised+isolated+feature-stripped base IN PLACE. The
     caller runs e2fsck afterwards and then the asserts. Returns the report.
@@ -974,10 +980,15 @@ def apply_stage1(img: str, data_mp: str, mode: str, flex_rootfs_sha: str,
     write_build_id(img, build_id_for(mode, flex_rootfs_sha), report)
     install_overlay_freshener(img, data_mp, report)
     install_inside(img, data_mp, mode, report)
-    if mode == "diag":
+    if mode in DIAG_MODES:
         install_diagnostic(img, report)
     else:
         install_live(img, report)
+    if mode == "trial":
+        # the dual boot trial: HeadRush's MX5 2.7 kernel and system from the chosen MX5 updater
+        # (`mx5`: build._parse_mx5), the hand-over script, and no drum kit to make room
+        from . import dualboot
+        dualboot.install(img, mx5, report)
     # which Flex Prime this rootfs is decides ONE thing here: which release-notes file carries the
     # notice. Anything that is not the pinned 5.1 rootfs is handled as 5.2.0, as it always was.
     flex_version = flex_version_of(flex_rootfs_sha) or DEFAULT_FLEX_VERSION
@@ -1004,7 +1015,12 @@ def assert_stage1(img: str, mode: str, swap_logo: bool = False, logo_png: str | 
     if swap_logo:
         assert_logo_swapped(img, logo_png)
         assert_release_notes_notice(img, flex_version)
-    if mode == "diag":
+    from . import dualboot
+    if mode in DIAG_MODES:
         assert_diagnostic(img)
     else:
         assert_live(img)
+    if mode == "trial":
+        dualboot.assert_installed(img)
+    else:
+        dualboot.assert_absent(img)

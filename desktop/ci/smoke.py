@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--flex", required=True); ap.add_argument("--mx5", required=True)
     ap.add_argument("--engine"); ap.add_argument("--tools"); ap.add_argument("--manifest")
     ap.add_argument("--check-manifest")
+    ap.add_argument("--trial-manifest")      # also drive "Install the hardware test with the dual boot trial"
     ap.add_argument("--build-dir")
     a = ap.parse_args()
 
@@ -88,7 +89,32 @@ def main():
         wrong = check_pass(cmd, bdir, env, paths, a.check_manifest, a.tools)
         if wrong:
             print("\nSMOKE FAILED:\n  " + "\n  ".join(wrong)); return 1
+    if a.trial_manifest:
+        wrong = trial_pass(cmd, bdir, env, paths, a.trial_manifest, a.tools)
+        if wrong:
+            print("\nSMOKE FAILED:\n  " + "\n  ".join(wrong)); return 1
     return 0
+
+
+def trial_pass(cmd, bdir, env, paths, manifest, tools):
+    """"Install the hardware test with the dual boot trial" as the app runs it, up to the wait for
+    the MX5: the trial image is built from the same two updaters and gated, and must be the pinned
+    one. It asks nothing the hardware test does not ask."""
+    print("\n--- the trial image (Install the hardware test with the dual boot trial)")
+    t0 = time.time()
+    p, reached, problems, said = run_install(cmd, bdir, env, paths, "rebuild", t0, flow="diagnose-trial")
+    p.kill(); p.wait()
+    if not reached:
+        problems.append("trial: the engine never reached 'Waiting for your MX5'")
+    if not any("WITH THE DUAL BOOT TRIAL" in s for s in said):
+        problems.append("trial: the flow did not say that it is the dual boot trial")
+    img = os.path.join(bdir, "trial.img.rootfs.img")
+    if not os.path.isfile(img):
+        problems.append("trial: no trial image was produced")
+    if problems:
+        return problems
+    print(f"TRIAL IMAGE OK: built, gated and reached the MX5 wait in {time.time() - t0:.0f}s -> {img}")
+    return write_manifest(img, manifest, tools, mode="trial")
 
 
 def check_pass(cmd, bdir, env, paths, manifest, tools):
@@ -237,9 +263,10 @@ def write_manifest(img, out, tools, mode="live"):
         json.dump(dict(got, tree=tree), f, sort_keys=True, default=str)
     print(f"manifest: {entries} entries, tree sha256 {sha} -> {out}")
     print(f"          hardlinks sha256 {got['hardlinks_sha256']}, image {got['size']} bytes; the tree walk took {took:.0f}s")
-    pins = {"live": knowngood.KNOWN_GOOD["live"], "diag": knowngood.KNOWN_GOOD["diag"]}
+    pins = {"live": knowngood.KNOWN_GOOD["live"], "diag": knowngood.KNOWN_GOOD["diag"],
+            "trial": knowngood.KNOWN_GOOD["trial"]}
     pin = pins[mode]
-    what = "firmware" if mode == "live" else "check image"
+    what = {"live": "firmware", "diag": "check image", "trial": "trial image"}[mode]
     return [f"the built {what}'s {k} is {got[k]}, but hrpatch/knowngood.py pins {pin[k]}"
             for k in sorted(pin) if got[k] != pin[k]]
 

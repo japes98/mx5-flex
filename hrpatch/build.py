@@ -40,7 +40,8 @@ _KEEP_STOCK_OWNER_MODE = (MX5_BOARD_OVERLAY,)
 # cached base is invalidated (v7.0 review item 11).
 BASE_VERSION = "v7.3-base-2"      # -2: /boot/rk3288-az01b.dtbo is injected too
 
-STAGE1_KIND = {"diag": "stage1-diag-rootfs", "live": "stage1-live-rootfs"}
+STAGE1_KIND = {"diag": "stage1-diag-rootfs", "live": "stage1-live-rootfs",
+               "trial": "stage1-trial-rootfs"}     # trial: the hardware test with the dual boot trial
 _KIND_MODE = {v: k for k, v in STAGE1_KIND.items()}
 
 
@@ -159,13 +160,17 @@ def _parse_mx5(mx5_installer, work):
     dev = mfi.root_props.get("inmusic,devices")
     devices_hex = dev.hex() if dev else "0763301a"
     description = mfi.root_props.get("description", b"HG04 upgrade image").rstrip(b"\x00").decode()
-    mx5_rootfs_img = None
+    mx5_rootfs_img = mx5_rootfs_xz = None
     mrf = next((p for p in mfi.payloads if p.name == "rootfs"), None)
     if mrf is not None:
         mx5_rootfs_img = os.path.join(work, "mx5-rootfs.img")
         open(mx5_rootfs_img, "wb").write(mrf.decompress())
+        # the payload as it is in the updater: the dual boot trial carries exactly these bytes
+        mx5_rootfs_xz = os.path.join(work, "mx5-rootfs.xz")
+        open(mx5_rootfs_xz, "wb").write(mrf.xz_data)
     return {"compatible": compatible, "devices_hex": devices_hex, "description": description,
-            "mx5_rootfs_img": mx5_rootfs_img, "sha256": hashlib.sha256(data).hexdigest()}
+            "mx5_rootfs_img": mx5_rootfs_img, "mx5_rootfs_xz": mx5_rootfs_xz,
+            "sha256": hashlib.sha256(data).hexdigest()}
 
 
 # ------------------------------------------------------------------ shared base build (cacheable)
@@ -271,7 +276,7 @@ def _finish_mode(base_img, out_img, ctx, mode, *, make_update_img=True, timer=No
     report = dict(ctx.get("neutral", {}))
     with timer.step(f"apply Stage 1 ({mode})"):
         _stage1.apply_stage1(mode_img, data_mp, mode, ctx["flex_sha"], report,
-                             swap_logo=swap_logo, logo_png=logo_png)
+                             swap_logo=swap_logo, logo_png=logo_png, mx5=ctx.get("mx5"))
     with timer.step(f"e2fsck ({mode})"):
         rc = subprocess.run(["e2fsck", "-fy", mode_img], capture_output=True, text=True, env=hostos.c_env()).returncode
         if rc != 0:
@@ -327,7 +332,7 @@ def _stage1_caveats(mode, report, ctx):
         "DATA IS MOUNTED READ-WRITE and a /hybrid subfolder is created on it; a stock restore does "
         "NOT remove it (see docs).",
     ]
-    if mode == "diag":
+    if mode in _stage1.DIAG_MODES:
         common.insert(1,
             "DIAGNOSTIC image: the app is HELD; the read-only eMMC backup gadget exposes the "
             "extended probe (/dev/mali0, /dev/fb0, Mali gpuinfo, /proc/asound/seq/clients, the "
@@ -466,7 +471,7 @@ def assert_stage1_matches_reference(candidate_rootfs_img, flex_installer, mx5_in
     ref_rootfs = os.path.join(work, "ref-stage1.img")
     shutil.copyfile(base_img, ref_rootfs)
     _stage1.apply_stage1(ref_rootfs, ctx.get("data_mp", "/data"), mode, ctx["flex_sha"], {},
-                         swap_logo=swap_logo, logo_png=logo_png)
+                         swap_logo=swap_logo, logo_png=logo_png, mx5=ctx.get("mx5"))
     subprocess.run(["e2fsck", "-fy", ref_rootfs], capture_output=True, text=True, env=hostos.c_env())
     _stage1.assert_stage1(ref_rootfs, mode, swap_logo=swap_logo, logo_png=logo_png)
 

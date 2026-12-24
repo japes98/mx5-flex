@@ -176,6 +176,21 @@ if [ -n "$fs_dev" ]; then
         fi
     fi
 fi
+# ---- DUAL BOOT TRIAL (stage 1a). Only the TRIAL variant of this test carries the script below;
+# the normal hardware test does not, and then this is one failed file test and nothing more.
+# The script gets the controller's answer from above. It sends nothing to the controller. Only
+# when the answer is exactly "footswitches 1 and 3" and all its own checks pass does it hand the
+# MX5 over to HeadRush's MX5 2.7 kernel; this test then ends with the system's shutdown. In
+# every other case it returns at once and says why in $DB_RUN/this-start.
+DB_TRIAL="${AZ01_DB_TRIAL:-/usr/local/sbin/az01-dualboot-trial.sh}"
+DB_SHARE="${AZ01_DB_SHARE:-/usr/local/share/az01-dualboot}"
+DB_RUN="${AZ01_DB_RUN:-/run/az01-dualboot}"
+DB_STATE="${AZ01_DB_STATE:-/mnt/az01-data/hybrid/dualboot}"
+db_installed=no
+if [ -f "$DB_TRIAL" ] && [ -x "$DB_TRIAL" ]; then
+    db_installed=yes
+    "$DB_TRIAL" handover "$fs_reply_hex" >/dev/null 2>&1
+fi
 # the wait above comes out of the wait below, so the test takes no longer when a part is missing
 [ "$PROBE_WAIT_SLEEP" -gt 0 ] 2>/dev/null && PROBE_WAIT_TRIES=$((PROBE_WAIT_TRIES - fs_waited / PROBE_WAIT_SLEEP))
 [ "$PROBE_WAIT_TRIES" -ge 1 ] || PROBE_WAIT_TRIES=1
@@ -206,6 +221,45 @@ result dualboot_config_$(echo "$k" | tr 'A-Z' 'a-z')=${v:-not-set}"
         done
     fi
 fi
+
+# ---- DUAL BOOT TRIAL: what is installed, what this start did, and how the last hand-over went.
+# All read from files; the log is written by the hand-over script (who=flex), by the ramdisk
+# under the stock kernel (who=ramdisk) and by one watcher inside the stock system (who=stock).
+# Times of who=ramdisk and who=stock are seconds since the STOCK kernel started.
+db_files=not-installed; db_this=""; db_said=""
+db_mem=$(awk '/^MemTotal:/ { print $2; exit }' "$PROC/meminfo" 2>/dev/null | tr -cd '0-9')
+if [ "$db_installed" = yes ]; then
+    db_files=ok
+    for f in zImage initrd pins; do [ -f "$DB_SHARE/$f" ] || db_files=missing; done
+    if [ "$db_files" = ok ]; then
+        [ "$(sha256sum "$DB_SHARE/zImage" 2>/dev/null | awk '{ print $1; exit }')" = "$(sed -n 's/^zimage_sha256=//p' "$DB_SHARE/pins" | head -n 1)" ] || db_files=kernel-hash-wrong
+        [ "$(sha256sum "$DB_SHARE/initrd" 2>/dev/null | awk '{ print $1; exit }')" = "$(sed -n 's/^initrd_sha256=//p' "$DB_SHARE/pins" | head -n 1)" ] || db_files=ramdisk-hash-wrong
+    fi
+    db_this="$(sed -n 's/^decision=//p' "$DB_RUN/this-start" 2>/dev/null | head -n 1 | tr -cd 'a-z0-9-'):$(sed -n 's/^reason=//p' "$DB_RUN/this-start" 2>/dev/null | head -n 1 | tr -cd 'a-z0-9-')"
+    db_said=$(head -n 1 "$DB_RUN/kexec-said" 2>/dev/null | tr -cd 'A-Za-z0-9 ._:=/()-' | cut -c1-120)
+fi
+db_last=never; db_id=""; db_confirmed=""; db_lines=""
+db_t_flex=""; db_t_ramdisk=""; db_t_unpacked=""; db_t_ready=""; db_t_switch=""; db_t_app=""; db_t_app2=""
+db_f=""; [ -f "$DB_STATE/last" ] && db_f="$DB_STATE/last"; [ -f "$DB_STATE/attempt" ] && db_f="$DB_STATE/attempt"
+if [ -n "$db_f" ]; then
+    db_id=$(sed -n 's/^id=//p' "$db_f" | head -n 1 | tr -cd '0-9')
+    db_t_flex=$(sed -n 's/^flex_up=//p' "$db_f" | head -n 1 | tr -cd '0-9.')
+    db_lines=$(grep "^id=$db_id " "$DB_STATE/log" 2>/dev/null | tr -cd 'A-Za-z0-9 ._:=/\n-' | tail -n 20)
+    db_up() { printf '%s\n' "$db_lines" | sed -n "s/^id=$db_id who=$1 stage=$2 up=\([0-9.]*\).*/\1/p" | tail -n 1; }
+    db_t_ramdisk=$(db_up ramdisk ramdisk-started); db_t_unpacked=$(db_up ramdisk system-unpacked)
+    db_t_ready=$(db_up ramdisk system-ready); db_t_switch=$(db_up ramdisk switch-root)
+    db_t_app=$(db_up stock app-seen); db_t_app2=$(db_up stock app-still-running)
+    db_why=$(printf '%s\n' "$db_lines" | sed -n -e 's/.* stage=failed .*reason=\([a-z0-9-]*\).*/\1/p' -e 's/.* stage=not-started .*why=\([a-z0-9-]*\).*/\1/p' | tail -n 1)
+    db_confirmed=no
+    if [ -n "$db_t_app" ]; then db_last=stock-app-seen; db_confirmed=yes
+    elif printf '%s\n' "$db_lines" | grep -q " who=ramdisk stage=failed "; then db_last="ramdisk-stopped:$db_why"
+    elif [ -n "$db_t_switch" ]; then db_last=stock-started-app-not-seen
+    elif [ -n "$db_t_ramdisk" ]; then db_last=stopped-in-ramdisk
+    elif printf '%s\n' "$db_lines" | grep -q " who=flex stage=not-started "; then db_last="not-started:$db_why"
+    else db_last=no-sign-of-the-stock-kernel
+    fi
+fi
+
 dualboot_kexec=no; [ "$kx_loaded" != absent ] && dualboot_kexec=yes
 
 # ---- DUAL BOOT GROUNDWORK, question 3 of 3: how much room is left in the system slot? Read-only:
@@ -717,6 +771,22 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo "result dualboot_fs_no_reply_s=$( [ "$fs_why" = no-reply ] && echo "$FS_REPLY_S" )"
     echo "result dualboot_fs_bytes_received=$fs_bytes"
     echo "result dualboot_fs_raw=$fs_raw"
+    echo "result dualboot_trial_installed=$db_installed"
+    echo "result dualboot_trial_files=$db_files"
+    echo "result dualboot_trial_this_start=$db_this"
+    echo "result dualboot_trial_loader_said=$db_said"
+    echo "result dualboot_trial_mem_total_kb=$db_mem"
+    echo "result dualboot_trial_last=$db_last"
+    echo "result dualboot_trial_last_id=$db_id"
+    echo "result dualboot_trial_last_stock_app_seen=$db_confirmed"
+    echo "result dualboot_trial_last_flex_up_s=$db_t_flex"
+    echo "result dualboot_trial_last_ramdisk_up_s=$db_t_ramdisk"
+    echo "result dualboot_trial_last_unpacked_up_s=$db_t_unpacked"
+    echo "result dualboot_trial_last_ready_up_s=$db_t_ready"
+    echo "result dualboot_trial_last_switch_up_s=$db_t_switch"
+    echo "result dualboot_trial_last_app_seen_up_s=$db_t_app"
+    echo "result dualboot_trial_last_app_still_running_up_s=$db_t_app2"
+    printf '%s\n' "$db_lines" | sed -n -e '/./s/^/result dualboot_trial_log=/p'
     echo "result rootfs_slot_kb=$rootfs_slot_kb"
     echo "result rootfs_fs_kb=$rootfs_fs_kb"
     echo "result rootfs_used_kb=$rootfs_used_kb"
