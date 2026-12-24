@@ -22,7 +22,7 @@
 {"v": 1, "event": "say", "text": "Nothing on your MX5 changes until you type FLASH."}
 {"v": 1, "event": "say", "text": "You can go back to the original firmware any time."}
 {"v": 1, "event": "say", "text": ""}
-{"v": 1, "event": "say", "text": "Unofficial, and at your own risk. Tested on one MX5."}
+{"v": 1, "event": "say", "text": "Unofficial, and at your own risk. Tested on several MX5s."}
 {"v": 1, "event": "say", "text": ""}
 {"v": 1, "event": "say", "text": "Before you start", "spans": [[0, 16, "bold"]]}
 {"v": 1, "event": "say", "text": "  First, run HeadRush's own MX5 2.7 Firmware Updater on your MX5, even if you"}

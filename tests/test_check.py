@@ -880,7 +880,10 @@ def test_data_drive_line_and_the_free_space_warning():
     guard = open(os.path.join(ROOT, "hrpatch", "assets", "az01-hybrid-usb-guard.sh"), encoding="utf-8").read()
     probe = open(os.path.join(ROOT, "hrpatch", "assets", "az01-stage1-probe.sh"), encoding="utf-8").read()
     ok('FLOOR_MIB="${AZ01_FREE_FLOOR_MIB:-144}"' in guard and 'MIN_MIB="${AZ01_USB_MIN_MIB:-48}"' in guard and 'HEADROOM_MIB="${AZ01_USB_HEADROOM_MIB:-128}"' in guard
-       and 'CAP_MIB="${AZ01_USB_CAP_MIB:-256}"' in guard and "effective_mib=$((free_mib + release_mib))" in guard, "the guard counts as the summary does")
+       and 'CAP_MIB="${AZ01_USB_CAP_MIB:-256}"' in guard and "effective_mib=$((free_mib + release_mib + own_mib))" in guard, "the guard counts as the summary does")
+    ok('CREDIT_CAP_MIB="${AZ01_USB_CREDIT_CAP_MIB:-48}"' in guard and "SPACE_OWN_CAP_MIB=48 " in probe and S1.USB_CREDIT_CAP_MIB == 48
+       and "space_effective_mib=$((v + space_own_mib))" in probe and "space_effective_mib=$((v + space_own_mib + usb_img_kb / 1024))" in probe,
+       "what Flex's own files already take counts as free, up to 48 MiB: the same in the guard, in create_usb_img and in the hardware test")
     ok('SPACE_FLOOR_MIB="${AZ01_FREE_FLOOR_MIB:-144}"' in probe and "SPACE_MIN_MIB=48\n" in probe and "SPACE_HEADROOM_MIB=128\n" in probe and "SPACE_CAP_MIB=256\n" in probe,
        "and so does the hardware test")
     MB = 1024
@@ -997,6 +1000,16 @@ def test_probe_reports_the_space_for_flex_and_the_stock_usb_drive_file():
         r, disk = _run_probe(os.path.join(work, "noflag"), free_mib=130, stock_usb=STOCK, hybrid_usb=(256 * 1048576, False))
         res = D.Report(D.report_bytes(disk)).results
         ok(res["space_verdict"] == "blocked" and res["space_effective_mib"] == "130" and res["usb_flag"] == "no", "an image without its flag: its real space counts, not its size as a file")
+        # ---- what Flex's own files under system/ already take counts as free, as in the guard: 136 free + 8 of journal = 144
+        own = {"mnt/az01-data/hybrid/system/var/overlay/log/journal/a.journal": os.urandom(4 * 1048576), "mnt/az01-data/hybrid/system/prev-journal/b.journal": os.urandom(4 * 1048576)}
+        r, disk = _run_probe(os.path.join(work, "own"), free_mib=136, stock_usb=STOCK, hybrid_usb=(None, False), files=own)
+        rep = D.Report(D.report_bytes(disk)); res = rep.results
+        ok((res["space_verdict"], res["space_free_mib"], res["space_own_mib"], res["space_effective_mib"], res["space_usb_mib"]) == ("ok", "136", "8", "144", "48")
+           and "counted as free up to 48 MiB: 8 MiB" in rep.text and rep.space()[:1] == ("ok",),
+           f"136 MiB free and 8 MiB of Flex's own journals: 144, allowed: {[res.get(k) for k in ('space_verdict', 'space_free_mib', 'space_own_mib', 'space_effective_mib')]}")
+        r, disk = _run_probe(os.path.join(work, "own2"), free_mib=135, stock_usb=STOCK, hybrid_usb=(None, False), files=own)
+        res = D.Report(D.report_bytes(disk)).results
+        ok((res["space_verdict"], res["space_effective_mib"]) == ("blocked", "143"), "one less: blocked at 143")
         # ---- the stock usb.img: size as a file against what it occupies; the root reserve; never touched
         w = os.path.join(work, "n280")
         rep = D.Report(D.report_bytes(open(os.path.join(w, "out", "probe.img"), "rb").read())); res = rep.results; t = rep.text
@@ -2460,10 +2473,10 @@ def test_live_and_check_images_carry_the_stock_board_overlay_byte_for_byte():
 # --------------------------------------------------------------------------- Flex Prime 5.1 (accepted, unsupported)
 PINS_5_2_0 = {
     "live": {"size": 469762048, "entries": 7957,
-             "tree_sha256": "a0b80bafb738f75c6715cb355761c750f73b7c159565d9c6b52a5bea1c0d0bc4",
+             "tree_sha256": "f07c3326239815d0c4327687b230fc200fa1800ab6091cc158631f2c6b0f5960",
              "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d"},
     "diag": {"size": 469762048, "entries": 7960,
-             "tree_sha256": "3859095f638fa4fe04984963244dda3e95892498b30bddb3d33eaa4f82535bf0",
+             "tree_sha256": "6ce2e59aad3a8967aed7ecfb885763284ff008ed3bed1d9f2192384d4929bdd6",
              "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d"},
 }
 
@@ -3024,6 +3037,16 @@ def test_inside_state_in_the_report_in_words():
     ok(got == ["Flex drive inside the MX5's drive: there, but Flex Prime would NOT use it: a piece of the Flex drive file also belongs to another file (shared)",
                "Flex Prime's last start used its drive Alongside"], f"refused: {got}")
     ok(lines(flex_img="yes", map="yes", mib="9" * 40, pieces="x") == ["Flex drive inside the MX5's drive: ? MB, usable"], "nonsense numbers are not shown")
+    # the saved map (the start-up speed-up): what the hardware test found, and what the last start did
+    base = dict(flex_img="yes", map="yes", reason="ok", scan_ms=30700, mib=512, pieces=23412)
+    ok(lines(**base, cache="valid", cache_ms=1180, last_mode="inside", last_total_ms=1900, last_scan_ms=1200, last_cache="hit") ==
+       ["Flex drive inside the MX5's drive: 512 MB, usable, in 23412 pieces; reading its map took 30.7 s",
+        "Its saved map is current: the next Flex Prime start checks it in about 1.2 s instead of reading everything",
+        "Flex Prime's last start used its drive Inside; building the map took 1.9 s, of which reading the drive's file table 1.2 s (from the saved map)"], "saved map valid")
+    ok(lines(**base, cache="stale", cache_ms=900)[1] == "Its saved map is out of date (the MX5's drive changed since): the next Flex Prime start reads everything once more", "stale")
+    ok(lines(**base, cache="WRONG", cache_ms=900)[1] == "PROBLEM: the saved map differs from a fresh read of an unchanged drive. Please share this report.", "the case that must never happen is loud")
+    ok(len(lines(**base, cache="none", cache_ms=0)) == 1 and len(lines(**base)) == 1 and len(lines(**base, cache="valid", cache_ms="x")) == 1, "none, an older test system, or nonsense: no line")
+    ok("(from the saved map)" not in lines(**base, last_mode="inside", last_total_ms=58000, last_scan_ms=30700, last_cache="miss")[1], "a full read is not called a saved one")
 
 
 class _FakeVols:
@@ -3204,6 +3227,121 @@ def test_inside_sizes_are_limited_by_the_real_free_space_when_the_mx5_drive_is_o
         shutil.rmtree(work, ignore_errors=True)
 
 
+
+def test_inside_saved_map_is_used_only_while_every_byte_it_was_read_from_is_unchanged():
+    """The start-up speed-up. After a start in which every check held, the FAT reader's result is
+    saved with a SHA-256 over everything it had read (sector 0, the boot sector, the first FAT,
+    every folder sector) and over the script itself. The next start hashes the same bytes again,
+    which takes about a second on an MX5 instead of about thirty, and uses the saved lines only
+    when the hash is the same: then the reader would have printed exactly those lines. Any change
+    to a dirty bit, a FAT, the boot sector or a folder runs the whole reader again. Flex's own
+    writes (the data of FLEX.IMG) change none of those bytes."""
+    code = open(INSIDE_SH, encoding="utf-8").read()
+    ok('1536, "u4")' in code and "if (fat0 != 268435200 + bs[21]) stop(\"fat-unreadable\")" in code, "the FAT is read as whole entries, and entry 0 proves the byte order")
+    ok(code.count("examine save") == 1 and code[code.index("do_check() {"):].count("examine;") == 1 and "cache_save" not in code[code.index("do_check() {"):],
+       "only a start uses and saves the map; the hardware test reads everything and saves nothing")
+    if not sys.platform.startswith("linux"):
+        print(SHELL_SKIP)
+        return
+    import hashlib
+    work = tempfile.mkdtemp(prefix="hrtest-saved-")
+    try:
+        img = os.path.join(work, "stage", "Evil", "usb.img"); os.makedirs(os.path.dirname(img))
+        v, chain = _inside_fat()
+        v.write(img)
+        evil = os.path.join(work, "data", "Evil"); os.makedirs(evil)
+        saved = os.path.join(evil, "az01-inside.map")
+        env = dict(os.environ, LC_ALL="C", AZ01_STAGE_MP=os.path.join(work, "stage"), AZ01_STOCK_IMG=img, AZ01_DATA_MP=os.path.join(work, "data"),
+                   AZ01_INSIDE_RUN=os.path.join(work, "run"), AZ01_INSIDE_MAP="hrtest-never", AZ01_INSIDE_DIO="/nonexistent", AZ01_SCREEN="/nonexistent", AZ01_INSIDE_TELL_S="0",
+                   AZ01_INSIDE_LOOP_MAP=os.path.join(work, "no-loop7"), AZ01_INSIDE_LOOP_RO=os.path.join(work, "no-loop6"), AZ01_INSIDE_LOOP_FMT=os.path.join(work, "no-loop1"))
+        def start(**over):
+            r = subprocess.run(["sh", INSIDE_SH, "start"], capture_output=True, text=True, env=dict(env, **over), stdin=subprocess.DEVNULL, timeout=300)
+            m = re.search(r"NOT in use \(([a-z0-9-]+)\).*Reading the FAT took (\d+) ms \(saved map: ([a-z]+)\)", r.stdout)
+            assert r.returncode == 0 and m, r.stdout + r.stderr
+            return m.group(1), m.group(3)
+        def poke(offset, data):
+            with open(img, "r+b") as f:
+                f.seek(offset); old = f.read(len(data)); f.seek(offset); f.write(data)
+            return old
+        scan = subprocess.run(["sh", INSIDE_SH, "scan", img], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=300).stdout
+        ok(scan.rstrip().endswith("status=ok"), "the drive passes every check")
+        # no loop devices here (not root): the map itself cannot be built ("dm"), which is after everything this test is about
+        ok(start(AZ01_INSIDE_CACHE="no") == ("dm", "off") and not os.path.exists(saved), "turned off: nothing is saved")
+        ok(start() == ("dm", "miss") and os.path.isfile(saved), "first start: the whole reader runs and its result is saved")
+        text = open(saved).read().split("\n")
+        n = int(text[2].split("=")[1])
+        ok(text[0].startswith("key=") and len(text[0]) == 68 and text[1] == "sum=" + hashlib.sha256("\n".join(text[2:]).encode()).hexdigest() and n >= 3
+           and all(re.fullmatch(r"dir \d+ \d+", l) for l in text[3:3 + n]) and "\n".join(text[3 + n:]) == scan,
+           f"the saved file: a key, its own checksum, the folder sectors that were read ({n}), and the reader's lines exactly")
+        ok("PRIVATE" not in open(saved).read() and "FLEX" not in open(saved).read().replace("FLEX/flex.img", ""), "numbers only: no file or folder name")
+        ok(start() == ("dm", "hit") and start() == ("dm", "hit"), "nothing changed: the saved map is used")
+        state = open(os.path.join(evil, "az01-inside.state")).read()
+        ok("cache=hit" in state, "the state file says so, for the hardware test")
+        # Flex writing into its own drive changes none of the bytes the reader reads
+        data0 = (v.data512 + (chain[0] - 2) * v.spc) * 512
+        poke(data0, b"FLEX WROTE HERE" * 100)
+        ok(start() == ("dm", "hit"), "Flex's own data changed: still the saved map")
+        boot = v.start * 512; fat1 = (v.start + v.rsvd) * 512; fat2 = fat1 + v.fatsz * 512
+        # 1. the dirty bit
+        old = poke(boot + 65, b"\x01")
+        ok(start() == ("dirty-boot", "miss"), "the dirty bit in the boot sector: the saved map is not used, and the drive is refused")
+        poke(boot + 65, old)
+        ok(start() == ("dm", "hit"), "clean again, byte for byte as before: used again")
+        # 2. the clean-shutdown bit in FAT entry 1 (both FATs)
+        olds = [poke(f + 4, (0x07FFFFFF).to_bytes(4, "little")) for f in (fat1, fat2)]
+        ok(start() == ("dirty-fat", "miss"), "the clean-shutdown bit in the FAT: refused")
+        [poke(f + 4, o) for f, o in zip((fat1, fat2), olds)]
+        # 3. another file's chain grows (what the original firmware does when it writes a file): same map, but read again
+        free = v.cluster_at_mib(590)
+        [poke(f + free * 4, (0x0FFFFFFF).to_bytes(4, "little")) for f in (fat1, fat2)]
+        ok(start() == ("dm", "miss") and start() == ("dm", "hit"), "a FAT entry elsewhere changed: the whole reader runs once, saves, and the next start uses it")
+        # 4. the second FAT alone differs
+        old = poke(fat2 + free * 4, b"\x00\x00\x00\x00")
+        ok(start() == ("fats-differ", "miss"), "the two FATs differ: refused, saved map or not")
+        poke(fat2 + free * 4, old)
+        ok(start() == ("dm", "hit"), "FATs the same again: used again")
+        # 5. a folder changes: an entry in a SUBFOLDER (a file size), which is in no FAT
+        sub = (v.data512 + (7 - 2) * v.spc) * 512
+        old = poke(sub + 2 * 32 + 28, (4096).to_bytes(4, "little"))
+        ok(start() == ("dm", "miss"), "one byte in a subfolder changed: the whole reader runs")
+        ok(start() == ("dm", "hit"), "and its new result is saved")
+        # 6. a file in the top folder now STARTS inside FLEX.IMG (a cross-link only a folder shows): refused
+        root = (v.data512 + (v.root - 2) * v.spc) * 512
+        ent = root + 2 * 32                                  # the first file in the top folder
+        old = poke(ent + 26, (chain[5] & 0xFFFF).to_bytes(2, "little")); old_hi = poke(ent + 20, (chain[5] >> 16).to_bytes(2, "little"))
+        ok(start() == ("shared", "miss"), "another file now starts inside FLEX.IMG: caught, because folders are part of the hash")
+        poke(ent + 26, old); poke(ent + 20, old_hi)
+        ok(start() == ("dm", "hit"), "undone: used again")
+        # 7. the saved file itself is damaged, cut short, or from another version of the script
+        body = open(saved).read()
+        open(saved, "w").write(body.replace("map 0 ", "map 8 ", 1))
+        ok(start() == ("dm", "miss") and open(saved).read() == body, "a changed line in the saved file: its checksum fails, it is not used, and it is written again")
+        open(saved, "w").write(body[:len(body) // 2])
+        ok(start() == ("dm", "miss"), "half a file: not used")
+        other = os.path.join(work, "inside-other.sh"); open(other, "w").write(code + "\n# another version\n")
+        r = subprocess.run(["sh", other, "start"], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=300)
+        ok("saved map: miss" in r.stdout, "a different script does not trust a map saved by another one")
+        ok(start() == ("dm", "miss") and start() == ("dm", "hit"), "and back")
+        # 8. the image's size
+        with open(img, "r+b") as f:
+            f.truncate(os.path.getsize(img) + 512)
+        ok(start()[1] == "miss", "the image file's size changed: read again")
+        # the hardware test: reads everything, says whether the saved map is valid and the same as what it just read, writes nothing
+        before = open(saved, "rb").read(); start()
+        before = open(saved, "rb").read()
+        r = subprocess.run(["sh", INSIDE_SH, "check"], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=300)
+        kv = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+        ok(kv.get("cache") == "valid" and kv.get("cache_ms", "").isdigit() and kv.get("last_cache") == "hit" and open(saved, "rb").read() == before
+           and len(r.stdout.splitlines()) <= 20 and all(re.fullmatch(r"[a-z_]+=[A-Za-z0-9-]+", l) for l in r.stdout.splitlines()),
+           f"check: cache=valid, its time, the last start's use; nothing written; at most 20 plain lines: {r.stdout}")
+        poke(boot + 65, b"\x01")
+        r = subprocess.run(["sh", INSIDE_SH, "check"], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=300)
+        ok("reason=dirty-boot" in r.stdout and "cache=none" in r.stdout, "check on a refused drive: the saved map is not looked at")
+        ok(not [n for n in os.listdir(os.path.join(work, "run")) if n not in ("state",)], f"no scratch files stay behind: {os.listdir(os.path.join(work, 'run'))}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def test_a_failed_format_or_a_dangling_link_always_ends_with_the_alongside_drive_back():
     """If the map is built but the inner drive cannot be made usable, or the map is gone while
     Flex's fixed path still points at it, the Alongside image, its flag and its notes come back
@@ -3252,7 +3390,7 @@ def test_a_failed_format_or_a_dangling_link_always_ends_with_the_alongside_drive
         w, evil, env = scene("start-half", None)
         r = subprocess.run(["sh", INSIDE_SH, "start"], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=60)
         ok(r.returncode == 0 and back(evil), f"start after a half-done switch: Alongside is back: {sorted(os.listdir(evil))} {r.stderr[-200:]}")
-        ok(re.search(r"NOT in use \(no-stock-image\).*Reading the FAT took \d+ ms, all of it \d+ ms\.", r.stdout) and re.search(r"memory before the app starts \(kB\): MemTotal:\d+", r.stdout)
+        ok(re.search(r"NOT in use \(no-stock-image\).*Reading the FAT took \d+ ms \(saved map: off\), all of it \d+ ms\.", r.stdout) and re.search(r"memory before the app starts \(kB\): MemTotal:\d+", r.stdout)
            and re.search(r"data partition before the app starts \(kB\): total:\d+ used:\d+ free:\d+", r.stdout), f"the start's lines hold the scan time, memory and the data partition's free space: {r.stdout}")
         # nothing set aside and a real Alongside image: a hook call changes nothing
         w, evil, env = scene("plain", None)
@@ -3393,33 +3531,110 @@ def test_storage_system_commands_per_platform():
     ok(IN._call.__defaults__ == (120,) and "c_env()" in open(os.path.join(ROOT, "hrpatch", "inside.py"), encoding="utf-8").read(), "system tools run with untranslated output")
 
 
-def test_revert_offers_to_delete_the_flex_folder_or_keep_it():
+
+def test_a_small_alongside_drive_is_said_at_install_time_in_one_short_line():
+    """A tester's 48 MB Alongside drive could not save a rig until the demo song and models were
+    deleted: Flex Prime's first start fills 26.5 MiB of it, exFAT takes 3. The minimum stays at
+    48 MB (a small drive is still better than an MX5 that does not start), but the storage step
+    says so when the hardware test has shown that Alongside would be small: in the reason for
+    recommending Inside, and in one line when Alongside is chosen anyway. Nothing when the size
+    is unknown or 80 MB and more."""
+    from hrpatch import inside as IN
+    ok(IN.ALONGSIDE_MIN_MIB < IN.ALONGSIDE_SMALL_MIB == 80 < IN.ALONGSIDE_ENOUGH_MIB, "tight below 80 MB: about 50 MB free on a new drive from there")
+    work = tempfile.mkdtemp(prefix="hrtest-small-")
+    saved_min = (IN.MIN_MIB, IN.SIZES_MIB)
+    try:
+        IN.MIN_MIB, IN.SIZES_MIB = 1, (2, 4, 96)          # 96 MB is suggested; the test writes the 4 MB one
+        tight = "tight: if saving a rig fails, delete the demo song or models."
+        def run(name, answers, hint, usage=(2600, 2188)):
+            d = _mx5_drive(os.path.join(work, name, "drive"))
+            out, said, _lines, _v = _run_storage(answers, d, usage=usage, hint=hint)
+            return out, "\n".join(str(x) for x in said)
+        out, text = run("a", ["continue", "no", "alongside", "synced"], 48)
+        ok(out["mode"] == "alongside" and "Recommended: Inside (Alongside's 48 MB is too small to save rigs reliably)" in text and f"  A 48 MB drive is {tight}" in text,
+           "48 MB known, Alongside chosen anyway: the reason for Inside, and one line about the tight drive")
+        ok(all(len(l) <= 86 for l in text.split("\n") if "48 MB" in l), "both lines fit the window")
+        out, text = run("b", ["continue", "no", "inside", "4", "synced"], 48)
+        ok(out["mode"] == "inside" and "too small to save rigs reliably" in text and tight not in text, "Inside chosen: the reason only")
+        out, text = run("c", ["continue", "no", "alongside", "synced"], 79)
+        ok(f"A 79 MB drive is {tight}" in text, "79 MB: still said")
+        for name, hint in (("d", 80), ("e", 152), ("f", None)):
+            out, text = run(name, ["continue", "no", "alongside", "synced"], hint)
+            ok(tight not in text and "too small" not in text, f"{hint} MB: nothing more is said")
+        out, text = run("h", ["skip", "skip"], 48)
+        ok(out["mode"] == "alongside" and f"A 48 MB drive is {tight}" in text, "the storage step skipped: the one line all the same")
+        out, text = run("i", ["skip", "skip"], 200)
+        ok(tight not in text, "skipped with a roomy Alongside: nothing")
+        out, text = run("g", ["continue", "no", "alongside", "synced"], 48, usage=(2600, 150))
+        ok("Recommended: Alongside (Inside would not give more)" in text and f"A 48 MB drive is {tight}" in text, "no room Inside either: Alongside, with the one line")
+    finally:
+        IN.MIN_MIB, IN.SIZES_MIB = saved_min
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_revert_asks_about_the_flex_drive_only_when_it_knows_of_one():
+    """After a Revert the app says nothing about a FLEX folder unless it knows of a Flex drive
+    inside the MX5's drive: from the install's storage step or from a hardware test's report.
+    Then it states it (size, ready for the next install) and offers Keep it / Delete it now."""
     from hrpatch import inside as IN
     work = tempfile.mkdtemp(prefix="hrtest-del-")
     try:
-        def run(answers, with_flex=True, extra=None):
-            drive = _mx5_drive(os.path.join(work, str(len(os.listdir(work)))))
+        def run(answers, with_flex=True, extra=None, known=512):
+            base = os.path.join(work, str(len(os.listdir(work)))); bdir = os.path.join(base, "build"); os.makedirs(bdir)
+            drive = _mx5_drive(os.path.join(base, "drive"))
             if with_flex:
                 os.makedirs(os.path.join(drive, "FLEX")); open(os.path.join(drive, "FLEX", "FLEX.IMG"), "wb").write(b"\0" * IN.MIB)
                 if extra: open(os.path.join(drive, "FLEX", extra), "wb").write(b"mine")
+            if known:
+                IN.note_inside(bdir, known)
             mine = {k: v for k, v in _tree(drive).items() if not k.startswith("FLEX/")}
             ui = A.UI(); ui.in_tty = ui.out_tty = ui.color = False
             said = []; ui.say = lambda m="": said.append(m)
             ui._raw_input = lambda prompt, it=iter(answers): (said.append(prompt), next(it))[1]
             vols = _FakeVols(drive)
-            res = IN.offer_delete(ui, vols=vols, sleep=lambda s: None, now=lambda: 0.0)
+            res = IN.offer_delete(ui, build_dir=bdir, vols=vols, sleep=lambda s: None, now=lambda: 0.0)
             ok({k: v for k, v in _tree(drive).items() if not k.startswith("FLEX/")} == mine, "the MX5's own files are never touched")
-            return res, drive, "\n".join(said), vols
-        res, drive, text, vols = run(["leave"])
-        ok(res == "none" and vols.calls == [] and os.path.isdir(os.path.join(drive, "FLEX")), "leave: nothing is looked at")
-        res, drive, text, vols = run(["look", "keep", "synced"])
-        ok(res == "kept" and os.path.isfile(os.path.join(drive, "FLEX", "FLEX.IMG")) and vols.calls == ["eject"] and "The FLEX folder takes 1 MB." in text, "keep")
-        res, drive, text, vols = run(["look", "delete", "synced"])
-        ok(res == "deleted" and not os.path.exists(os.path.join(drive, "FLEX")) and vols.calls == ["eject"] and "deleting erases the Flex files in it" in text, "delete: the folder is gone, then eject and Sync")
-        res, drive, text, vols = run(["look", "delete", "synced"], extra="PRIVATE note.txt")
+            return res, drive, "\n".join(said), vols, bdir
+        res, drive, text, vols, bdir = run([], known=None)
+        ok(res == "none" and text == "" and vols.calls == [], f"nothing known: nothing is said or asked, although a folder is there: {text!r}")
+        res, drive, text, vols, bdir = run(["keep"])
+        ok(res == "kept" and vols.calls == [] and os.path.isdir(os.path.join(drive, "FLEX")) and IN.known_inside(bdir) == 512
+           and "Flex Prime's 512 MB drive is still inside the MX5's drive, ready for your next install." in text and "Look for" not in text and "look" not in text,
+           f"known: stated, and Keep it changes and looks at nothing: {text}")
+        res, drive, text, vols, bdir = run(["delete", "synced"])
+        ok(res == "deleted" and not os.path.exists(os.path.join(drive, "FLEX")) and vols.calls == ["eject"] and "start the MX5 and open USB Transfer" in text
+           and IN.known_inside(bdir) is None, "Delete it now: USB Transfer, the folder is gone, eject and Sync, and it is forgotten")
+        res, drive, text, vols, bdir = run(["delete", "synced"], extra="PRIVATE note.txt")
         ok(res == "kept" and os.path.isfile(os.path.join(drive, "FLEX", "PRIVATE note.txt")) and "could not be deleted" in text, "a FLEX folder holding anything else is not removed")
-        res, drive, text, vols = run(["look", "synced"], with_flex=False)
-        ok(res == "none" and "There is no FLEX folder" in text, "no FLEX folder: said")
+        res, drive, text, vols, bdir = run(["delete", "synced"], with_flex=False)
+        ok(res == "none" and "There is no FLEX folder" in text and IN.known_inside(bdir) is None, "known but gone: said, and forgotten")
+        # where the knowledge comes from: a hardware test's report ...
+        bdir = os.path.join(work, "b2"); os.makedirs(bdir)
+        space = "result space_verdict=ok\nresult space_effective_mib=300\nresult space_usb_mib=172\n"
+        IN.write_hint(bdir, D.Report(_report(extra=space + "result inside_flex_img=yes\nresult inside_map=yes\nresult inside_mib=512\n")))
+        ok(IN.known_inside(bdir) == 512, "a hardware test that found a 512 MB Flex drive: known")
+        IN.write_hint(bdir, D.Report(_report(extra=space + "result inside_flex_img=no-folder\nresult inside_map=no\n")))
+        ok(IN.known_inside(bdir) is None, "a hardware test that found none: forgotten (JP's case: no question after the Revert)")
+        IN.note_inside(bdir, 256); IN.write_hint(bdir, D.Report(_report(extra=space + "result inside_flex_img=unknown\n")))
+        ok(IN.known_inside(bdir) == 256, "a hardware test that could not look changes nothing")
+        # ... and the install's storage step
+        saved_min = IN.MIN_MIB, IN.SIZES_MIB
+        IN.MIN_MIB, IN.SIZES_MIB = 1, (2, 4)                 # small sizes, so the test writes megabytes, not gigabytes
+        try:
+            d3 = _mx5_drive(os.path.join(work, "s1", "drive")); b3 = os.path.join(os.path.dirname(d3), "build")
+            _run_storage(["continue", "no", "inside", "4", "synced"], d3, usage=(2600, 2188))
+            ok(IN.known_inside(b3) == 4, f"the storage step made a Flex drive Inside: known, with its size: {IN.known_inside(b3)}")
+            _run_storage(["continue", "no", "alongside", "switch", "synced"], d3, usage=(2600, 2184))
+            ok(IN.known_inside(b3) == 4, "switched to Alongside: the drive is set aside, still inside, still known")
+            d4 = _mx5_drive(os.path.join(work, "s2", "drive")); b4 = os.path.join(os.path.dirname(d4), "build"); os.makedirs(b4)
+            IN.note_inside(b4, 64)
+            _run_storage(["continue", "no", "alongside", "synced"], d4, usage=(2600, 2188))
+            ok(IN.known_inside(b4) is None, "the storage step saw the drive without any: an old note is forgotten")
+        finally:
+            IN.MIN_MIB, IN.SIZES_MIB = saved_min
+        src = open(os.path.join(ROOT, "hrpatch", "app.py"), encoding="utf-8").read()
+        ok("IN.offer_delete(ui, build_dir=_build_dir(args))" in src and "If Flex Prime's drive was Inside" not in src + open(os.path.join(ROOT, "hrpatch", "inside.py"), encoding="utf-8").read(),
+           "the Revert passes its build folder, and the old paragraph is gone")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

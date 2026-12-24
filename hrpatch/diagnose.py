@@ -945,6 +945,13 @@ class Report:
             if ms is not None:
                 words += f"; reading its map took {ms / 1000:.1f} s"
             lines = [words]
+            cache, cms = r.get("inside_cache"), num("inside_cache_ms")
+            if cache == "valid" and cms is not None:
+                lines.append(f"Its saved map is current: the next Flex Prime start checks it in about {cms / 1000:.1f} s instead of reading everything")
+            elif cache == "stale":
+                lines.append("Its saved map is out of date (the MX5's drive changed since): the next Flex Prime start reads everything once more")
+            elif cache == "WRONG":
+                lines.append("PROBLEM: the saved map differs from a fresh read of an unchanged drive. Please share this report.")
         else:
             why = r.get("inside_reason") or ""
             lines = ["Flex drive inside the MX5's drive: there, but Flex Prime would NOT use it: "
@@ -960,6 +967,8 @@ class Report:
                 words += f"; building the map took {ms / 1000:.1f} s"
             if scan:
                 words += ("; " if last != "inside" or ms is None else ", of which ") + f"reading the drive's file table {scan / 1000:.1f} s"
+                if r.get("inside_last_cache") == "hit":
+                    words += " (from the saved map)"
             lines.append(words)
         return lines
 

@@ -2447,25 +2447,29 @@ def test_usb_image_size_and_guard_verdict_by_free_space():
     open(os.path.join(bindir, "df"), "w").write(
         '#!/bin/sh\necho "Filesystem 1048576-blocks Used Available Capacity Mounted on"\n'
         'echo "/dev/mmcblk0p8 3093 2700 $FAKE_FREE_MIB 95% /data"\n')
-    open(os.path.join(bindir, "du"), "w").write('#!/bin/sh\necho "$FAKE_IMG_KIB\t/data/Evil/usb.img"\n')
+    open(os.path.join(bindir, "du"), "w").write('#!/bin/sh\ncase "$*" in\n*usb.img*) echo "$FAKE_IMG_KIB\t/data/Evil/usb.img" ;;\n'
+                                                '*) echo "${FAKE_OWN_KIB:-0}\t/data/system" ;;\nesac\n')
     for t in ("df", "du"):
         os.chmod(os.path.join(bindir, t), 0o755)
     fbsys, fbdev = os.path.join(work, "fb0"), os.path.join(work, "fb0.raw")
     os.makedirs(fbsys)
 
-    def run_guard(free, img_kib=0, **env):
-        e = dict(os.environ, PATH=bindir + os.pathsep + os.environ["PATH"], FAKE_FREE_MIB=str(free), FAKE_IMG_KIB=str(img_kib),
-                 AZ01_DATA_MP=data, AZ01_FREE_FLOOR_MIB=str(stage1.FREE_FLOOR_MIB), AZ01_FB_SYS=fbsys, AZ01_FB_DEV=fbdev)
+    def guard_env(free, img_kib=0, own_kib=0, **env):
+        e = dict(os.environ, PATH=bindir + os.pathsep + os.environ["PATH"], FAKE_FREE_MIB=str(free), FAKE_IMG_KIB=str(img_kib), FAKE_OWN_KIB=str(own_kib),
+                 AZ01_DATA_MP=data, AZ01_FREE_FLOOR_MIB=str(stage1.FREE_FLOOR_MIB), AZ01_FB_SYS=fbsys, AZ01_FB_DEV=fbdev, AZ01_USB_GUARD=guard, LC_ALL="C")
         e.update(env)
-        return subprocess.run(["sh", guard], env=e, capture_output=True, text=True, timeout=60)
+        return e
+    def run_guard(free, img_kib=0, own_kib=0, **env):
+        return subprocess.run(["sh", guard], env=guard_env(free, img_kib, own_kib, **env), capture_output=True, text=True, timeout=60)
 
     # the create_usb_img lines exactly as the build inserts them, after the stock line, in a file
     # that is SOURCED as runevil sources create_usb_img
     snippet = os.path.join(work, "create_usb_img")
     open(snippet, "w").write("img_mb_size=$(expr $total_free - 500) # space for evil.db and /var + /etc overlays\n"
                              + "\n".join(stage1._CAP_LINES) + '\necho "CREATE=$img_mb_size"\n')
-    def create_size(free):
-        r = subprocess.run(["sh", "-c", f'total_free={free}; . "{snippet}"; echo "RUNEVIL-GOES-ON"'], capture_output=True, text=True, timeout=30)
+    def create_size(free, own_kib=0):
+        r = subprocess.run(["sh", "-c", f'total_free={free}; . "{snippet}"; echo "RUNEVIL-GOES-ON"'], capture_output=True, text=True, timeout=30,
+                           env=guard_env(free, own_kib=own_kib))
         assert "RUNEVIL-GOES-ON" in r.stdout, f"create_usb_img must return to runevil, never end it: {r.stdout!r} {r.stderr!r}"
         m = re.search(r"CREATE=(-?\d+)", r.stdout)
         return int(m.group(1)) if m else None
@@ -2490,8 +2494,53 @@ def test_usb_image_size_and_guard_verdict_by_free_space():
     assert create_size(176) == 48 and create_size(177) == 49 and create_size(383) == 255 and create_size(384) == 256
     for free in (143, 128, 100, 0, -5):
         assert create_size(free) is None, f"{free} MiB: no image may be made"
-    r = subprocess.run(["sh", "-c", f'total_free=; . "{snippet}"; echo "RUNEVIL-GOES-ON"'], capture_output=True, text=True)
+    r = subprocess.run(["sh", "-c", f'total_free=; . "{snippet}"; echo "RUNEVIL-GOES-ON"'], capture_output=True, text=True, env=guard_env(0, own_kib=200 * 1024))
     assert "CREATE=" not in r.stdout and "RUNEVIL-GOES-ON" in r.stdout, "free space unreadable: no image, and runevil goes on"
+    # on a machine without the guard (its path as on the MX5): the lines still work, with nothing added
+    r = subprocess.run(["sh", "-c", f'total_free=150; . "{snippet}"; echo "RUNEVIL-GOES-ON"'], capture_output=True, text=True, env=dict(guard_env(150, own_kib=99999), AZ01_USB_GUARD="/nonexistent/guard"))
+    assert "CREATE=48" in r.stdout and "RUNEVIL-GOES-ON" in r.stdout, r.stdout + r.stderr
+
+    # ---- what Flex's own files already take counts as free: a refused start leaves the number as it was.
+    # Every start writes under system/ before the guard runs (a new 4 MiB journal file after each start
+    # that ended by pulling the plug). The tester's MX5: 148 MiB before Flex wrote anything.
+    def credit(own_kib, **env):
+        r = subprocess.run(["sh", guard, "credit"], env=guard_env(0, own_kib=own_kib, **env), capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0 and r.stderr == "", r.stderr
+        return r.stdout
+    assert credit(0) == "0\n" and credit(4096) == "4\n" and credit(48 * 1024) == "48\n" and credit(300 * 1024) == "48\n" and credit("") == "0\n" and credit("x") == "0\n", \
+        "the credit: whole MiB, at most 48, and always a number"
+    assert stage1.USB_CREDIT_CAP_MIB == 48 == 2 * stage1.JOURNAL_MAX_MIB + 16 and stage1.FREE_FLOOR_MIB - stage1.USB_MIN_MIB - stage1.USB_CREDIT_CAP_MIB >= 48, \
+        "the credit covers both journals at their caps, and at the floor at least 48 MiB are still really free after the smallest drive is made"
+    assert f'CREDIT_CAP_MIB="${{AZ01_USB_CREDIT_CAP_MIB:-{stage1.USB_CREDIT_CAP_MIB}}}"' in open(guard).read()
+    r = run_guard(140, own_kib=8 * 1024)
+    assert r.returncode == 0 and "allowed: 148 MiB effective free" in r.stdout and create_size(140, own_kib=8 * 1024) == 48, \
+        f"148 MiB of which Flex's first seconds took 8: allowed, as it would have been before them: {r.stdout} {r.stderr}"
+    seen = set()
+    for n in range(0, 11):                                   # start after start refused, each one 4 MiB of journal more
+        own = 4 + 4 * n
+        r = run_guard(143 - own, own_kib=own * 1024)
+        seen.add((r.returncode, re.search(r"only (\d+) MiB effective free", r.stderr).group(1), create_size(143 - own, own_kib=own * 1024)))
+    assert seen == {(1, "143", None)}, f"eleven refused starts (journald itself stops at its 16 MiB cap): the same number and verdict every time: {seen}"
+    assert f"(139 free + 0 released by the old image + 4 that Flex's own files already take)" in run_guard(139, own_kib=4096).stderr
+    # the guard and create_usb_img always agree, with any mix of free space and own files
+    for free in (0, 60, 95, 96, 100, 120, 139, 140, 143, 144, 150, 200, 400):
+        for own in (0, 3, 4, 8, 44, 47, 48, 49, 96, 500):
+            allowed, made = run_guard(free, own_kib=own * 1024).returncode == 0, create_size(free, own_kib=own * 1024)
+            eff = free + min(own, 48)
+            assert allowed is (made is not None) is (eff >= 144), f"{free} free, {own} own: guard {allowed}, create {made}"
+            if made:
+                assert made == min(256, max(48, eff - 128)) and free - made >= 48, f"{free} free, {own} own: {made} MiB, and at least 48 MiB really free afterwards"
+    # with real files and the real du: a journal file of 4 MiB more under system/ and 4 MiB less free, three times over
+    real = os.path.join(work, "real"); os.makedirs(os.path.join(real, "Evil")); jdir = os.path.join(real, "system", "var", "overlay", "log", "journal"); os.makedirs(jdir)
+    rbin = os.path.join(work, "rbin"); os.makedirs(rbin); shutil.copy(os.path.join(bindir, "df"), rbin)
+    numbers = []
+    for n in range(1, 4):
+        open(os.path.join(jdir, f"system@{n}.journal"), "wb").write(os.urandom(4 * 1048576))
+        e = guard_env(148 - 4 * n, AZ01_DATA_MP=real, PATH=rbin + os.pathsep + os.environ["PATH"])
+        r = subprocess.run(["sh", guard], env=e, capture_output=True, text=True, timeout=60)
+        numbers.append((r.returncode, re.search(r"(\d+) MiB effective free", r.stdout + r.stderr).group(1)))
+    assert numbers == [(0, "148")] * 3, f"real files: {numbers}"
+    shutil.rmtree(real)
 
     # ---- a hybrid usb.img WITH its flag: reused, no check, whatever is free
     open(img, "wb").write(b"x"); open(flag, "w").write("exfat\n")
@@ -2508,7 +2557,7 @@ def test_usb_image_size_and_guard_verdict_by_free_space():
         if eff >= 144:
             assert f"allowed: {eff} MiB effective free" in r.stdout and f"usb.img ({min(256, max(48, eff - 128))} MiB)" in r.stdout, r.stdout
         else:
-            assert f"only {eff} MiB effective free on {data} ({free} free + {old} released by the old image)" in r.stderr, r.stderr
+            assert f"only {eff} MiB effective free on {data} ({free} free + {old} released by the old image + 0 that Flex's own files already take)" in r.stderr, r.stderr
     r = run_guard(30, img_kib=100 * 1024)
     assert r.returncode == 1 and "only 130 MiB effective free" in r.stderr, r.stderr
     os.remove(img)
@@ -2529,7 +2578,7 @@ def test_usb_image_size_and_guard_verdict_by_free_space():
     assert ">= 144 MiB (the 48 MiB smallest" in body and "max(48 MiB, non-root free - 128 MiB)" in body and "64 MiB" not in body and "192" not in body, "the guard's own description has the numbers it uses"
     font = dict(re.findall(r'f\["(.)"\]="([01]{35})"', body))
     assert len(font) == 39, f"A-Z, 0-9, '.', ',' and space: {len(font)} glyphs"
-    def decode(raw, vw, vh, bpp, stride, w, h):
+    def decode(raw, vw, vh, bpp, stride, w, h, n, cols=30):
         B = bpp // 8
         assert len(raw) == vh * stride, f"the whole framebuffer is written, no more: {len(raw)} != {vh * stride}"
         assert set(raw) <= {0, 255}, "only black and white bytes"
@@ -2541,12 +2590,12 @@ def test_usb_image_size_and_guard_verdict_by_free_space():
         ys = [y for y in range(vh) if any(raw[y * stride:y * stride + vw * B])]
         xs = [x for x in range(vw) if any(lit(x, y) for y in ys)]
         assert ys and ys[-1] < h and xs[-1] < w, "the text is inside the visible screen"
-        k = min(w // (16 * 6 + 4), h // (10 * 9 + 4))
-        x0, y0 = (w - 16 * 6 * k) // 2, (h - 10 * 9 * k) // 2
+        k = min(w // (cols * 6 + 4), h // (n * 9 + 4))
+        x0, y0 = (w - cols * 6 * k) // 2, (h - n * 9 * k) // 2
         lines = []
-        for i in range(10):
+        for i in range(n):
             t = ""
-            for c in range(16):
+            for c in range(cols):
                 bits = "".join("1" if lit(x0 + (c * 6 + b) * k + k // 2, y0 + (i * 9 + r) * k + k // 2) else "0" for r in range(7) for b in range(5))
                 got = [ch for ch, g in font.items() if g == bits]
                 assert got, f"line {i} column {c}: not a letter of the font: {bits}"
@@ -2557,13 +2606,27 @@ def test_usb_image_size_and_guard_verdict_by_free_space():
         for name, val in (("virtual_size", f"{vw},{vh}"), ("bits_per_pixel", str(bpp)), ("stride", str(stride)), ("modes", mode)):
             open(os.path.join(fbsys, name), "w").write(val + "\n")
         open(fbdev, "wb").close()
-        r = run_guard(130)
-        assert r.returncode == 1, r.stderr
         w, h = (int(x) for x in re.findall(r"\d+", mode)[:2]) if mode else (vw, vh)
-        lines, k = decode(open(fbdev, "rb").read(), vw, vh, bpp, stride, w, h)
-        assert lines == ["NOT ENOUGH FREE", "INTERNAL STORAGE", "FOR FLEX PRIME.", "", "130 MB FREE,", "NEEDS 144 MB.", "",
-                         "RUN THE HARDWARE", "TEST, OR GO BACK", "TO FIRMWARE 2.7."], lines
-        assert k >= 2, f"letters at least twice their 5x7 size: {k}"
+        top = ["NOT ENOUGH FREE INTERNAL", "STORAGE FOR FLEX PRIME.", "130 MB FREE, NEEDS 144 MB.", "", "DELETING FILES IN USB TRANSFER", "DOES NOT FREE THIS SPACE.", ""]
+        hint = ["CHOOSE INSIDE WHEN YOU INSTALL", "TO GIVE FLEX PRIME MORE ROOM.", ""]
+        end = ["RUN THE HARDWARE TEST, OR GO", "BACK TO FIRMWARE 2.7."]
+        # the way to more room is named only when the MX5's own drive is there without a Flex drive in it
+        state = os.path.join(data, "Evil", "az01-inside.state")
+        for reason, want_hint in ((None, False), ("no-folder", True), ("no-file", True), ("no-stock-image", False), ("dirty-boot", False), ("ok", False)):
+            if reason is None:
+                if os.path.exists(state): os.remove(state)
+            else:
+                open(state, "w").write(f"mode=alongside\nreason={reason}\nscan_ms=10\n")
+            r = run_guard(130)
+            assert r.returncode == 1, r.stderr
+            want_lines = top + (hint if want_hint else []) + end
+            lines, k = decode(open(fbdev, "rb").read(), vw, vh, bpp, stride, w, h, len(want_lines))
+            assert lines == want_lines, (reason, lines)
+            assert k >= 2 and max(len(l) for l in lines) <= 30 and len(lines) <= 12, f"letters at least twice their 5x7 size, also on the smallest panel: {k}"
+        os.remove(state)
+        r = run_guard("")
+        lines, k = decode(open(fbdev, "rb").read(), vw, vh, bpp, stride, w, h, 6, cols=29)
+        assert r.returncode == 1 and lines == top[:2] + ["FREE SPACE COULD NOT BE READ.", ""] + end and k >= 2, lines
     # allowed: nothing is drawn; a framebuffer that makes no sense: nothing is drawn, the verdict stands
     open(fbdev, "wb").close()
     assert run_guard(400).returncode == 0 and os.path.getsize(fbdev) == 0, "an allowed start draws nothing"
@@ -2577,7 +2640,8 @@ def test_usb_image_size_and_guard_verdict_by_free_space():
     r = run_guard(130, AZ01_FB_DEV=os.path.join(work, "no-such-fb"))
     assert r.returncode == 1 and "refusing" in r.stderr and not os.path.exists(os.path.join(work, "no-such-fb")), "no screen: still refused, nothing created"
     print("OK usb_image_size_and_guard_verdict_by_free_space: 100 and 128 blocked; 150 -> 48, 200 -> 72, 280 -> 152, 400/756/2000 -> 256 MiB; "
-          "an image with its flag is reused, one without gives its space back; the blocked message is drawn and reads back")
+          "an image with its flag is reused, one without gives its space back; what Flex's own files take counts as free (a refused start "
+          "leaves the number as it was); the blocked message is drawn and reads back")
 
 
 def _mk_stage1_flex_tree(work, name="flex1"):
@@ -2716,8 +2780,10 @@ def test_stage1_builder():
         # usb cap sits right after the stock anchor, no backup gadget in a diag? (it IS present)
         body = hybrid._cat(dimg, stage1.CREATE_USB_IMG).splitlines()
         ai = next(i for i, l in enumerate(body) if "expr $total_free - 500" in l)
-        assert [l.strip() for l in body[ai + 1:ai + 5]] == list(stage1._CAP_LINES), body[ai:ai + 5]
-        assert "expr $total_free - 128" in body[ai + 2] and "img_mb_size=256" in body[ai + 3] and "-lt 48" in body[ai + 4] and "-ge 144" in body[ai + 1] and "return 0" in body[ai + 1]
+        n_cap = len(stage1._CAP_LINES)
+        assert n_cap == 5 and [l.strip() for l in body[ai + 1:ai + 1 + n_cap]] == list(stage1._CAP_LINES), body[ai:ai + 1 + n_cap]
+        assert "expr $total_free - 128" in body[ai + 3] and "img_mb_size=256" in body[ai + 4] and "-lt 48" in body[ai + 5] and "-ge 144" in body[ai + 2] and "return 0" in body[ai + 2]
+        assert "az01-hybrid-usb-guard.sh}\" credit" in body[ai + 1] and "total_free=$(expr $total_free + $az01_own)" in body[ai + 1], "the guard's own sum, before the floor is looked at"
         # idempotent cap
         stage1.cap_usb_img(dimg, {})
         assert hybrid._cat(dimg, stage1.CREATE_USB_IMG).count("hybrid cap") == 1

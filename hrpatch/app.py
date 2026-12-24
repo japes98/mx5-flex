@@ -52,7 +52,7 @@ going back to the original firmware always works.
 Nothing on your MX5 changes until you type FLASH.
 You can go back to the original firmware any time.
 
-Unofficial, and at your own risk. Tested on one MX5."""
+Unofficial, and at your own risk. Tested on several MX5s."""
 
 RESTORE_INTRO = """This puts the original MX5 2.7 firmware back on your MX5.
 It takes about 5 minutes.
@@ -86,7 +86,7 @@ going back to the original firmware always works.
 Nothing on your MX5 changes until you type FLASH.
 You can go back to the original firmware any time.
 
-Unofficial, and at your own risk. Tested on one MX5."""
+Unofficial, and at your own risk. Tested on several MX5s."""
 
 APP_RESTORE_INTRO = """This puts the original MX5 2.7 firmware back on your MX5.
 It takes about 5 minutes.
@@ -1268,7 +1268,7 @@ def restore(args):
                     "  To install Flex Prime again, choose Upgrade."))
         from . import inside as IN
         try:
-            IN.offer_delete(ui)
+            IN.offer_delete(ui, build_dir=_build_dir(args))
         except (IN.InsideError, OSError):
             ui.say("  The MX5's drive could not be read, so nothing on it was changed.")
         except AppAbort:

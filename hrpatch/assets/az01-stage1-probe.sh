@@ -601,8 +601,9 @@ SPACE_FLOOR_MIB="${AZ01_FREE_FLOOR_MIB:-144}"
 SPACE_MIN_MIB=48
 SPACE_HEADROOM_MIB=128
 SPACE_CAP_MIB=256
+SPACE_OWN_CAP_MIB=48                # as the guard: what Flex's own files under system/ already take counts as free, up to this
 stock_usb_img=no; stock_usb_img_bytes=0; stock_usb_img_kb=0; usb_img_bytes=0
-data_reserved_kb=unknown; space_free_mib=unknown; space_effective_mib=unknown; space_verdict=unknown; space_usb_mib=0
+data_reserved_kb=unknown; space_free_mib=unknown; space_effective_mib=unknown; space_verdict=unknown; space_usb_mib=0; space_own_mib=0
 if [ "$data_staged" = yes ]; then
     if [ -e "$DATA_STAGE/Evil/usb.img" ]; then
         stock_usb_img=yes
@@ -620,8 +621,11 @@ if [ "$data_staged" = yes ]; then
     v=$(df -m -P "$DATA_STAGE" 2>/dev/null | awk '/\// { print $4 }' | head -n 1 | tr -cd '0-9')
     if [ -n "$v" ]; then
         space_free_mib="$v"
-        space_effective_mib="$v"
-        [ "$usb_img" = yes ] && [ "$usb_flag" != yes ] && space_effective_mib=$((v + usb_img_kb / 1024))
+        own=$(du -k -s "$DATA_STAGE/$DATA_NS/system" 2>/dev/null | awk '{ print $1 }' | head -n 1 | tr -cd '0-9')
+        [ -n "$own" ] && space_own_mib=$((own / 1024))
+        [ "$space_own_mib" -gt "$SPACE_OWN_CAP_MIB" ] && space_own_mib="$SPACE_OWN_CAP_MIB"
+        space_effective_mib=$((v + space_own_mib))
+        [ "$usb_img" = yes ] && [ "$usb_flag" != yes ] && space_effective_mib=$((v + space_own_mib + usb_img_kb / 1024))
         if [ "$usb_img" = yes ] && [ "$usb_flag" = yes ]; then
             space_verdict=reuse
             space_usb_mib=$((usb_img_bytes / 1048576))
@@ -678,6 +682,7 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo "result data_reserved_kb=$data_reserved_kb"
     echo "result space_free_mib=$space_free_mib"
     echo "result space_effective_mib=$space_effective_mib"
+    echo "result space_own_mib=$space_own_mib"
     echo "result space_floor_mib=$SPACE_FLOOR_MIB"
     echo "result space_verdict=$space_verdict"
     echo "result space_usb_mib=$space_usb_mib"
@@ -740,7 +745,7 @@ failed_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null | grep -c .
     echo "space on the data partition (1K blocks): total $data_total_kb, used $data_used_kb, free $data_free_kb"
     echo "Flex's USB transfer image in the hybrid folder: usb.img $usb_img (size as a file $usb_img_bytes bytes, $usb_img_kb KiB on disk), new_usb_flag $usb_flag"
     echo "the STOCK firmware's usb.img ($DATA_STAGE/Evil/usb.img; never touched): $stock_usb_img (size as a file $stock_usb_img_bytes bytes, $stock_usb_img_kb KiB really on disk)"
-    echo "free for a non-root user (df -m, as the guard reads it): $space_free_mib MiB; kept for root only: $data_reserved_kb KiB"
+    echo "free for a non-root user (df -m, as the guard reads it): $space_free_mib MiB; kept for root only: $data_reserved_kb KiB; Flex's own files under system/ (journals, overlays), counted as free up to $SPACE_OWN_CAP_MIB MiB: $space_own_mib MiB"
     echo "first start of Flex Prime (the guard's sum; floor $SPACE_FLOOR_MIB MiB = $SPACE_MIN_MIB smallest USB drive + 96 for Flex itself; drive = free - $SPACE_HEADROOM_MIB, at least $SPACE_MIN_MIB, at most $SPACE_CAP_MIB): $space_words"
     systemctl status az01-hybrid-data.service --no-pager 2>&1 | head -n 20
     echo "--- az01-hybrid-data.service journal ---"
@@ -1042,6 +1047,7 @@ INSIDE_SCRIPT="${AZ01_INSIDE_SCRIPT:-/usr/local/sbin/az01-hybrid-inside.sh}"
     echo "inside_flex_img: yes, no (a folder FLEX without the file), no-folder, unknown (the drive failed a check before its folders were read)."
     echo "inside_map: yes = every check held and a READ-ONLY map of the file was built on a read-only loop and removed again; no = not built, and inside_reason says why (ok when built)."
     echo "inside_scan_ms / inside_map_ms: how long reading the FAT and the folders took, and how long making and removing the map took. inside_mib, inside_pieces: the file's size and in how many unbroken runs it lies."
+    echo "inside_cache: the map saved by the last good Flex Prime start. valid = every byte it was read from is unchanged AND it is line for line what this test's full read found; stale = something changed since (the next start reads everything again and saves a new one); none = no saved map; WRONG = unchanged bytes but different lines, which must never happen: please share this report. inside_cache_ms: how long that check took, which is what a Flex Prime start now spends instead of inside_scan_ms. inside_last_cache: hit when the last start used the saved map, miss when it read everything, off."
     echo "inside_dio: 1 when the kernel took direct I/O for the loop under the map, 0 when not, unknown when no map was built."
     echo "inside_verified: yes when this exact map already passed the whole-file comparison in a Flex Prime start (that comparison reads the file twice and is not run in this test)."
     echo "inside_last_mode / inside_last_reason / inside_last_total_ms / inside_last_scan_ms: what the last Flex Prime start used (inside, alongside, none = no such start yet), why, and how long its map step took."

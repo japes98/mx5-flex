@@ -28,6 +28,19 @@
 #     from the map that was last verified (AZ01_INSIDE_VERIFY=always does it at every start).
 #     The map is a function of exactly those, so an unchanged map needs no second proof.
 #
+# THE SAVED MAP. Reading the FAT with awk takes about 30 s on an MX5 for a drive with 664000
+# clusters. The result is a function of exactly the bytes the reader read: sector 0, the boot
+# sector, the first FAT, and every folder cluster on its way. So after a start in which everything
+# held, the result is saved next to a SHA-256 over those bytes (and over this script and the
+# image's size). At the next start the same bytes are read again, as dd inputs, and hashed, which
+# takes about a second; when the hash is the same, the reader would do exactly the same reads and
+# print exactly the same lines, so the saved lines are used. Nothing is relaxed by this: any change
+# to a dirty bit, to either FAT (they are still compared with each other at every start), to the
+# boot sector or to any folder makes the hash differ, and then the whole reader runs as before
+# and the map is saved again. Flex's own writes go to flex.img's data only and change none of those
+# bytes; the original firmware's writes and its fsck change them. The saved file carries its own
+# checksum; a damaged or missing one is simply not used. AZ01_INSIDE_CACHE=no turns it off.
+#
 #   start        at every start, before the app (az01-hybrid-inside.service). Never fails.
 #   stop         at shutdown: unmount Flex's drive, remove the map and its loop
 #   create-hook  called by create_usb_img. Flex's own factory reset deletes "usb.img" and makes a
@@ -51,6 +64,8 @@ USB_MNT="$EVIL/usb_mnt"
 STATE="$EVIL/az01-inside.state"            # what the last start did (the hardware test reads it)
 SETASIDE="$EVIL/az01-inside.setaside"      # exists while the Alongside drive's files are set aside (see use_inside)
 VERIFIED="$EVIL/az01-inside.verified"      # the fingerprint of the map that passed the whole-file comparison
+CACHE="$EVIL/az01-inside.map"              # the reader's last good result and the hash of what it had read (see THE SAVED MAP)
+USE_CACHE="${AZ01_INSIDE_CACHE:-yes}"
 RUN="${AZ01_INSIDE_RUN:-/run/az01-inside}"
 MAP="${AZ01_INSIDE_MAP:-az01-flex}"
 MAPDEV="/dev/mapper/$MAP"
@@ -78,11 +93,11 @@ now_ms() { awk '{ printf "%.0f", $1 * 1000 }' /proc/uptime 2>/dev/null || echo 0
 # "map <first sector of the piece in the file> <sectors> <first sector in the image>" lines, then
 # status=ok. On the first thing that does not hold: status=<why>, and no map.
 inside_scan() {
-    AZ01_FATIMG="$1" LC_ALL=C awk -v imgbytes="$2" -v minbytes="$MIN_BYTES" '
+    AZ01_FATIMG="$1" AZ01_DIRS="${3:-}" LC_ALL=C awk -v imgbytes="$2" -v minbytes="$MIN_BYTES" '
     function fl(x) { return x - (x % 1) }
     function ceil(x) { return (x % 1) ? fl(x) + 1 : x }
-    function rd(sec, cnt, per) {
-        return "dd if=\"$AZ01_FATIMG\" bs=512 skip=" sprintf("%.0f", sec) " count=" sprintf("%.0f", cnt) " 2>/dev/null | od -A n -v -t u1 -w" per
+    function rd(sec, cnt, per, type) {
+        return "dd if=\"$AZ01_FATIMG\" bs=512 skip=" sprintf("%.0f", sec) " count=" sprintf("%.0f", cnt) " 2>/dev/null | od -A n -v -t " (type ? type : "u1") " -w" per
     }
     function sector(sec, b,    cmd, n, i, k, a, line) {
         cmd = rd(sec, 1, 16); n = 0
@@ -98,7 +113,7 @@ inside_scan() {
     function stop(why) { out("status", why); done_all = 1; exit }
     function is83(f, want,    i, w) { split(want, w, " "); for (i = 1; i <= 11; i++) if (f[i] != w[i]) return 0; return 1 }
     BEGIN {
-        eoc = 268435448
+        eoc = 268435448; dirsf = ENVIRON["AZ01_DIRS"]
         if (sector(0, s0) < 512) stop("unreadable")
         if (s0[510] != 85 || s0[511] != 170) stop("no-fat32")
         start = le32(s0, 454); ptype = s0[450]
@@ -116,20 +131,25 @@ inside_scan() {
         data512 = start + firstdata; clus = spc * 512
         num("vol_start", start); num("fat_start", start + rsvd); num("fat_sectors", fatsz); num("cluster_bytes", clus); num("clusters", nclus)
         if (bs[65] % 2 == 1) stop("dirty-boot")
-        # ---- the first FAT, whole
-        cmd = rd(start + rsvd, ceil(want * 4 / 512), 1536); c = 0; fat1 = -1
+        # ---- the first FAT, whole. od puts each entry together itself (-t u4: four bytes, in the
+        # byte order of the machine, which is little-endian on the MX5 as in the FAT); entry 0 must
+        # then read as the first entry of a FAT does, or nothing here is believed.
+        cmd = rd(start + rsvd, ceil(want * 4 / 512), 1536, "u4")
+        c = 0; fat0 = -1; fat1 = -1
         while (c < want && (cmd | getline line) > 0) {
             k = split(line, a, " ")
-            if (line !~ /[1-9]/) { c += fl(k / 4); continue }                        # a line of free entries only
-            for (o = 1; o + 3 <= k && c < want; o += 4) {
-                x = a[o] + 256 * a[o + 1] + 65536 * a[o + 2] + 16777216 * (a[o + 3] % 16)
-                if (c == 1) fat1 = x
-                if (c >= 2 && x != 0) nxt[c] = x
+            if (line !~ /[1-9]/) { c += k; continue }                                # a line of free entries only
+            for (o = 1; o <= k && c < want; o++) {
+                x = a[o] % 268435456                                                 # the top four bits are not part of the entry
+                if (c >= 2) { if (x != 0) nxt[c] = x }
+                else if (c == 0) fat0 = x
+                else fat1 = x
                 c++
             }
         }
         close(cmd)
         if (c < want || fat1 < 0) stop("fat-unreadable")
+        if (fat0 != 268435200 + bs[21]) stop("fat-unreadable")                       # 0x0FFFFF00 + the media byte
         if (fl(fat1 / 134217728) % 2 == 0) stop("dirty-fat")
         if (fl(fat1 / 67108864) % 2 == 0) stop("fat-error")
         # ---- every folder: where each file and folder starts, and the two fixed names
@@ -180,6 +200,7 @@ inside_scan() {
                 }
                 close(cmd)
                 if (got * 32 != rl[r] * 512) stop("unreadable")
+                if (dirsf != "") printf "dir %.0f %.0f\n", rs[r], rl[r] > dirsf        # what was read, for the saved map
             }
         }
         num("folders", ndirs - 1); num("entries", nent)
@@ -221,7 +242,8 @@ inside_scan() {
     END { if (!done_all) print "status=unreadable" }' 2>/dev/null < /dev/null
 }
 
-kv() { sed -n -e "s/^$1=//p" "$RUN/scan" 2>/dev/null | head -n 1; }
+# The reader's key=value lines, without its (many) map lines, are kept apart in $RUN/kv.
+kv() { sed -n -e "s/^$1=//p" "$RUN/kv" 2>/dev/null | head -n 1; }
 
 # ---- words for the screen and the log, for each reason
 why_words() {
@@ -297,23 +319,94 @@ map_create() {      # $1 = ro | rw. The table comes from the scan in $RUN/scan.
     return 0
 }
 
-# ---- everything that must hold before a map exists. Sets REASON, FINGER, T_SCAN_MS.
+# ---- the saved map (see THE SAVED MAP at the top)
+fat_hashes() {      # $1 = first sector of the first FAT, $2 = its sectors. Sets h1, h2.
+    h1=$(dd if="$STOCK_IMG" bs=512 skip="$1" count="$2" 2>/dev/null | sha256sum | cut -c1-64)
+    h2=$(dd if="$STOCK_IMG" bs=512 skip=$(($1 + $2)) count="$2" 2>/dev/null | sha256sum | cut -c1-64)
+}
+# One hash over everything the reader read: sector 0, the boot sector, the first FAT (as h1) and
+# the folder sectors listed in $1 ("dir <first sector> <sectors>" lines, nothing else), with this
+# script and the image's size. $2 = the sector of the boot sector. The bytes are collected first
+# and counted, so a read that came up short can never look like a match. Prints the hash, or nothing.
+inputs_key() {
+    kin="$RUN/key.in"
+    want_bytes=$(awk '{ if ($1 != "dir" || NF != 3 || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/) bad = 1; n += $3 }
+                      END { if (bad || NR < 1) print 0; else printf "%.0f", (n + 2) * 512 }' "$1" 2>/dev/null)
+    [ -n "$want_bytes" ] && [ "$want_bytes" != 0 ] && [ ${#h1} = 64 ] || return 0
+    {
+        dd if="$STOCK_IMG" bs=512 count=1 2>/dev/null
+        dd if="$STOCK_IMG" bs=512 skip="$2" count=1 2>/dev/null
+        while read -r w ks kn; do
+            dd if="$STOCK_IMG" bs=512 skip="$ks" count="$kn" 2>/dev/null
+        done < "$1"
+    } > "$kin" 2>/dev/null
+    if [ "$(wc -c < "$kin" 2>/dev/null | tr -cd '0-9')" = "$want_bytes" ]; then
+        { echo "az01-inside-map 1 $bytes $MIN_BYTES $h1"; sha256sum < "$0" | cut -c1-64; cat "$kin"; } | sha256sum | cut -c1-64
+    fi
+    rm -f "$kin"
+}
+# The saved file: line 1 key=<the hash above>, line 2 sum=<sha256 of all that follows>, line 3
+# dirs=<N>, then the N "dir" lines, then the reader's lines exactly as it printed them.
+cache_load() {      # the saved result into $RUN/scan, if every byte it was read from is unchanged. Reads only.
+    [ "$USE_CACHE" != no ] && [ -s "$CACHE" ] || return 1
+    ch=$(head -n 3 "$CACHE" 2>/dev/null)
+    ck=$(echo "$ch" | sed -n -e '1s/^key=//p' | tr -cd '0-9a-f'); cs=$(echo "$ch" | sed -n -e '2s/^sum=//p' | tr -cd '0-9a-f')
+    cnd=$(echo "$ch" | sed -n -e '3s/^dirs=//p' | tr -cd '0-9')
+    [ ${#ck} = 64 ] && [ ${#cs} = 64 ] && [ -n "$cnd" ] && [ "$cnd" -ge 1 ] && [ "$cnd" -le 200000 ] || return 1
+    [ "$(tail -n +3 "$CACHE" 2>/dev/null | sha256sum | cut -c1-64)" = "$cs" ] || return 1
+    head -n $((3 + cnd)) "$CACHE" | tail -n "$cnd" > "$RUN/map.dirs" 2>/dev/null
+    tail -n +$((4 + cnd)) "$CACHE" > "$RUN/scan" 2>/dev/null
+    grep -v '^map ' "$RUN/scan" > "$RUN/kv" 2>/dev/null
+    cv=$(kv vol_start); cf=$(kv fat_start); cn=$(kv fat_sectors)
+    ok=no
+    case "x$cv$cf$cn" in
+        *[!0-9x]*) ;;
+        *) if [ -n "$cv" ] && [ -n "$cf" ] && [ -n "$cn" ] && [ "$(kv status)" = ok ]; then
+               fat_hashes "$cf" "$cn"
+               [ ${#h1} = 64 ] && [ "$h1" = "$h2" ] && [ "$(inputs_key "$RUN/map.dirs" "$cv")" = "$ck" ] && ok=yes
+           fi ;;
+    esac
+    rm -f "$RUN/map.dirs"
+    [ "$ok" = yes ] && return 0
+    rm -f "$RUN/scan" "$RUN/kv"
+    return 1
+}
+cache_save() {      # after a full read in which everything held. Never a reason to refuse.
+    [ "$USE_CACHE" != no ] && [ -s "$RUN/dirs" ] || return 0
+    ck=$(inputs_key "$RUN/dirs" "$(kv vol_start)")
+    if [ ${#ck} = 64 ]; then
+        { echo "dirs=$(wc -l < "$RUN/dirs" | tr -cd '0-9')"; cat "$RUN/dirs" "$RUN/scan"; } > "$RUN/map.body" 2>/dev/null \
+            && { echo "key=$ck"; echo "sum=$(sha256sum < "$RUN/map.body" | cut -c1-64)"; cat "$RUN/map.body"; } > "$CACHE.new" 2>/dev/null \
+            && mv -f "$CACHE.new" "$CACHE" 2>/dev/null
+    fi
+    rm -f "$RUN/map.body" "$CACHE.new" 2>/dev/null
+    return 0
+}
+
+# ---- everything that must hold before a map exists. Sets REASON, FINGER, T_SCAN_MS, CACHE_USE.
+# $1 = save: use the saved map and keep the result for the next start (only a start does; the
+# hardware test always reads everything and writes nothing).
 examine() {
-    REASON=ok; FINGER=""
+    REASON=ok; FINGER=""; CACHE_USE=off
     mkdir -p "$RUN" || { REASON=busy; return 1; }
-    rm -f "$RUN/scan" "$RUN/table"
+    rm -f "$RUN/scan" "$RUN/kv" "$RUN/table" "$RUN/dirs"
     [ -f "$STOCK_IMG" ] || { REASON=no-stock-image; return 1; }
     bytes=$(ls -l "$STOCK_IMG" 2>/dev/null | awk '{ print $5 }' | head -n 1 | tr -cd '0-9')
     [ -n "$bytes" ] || { REASON=unreadable; return 1; }
     t=$(now_ms)
-    inside_scan "$STOCK_IMG" "$bytes" > "$RUN/scan"
-    REASON=$(kv status); [ -n "$REASON" ] || REASON=unreadable
-    T_SCAN_MS=$(( $(now_ms) - t ))
-    [ "$REASON" = ok ] || return 1
-    fs=$(kv fat_start); fn=$(kv fat_sectors)
-    h1=$(dd if="$STOCK_IMG" bs=512 skip="$fs" count="$fn" 2>/dev/null | sha256sum | cut -c1-64)
-    h2=$(dd if="$STOCK_IMG" bs=512 skip=$((fs + fn)) count="$fn" 2>/dev/null | sha256sum | cut -c1-64)
-    [ ${#h1} = 64 ] && [ "$h1" = "$h2" ] || { REASON=fats-differ; return 1; }
+    if [ "${1:-}" = save ] && cache_load; then
+        CACHE_USE=hit                                  # h1 = h2 was checked on the way
+    else
+        [ "${1:-}" = save ] && [ "$USE_CACHE" != no ] && CACHE_USE=miss
+        inside_scan "$STOCK_IMG" "$bytes" "$RUN/dirs" > "$RUN/scan"
+        grep -v '^map ' "$RUN/scan" > "$RUN/kv" 2>/dev/null
+        REASON=$(kv status); [ -n "$REASON" ] || REASON=unreadable
+        T_SCAN_MS=$(( $(now_ms) - t ))
+        [ "$REASON" = ok ] || return 1
+        fat_hashes "$(kv fat_start)" "$(kv fat_sectors)"
+        [ ${#h1} = 64 ] && [ "$h1" = "$h2" ] || { REASON=fats-differ; return 1; }
+        [ "${1:-}" = save ] && cache_save
+    fi
     FINGER=$( { echo "$bytes $h1"; cat "$RUN/scan"; } | sha256sum | cut -c1-64)
     T_SCAN_MS=$(( $(now_ms) - t ))
     return 0
@@ -403,7 +496,7 @@ use_alongside() {
 
 write_state() {     # mode reason
     mkdir -p "$EVIL" 2>/dev/null
-    { echo "mode=$1"; echo "reason=$2"; echo "scan_ms=${T_SCAN_MS:-0}"; echo "verify_ms=${T_VERIFY_MS:-0}"; echo "total_ms=${T_TOTAL_MS:-0}"
+    { echo "mode=$1"; echo "reason=$2"; echo "scan_ms=${T_SCAN_MS:-0}"; echo "verify_ms=${T_VERIFY_MS:-0}"; echo "total_ms=${T_TOTAL_MS:-0}"; echo "cache=${CACHE_USE:-off}"
       echo "verified=${VERIFIED_NOW:-no}"; echo "dio=${DIO_STATE:-unknown}"; echo "mib=$(( ${BYTES_NOW:-0} / 1048576 ))"; echo "pieces=${PIECES_NOW:-0}"
     } > "$STATE.new" 2>/dev/null && mv -f "$STATE.new" "$STATE" 2>/dev/null
     mkdir -p "$RUN" 2>/dev/null && cp "$STATE" "$RUN/state" 2>/dev/null
@@ -416,7 +509,7 @@ do_start() {
     rm -f "$RUN/active" 2>/dev/null
     map_remove >/dev/null 2>&1                         # nothing of an earlier run is trusted
     use_alongside                                      # Flex's fixed path points at the map only after everything below held
-    if examine; then
+    if examine save; then
         BYTES_NOW=$(kv flex_img_bytes); PIECES_NOW=$(kv pieces)
         if ! loop_free "$LMAP"; then REASON=busy
         else
@@ -451,11 +544,11 @@ do_start() {
     data_say "before the app starts"
     if [ "$REASON" = ok ]; then
         write_state inside ok
-        say "in use: FLEX/flex.img, $((BYTES_NOW / 1048576)) MiB in $PIECES_NOW pieces. Reading the FAT took ${T_SCAN_MS} ms, the whole-file comparison ${T_VERIFY_MS} ms ($VERIFIED_NOW), all of it ${T_TOTAL_MS} ms. Direct I/O on the loop: $DIO_STATE."
+        say "in use: FLEX/flex.img, $((BYTES_NOW / 1048576)) MiB in $PIECES_NOW pieces. Reading the FAT took ${T_SCAN_MS} ms (saved map: ${CACHE_USE}), the whole-file comparison ${T_VERIFY_MS} ms ($VERIFIED_NOW), all of it ${T_TOTAL_MS} ms. Direct I/O on the loop: $DIO_STATE."
         return 0
     fi
     write_state alongside "$REASON"
-    say "NOT in use ($REASON): $(why_words "$REASON"). Flex uses its Alongside drive. Reading the FAT took ${T_SCAN_MS} ms, all of it ${T_TOTAL_MS} ms."
+    say "NOT in use ($REASON): $(why_words "$REASON"). Flex uses its Alongside drive. Reading the FAT took ${T_SCAN_MS} ms (saved map: ${CACHE_USE:-off}), all of it ${T_TOTAL_MS} ms."
     case "$REASON" in
         no-folder|no-file|no-stock-image) [ "$was" = inside ] && tell_screen "$REASON" ;;     # said once, when it goes away
         *) tell_screen "$REASON" ;;
@@ -495,8 +588,18 @@ do_create_hook() {
 }
 
 do_check() {        # the hardware test: read-only. key=value lines only.
-    T_SCAN_MS=0; ms=0; built=no; dio=unknown
+    T_SCAN_MS=0; ms=0; built=no; dio=unknown; cache=none; cache_ms=0
     if examine; then
+        # The saved map, looked at read-only: would the next start use it, how long does that take,
+        # and (the proof on this MX5) is it line for line what the full read just found?
+        if [ -s "$CACHE" ]; then
+            cp "$RUN/scan" "$RUN/scan.full"; full_h1=$h1; t=$(now_ms)
+            if cache_load; then
+                cache=valid; cmp -s "$RUN/scan" "$RUN/scan.full" || cache=WRONG
+            else cache=stale; fi
+            cache_ms=$(( $(now_ms) - t ))
+            mv -f "$RUN/scan.full" "$RUN/scan"; grep -v '^map ' "$RUN/scan" > "$RUN/kv"; h1=$full_h1
+        fi
         if loop_free "$LMAP" && ! dmsetup info "$MAP" >/dev/null 2>&1; then
             t=$(now_ms)
             if map_create ro; then built=yes; dio=$DIO_STATE; else REASON=dm; fi
@@ -511,6 +614,8 @@ do_check() {        # the hardware test: read-only. key=value lines only.
     echo "reason=$REASON"
     echo "scan_ms=$T_SCAN_MS"
     echo "map_ms=$ms"
+    echo "cache=$cache"
+    echo "cache_ms=$cache_ms"
     echo "dio=$dio"
     v=$(kv flex_img_bytes); echo "mib=$(( ${v:-0} / 1048576 ))"
     v=$(kv pieces); echo "pieces=${v:-0}"
@@ -524,7 +629,9 @@ do_check() {        # the hardware test: read-only. key=value lines only.
     echo "last_total_ms=${last:-0}"
     last=$(sed -n -e 's/^scan_ms=//p' "$STATE" 2>/dev/null | head -n 1 | tr -cd '0-9')
     echo "last_scan_ms=${last:-0}"
-    rm -rf "$RUN/scan" "$RUN/table"
+    last=$(sed -n -e 's/^cache=//p' "$STATE" 2>/dev/null | head -n 1 | tr -cd 'a-z')
+    echo "last_cache=${last:-none}"
+    rm -rf "$RUN/scan" "$RUN/kv" "$RUN/table" "$RUN/dirs"
     return 0
 }
 
@@ -533,7 +640,7 @@ case "${1:-}" in
     stop) do_stop ;;
     create-hook) do_create_hook ;;
     check) do_check ;;
-    scan) inside_scan "$2" "$(ls -l "$2" 2>/dev/null | awk '{ print $5 }' | head -n 1 | tr -cd '0-9')" ;;
+    scan) inside_scan "$2" "$(ls -l "$2" 2>/dev/null | awk '{ print $5 }' | head -n 1 | tr -cd '0-9')" "${3:-}" ;;
     *) echo "usage: $0 start|stop|create-hook|check|scan IMAGE" >&2; exit 64 ;;
 esac
 exit 0

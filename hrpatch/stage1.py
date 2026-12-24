@@ -134,8 +134,14 @@ USB_MIN_MIB = 48
 USB_RESERVE_MIB = 96
 FREE_FLOOR_MIB = USB_MIN_MIB + USB_RESERVE_MIB          # 144: below it the app is held back, visibly
 _CAP_ANCHOR_RE = re.compile(r"^\s*img_mb_size=\$\(expr\s+\$total_free\s*-\s*500\)")
+# What Flex's own files already take of that reserve counts as free, in the guard and here alike
+# (the guard's `credit` prints it; see the guard's own description): without it every start that
+# the guard refused made the next one less likely to pass.
+USB_CREDIT_CAP_MIB = 48                                 # two journals of JOURNAL_MAX_MIB + 16 MiB of overlay
 _CAP_LINES = (
     # this file is SOURCED by runevil, so it must `return`, never `exit` (that would end runevil)
+    'az01_own=$("${AZ01_USB_GUARD:-/usr/local/sbin/az01-hybrid-usb-guard.sh}" credit 2>/dev/null); case "$az01_own" in \'\'|*[!0-9]*) az01_own=0 ;; esac; '
+    'total_free=$(expr $total_free + $az01_own)   # hybrid credit (hrpatch Stage 1): what Flex\'s own files already take counts as free, as in the guard',
     f'[ "$total_free" -ge {FREE_FLOOR_MIB} ] 2>/dev/null || {{ echo "create_usb_img: $total_free MiB free is too little for a USB image '
     f'({USB_MIN_MIB} MiB + {USB_RESERVE_MIB} MiB for Flex itself); not creating one"; return 0 2>/dev/null || exit 0; }}   # hybrid floor (hrpatch Stage 1)',
     f'img_mb_size=$(expr $total_free - {USB_HEADROOM_MIB})   # hybrid headroom (hrpatch Stage 1): keep {USB_HEADROOM_MIB} MiB free, not 500',

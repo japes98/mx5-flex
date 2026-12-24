@@ -20,6 +20,16 @@
 # Fail-closed if df can't be read. Never writes anything on the data partition; only ever looks
 # at the HYBRID folder's usb.img (AZ01_DATA_MP is the hybrid folder), never at the stock one.
 #
+# WHAT FLEX ALREADY KEEPS HERE COUNTS AS FREE. The 96 MiB "for Flex itself" are for its journal,
+# the journal kept from earlier starts and the /etc and /var overlays, all under system/ in the
+# hybrid folder. Those files are written from the first second of every start, also of a start
+# this guard then refuses: journald makes a new journal file of 4 MiB after every start that
+# ended by pulling the plug. Counted as used, each refused start lowered "free" by about 4 MiB,
+# and an MX5 with 148 MiB was refused at 140, then 136, then 132. So what system/ holds is added
+# back, up to 48 MiB (the two journals' caps, 16 MiB each, and 16 MiB of overlay): a refused start
+# leaves the number as it was. `az01-hybrid-usb-guard.sh credit` prints that number; the lines in
+# create_usb_img add the same one, so the two always agree.
+#
 # There is NO `timeout` command here (Flex BusyBox has no such applet, no /usr/bin/timeout);
 # systemd bounds the unit with TimeoutStartSec.
 set -u
@@ -31,6 +41,22 @@ FLOOR_MIB="${AZ01_FREE_FLOOR_MIB:-144}"   # 48 MiB smallest image + 96 MiB for F
 MIN_MIB="${AZ01_USB_MIN_MIB:-48}"
 HEADROOM_MIB="${AZ01_USB_HEADROOM_MIB:-128}"
 CAP_MIB="${AZ01_USB_CAP_MIB:-256}"
+CREDIT_CAP_MIB="${AZ01_USB_CREDIT_CAP_MIB:-48}"
+INSIDE_STATE="${AZ01_INSIDE_STATE:-$DATA_MP/Evil/az01-inside.state}"
+
+credit_mib() {      # MiB that Flex's own files under system/ already take, at most CREDIT_CAP_MIB. Always a number.
+    c=$(du -k -s "$DATA_MP/system" 2>/dev/null | awk '{ print $1 }' | head -n 1)
+    case "$c" in
+        ''|*[!0-9]*) c=0 ;;
+    esac
+    c=$((c / 1024))
+    [ "$c" -gt "$CREDIT_CAP_MIB" ] && c="$CREDIT_CAP_MIB"
+    echo "$c"
+}
+if [ "${1:-}" = credit ]; then
+    credit_mib
+    exit 0
+fi
 FB_SYS="${AZ01_FB_SYS:-/sys/class/graphics/fb0}"
 FB_DEV="${AZ01_FB_DEV:-/dev/fb0}"
 
@@ -41,7 +67,9 @@ FB_DEV="${AZ01_FB_DEV:-/dev/fb0}"
 # which is black or white in every RGB layout (16, 24 and 32 bits); awk writes the characters
 # 0 and 1 and tr turns them into those bytes. Both run with LC_ALL=C: bytes, not characters (a
 # tr under a UTF-8 locale writes \377 as the two bytes C3 BF). Any value that does not make
-# sense: no message.
+# sense: no message. $1 = the line with the numbers; $2 = usb when deleting files in USB Transfer
+# would not help (said, because it is the first thing people try); $3 = inside when a Flex drive
+# Inside the MX5's own drive is the way to more room.
 show_on_screen() {
     [ -c "$FB_DEV" ] || [ -f "$FB_DEV" ] || return 0
     vsize=$(cat "$FB_SYS/virtual_size" 2>/dev/null | tr -cd '0-9,')
@@ -50,7 +78,7 @@ show_on_screen() {
     stride=$(cat "$FB_SYS/stride" 2>/dev/null | tr -cd '0-9')
     [ -n "$vsize" ] || return 0
     [ -n "$mode" ] || mode="$vsize"
-    LC_ALL=C awk -v vsize="$vsize" -v mode="$mode" -v bpp="$bpp" -v stride="$stride" -v l1="$1" -v l2="$2" '
+    LC_ALL=C awk -v vsize="$vsize" -v mode="$mode" -v bpp="$bpp" -v stride="$stride" -v l1="$1" -v usb="${2:-}" -v inside="${3:-}" '
     BEGIN {
         split(vsize, v, ","); split(mode, m, ",")
         VW = v[1] + 0; VH = v[2] + 0; W = m[1] + 0; H = m[2] + 0
@@ -83,9 +111,10 @@ show_on_screen() {
         f["."]="00000000000000000000000000110001100"; f[","]="00000000000000000000011000010001000"
         f[" "]="00000000000000000000000000000000000"
         n = 0
-        t[++n] = "NOT ENOUGH FREE"; t[++n] = "INTERNAL STORAGE"; t[++n] = "FOR FLEX PRIME."; t[++n] = ""
-        t[++n] = l1; t[++n] = l2; t[++n] = ""
-        t[++n] = "RUN THE HARDWARE"; t[++n] = "TEST, OR GO BACK"; t[++n] = "TO FIRMWARE 2.7."
+        t[++n] = "NOT ENOUGH FREE INTERNAL"; t[++n] = "STORAGE FOR FLEX PRIME."; t[++n] = l1; t[++n] = ""
+        if (usb == "usb") { t[++n] = "DELETING FILES IN USB TRANSFER"; t[++n] = "DOES NOT FREE THIS SPACE."; t[++n] = "" }
+        if (inside == "inside") { t[++n] = "CHOOSE INSIDE WHEN YOU INSTALL"; t[++n] = "TO GIVE FLEX PRIME MORE ROOM."; t[++n] = "" }
+        t[++n] = "RUN THE HARDWARE TEST, OR GO"; t[++n] = "BACK TO FIRMWARE 2.7."
         cols = 0
         for (i = 1; i <= n; i++) if (length(t[i]) > cols) cols = length(t[i])
         TW = cols * 6; TH = n * 9
@@ -123,7 +152,7 @@ free_mib=$(df -m -P "$DATA_MP" 2>/dev/null | awk '/\// { print $4 }' | head -n 1
 case "$free_mib" in
     ''|*[!0-9]*)
         echo "az01-hybrid-usb-guard: could not read free space on $DATA_MP (got '${free_mib}') — refusing to start the app." >&2
-        show_on_screen "FREE SPACE COULD" "NOT BE READ."
+        show_on_screen "FREE SPACE COULD NOT BE READ."
         exit 1
         ;;
 esac
@@ -136,11 +165,16 @@ if [ -e "$USB_IMG" ]; then
     esac
     release_mib=$((release_kib / 1024))
 fi
-effective_mib=$((free_mib + release_mib))
+own_mib=$(credit_mib)
+effective_mib=$((free_mib + release_mib + own_mib))
 
 if [ "$effective_mib" -lt "$FLOOR_MIB" ]; then
-    echo "az01-hybrid-usb-guard: only ${effective_mib} MiB effective free on $DATA_MP (${free_mib} free + ${release_mib} released by the old image) and create_usb_img will (re)create usb.img (floor ${FLOOR_MIB} MiB) — refusing to start the app so it does not spin in the losetup retry loop." >&2
-    show_on_screen "${effective_mib} MB FREE," "NEEDS ${FLOOR_MIB} MB."
+    echo "az01-hybrid-usb-guard: only ${effective_mib} MiB effective free on $DATA_MP (${free_mib} free + ${release_mib} released by the old image + ${own_mib} that Flex's own files already take) and create_usb_img will (re)create usb.img (floor ${FLOOR_MIB} MiB) — refusing to start the app so it does not spin in the losetup retry loop." >&2
+    # Inside is the way out when the MX5's own drive is there, readable, and has no Flex drive in
+    # it yet: that is what the map script wrote down a moment ago (it runs before this guard).
+    inside=""
+    grep -q -E '^reason=(no-folder|no-file)$' "$INSIDE_STATE" 2>/dev/null && inside=inside
+    show_on_screen "${effective_mib} MB FREE, NEEDS ${FLOOR_MIB} MB." usb "$inside"
     exit 1
 fi
 

@@ -1726,7 +1726,7 @@ def _local(d, name, data):
 def test_finished_build_is_reused_only_if_identical_to_the_known_good_firmware():
     from hrpatch import knowngood as KG, stage1 as S1, build as B, receipt as RC
     real = KG.KNOWN_GOOD["live"]
-    ok(real["tree_sha256"] == "a0b80bafb738f75c6715cb355761c750f73b7c159565d9c6b52a5bea1c0d0bc4" and real["entries"] == 7957
+    ok(real["tree_sha256"] == "f07c3326239815d0c4327687b230fc200fa1800ab6091cc158631f2c6b0f5960" and real["entries"] == 7957
        and real["size"] == 448 * 1024 * 1024 and len(real["hardlinks_sha256"]) == 64,
        "the pin is the firmware this code builds from the official updaters (CI's compare job holds all three platforms to it)")
     work = tempfile.mkdtemp(prefix="hr known good ")

@@ -1,9 +1,42 @@
 # Changelog
 
-Unofficial. Tested on one HeadRush MX5. Nothing is flashed, pushed or published by
+Unofficial, and at your own risk. Tested on several MX5s. Nothing is flashed, pushed or published by
 the toolkit — you do those steps yourself.
 
 ## Unreleased
+- **Inside: a Flex Prime start no longer reads the whole file table of the MX5's drive every
+  time.** On an MX5 whose Flex drive lies in 23,412 pieces that read took 30.7 s at every
+  start. After a start in which every check held, the reader's result is now saved together
+  with a SHA-256 over every byte it was read from (the partition table, the boot sector, the
+  first FAT, every folder) and over the reading script itself. The next start reads the same
+  bytes again, compares the two FATs as before, and uses the saved result only when the hash
+  is the same: then a full read would give exactly those lines. No check is dropped. Anything
+  the original firmware does to its drive in between (a file written or deleted, a repair, a
+  pulled plug) changes those bytes, and that one start reads everything again, as before. The
+  FAT itself is also read in whole entries instead of single bytes. Measured on Linux with
+  the MX5's own BusyBox tools on a drive shaped like that one: 2.8 s before, 2.0 s for a full
+  read now (saving included), 0.11 s with the saved map. The hardware test does the full read, and says whether
+  the saved map is current and line for line the same (`inside_cache`).
+- **A refused start no longer makes the next one less likely.** Below 144 MB of free internal
+  storage Flex Prime's app is held back with a message on the screen. Every start, also a
+  refused one, writes Flex's own journal first (a new 4 MB file after each start that ended by
+  switching off), and that was counted as used: 148 MB became 140, 136, 132. What Flex's own
+  files under `system/` already take (up to 48 MB) now counts as free, in the guard, in the
+  lines that size the drive and in the hardware test alike. The screen also says "DELETING
+  FILES IN USB TRANSFER DOES NOT FREE THIS SPACE." and, when the MX5's own drive has no Flex
+  drive in it, "CHOOSE INSIDE WHEN YOU INSTALL TO GIVE FLEX PRIME MORE ROOM."
+- **A small Alongside drive is said at install time.** Flex Prime's first start puts 26.5 MB
+  of factory content on a new drive; a 48 MB drive then has about 18 MB left, and saving a
+  rig can fail. When the hardware test has shown that Alongside would be under 80 MB, the
+  storage step gives that as the reason for recommending Inside, and says in one line what to
+  do if Alongside is chosen anyway. The smallest drive stays 48 MB.
+- **After a Revert the app asks about Flex Prime's drive only when it knows of one** (from
+  the install's storage step or the last hardware test), and then says what is there: "Flex
+  Prime's 512 MB drive is still inside the MX5's drive, ready for your next install." Keep it,
+  or delete it now.
+- Wording: "Tested on several MX5s."
+  (The firmware's and the hardware test's pins change: three scripts and one line in Flex's
+  `create_usb_img`.)
 - **Flex Prime's drive can live inside the MX5's own drive ("Inside").** The install has a
   storage step, always shown: with the MX5 on the original firmware in USB Transfer, the app
   finds the MX5's drive, shows how full it is and what Flex Prime would get Alongside (48 to

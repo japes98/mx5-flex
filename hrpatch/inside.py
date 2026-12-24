@@ -36,6 +36,13 @@ SUGGEST_CAP_MIB = 1024                    # the size preselected, when it fits
 KEEP_FREE_MIB = 200                       # always left free in the MX5's own drive, for the MX5
 ALONGSIDE_MIN_MIB, ALONGSIDE_MAX_MIB = 48, 256        # diagnose.USB_MIN_MIB / USB_CAP_MIB (a test holds them equal)
 ALONGSIDE_ENOUGH_MIB = 256                # Alongside is recommended when it gives this much
+# Below this an Alongside drive is tight. Flex Prime 5.2.0's first start puts 26.5 MiB of factory
+# content on a new drive (measured from its image: presets, the practice track, impulse responses,
+# models), and exFAT takes 3 MiB: a 48 MB drive starts with about 18 MB free. One tester could not
+# save a rig on such a drive until the demo song and models were deleted (about 12 to 15 MB more).
+# From 80 MB up a new drive starts with 50 MB free. The number where saving starts to fail is not
+# known exactly; this is a warning, not a limit.
+ALONGSIDE_SMALL_MIB = 80
 # ---- the data partition behind the MX5's own drive
 # The MX5's own drive is an image file on the MX5's data partition. Most MX5s have that file
 # fully allocated: writing into the drive then takes no new space on the partition. Older MX5s
@@ -312,9 +319,47 @@ def write_hint(build_dir, report, now=time.time):
                      alongside_present=(r.get("usb_img") == "yes"))
         with open(os.path.join(build_dir, HINT_FILE), "w", encoding="utf-8") as f:
             json.dump(d, f)
+        # the report also says whether a Flex drive is inside the MX5's drive
+        fx, mib = r.get("inside_flex_img"), num("inside_mib")
+        if fx == "yes":
+            note_inside(build_dir, mib or known_inside(build_dir) or 1, now=now)
+        elif fx in ("no-folder", "no-drive"):
+            note_inside(build_dir, 0)
         return True
     except Exception:
         return False
+
+
+# ---- does a Flex drive exist inside the MX5's drive? What this computer has reason to think.
+# After a Revert the app asks about the FLEX folder only when it knows of one: from the install's
+# own storage step (it made, kept or set one aside), or from a hardware test's report. The note
+# is one number in the build folder; nothing that names the MX5 or its owner.
+INSIDE_NOTE = "inside-drive.json"
+
+
+def note_inside(build_dir, mib, now=time.time):
+    """Remember that a Flex drive of `mib` MB is inside the MX5's drive; 0 or None forgets it."""
+    try:
+        path = os.path.join(build_dir, INSIDE_NOTE)
+        if not mib or mib < 0:
+            if os.path.exists(path):
+                os.remove(path)
+            return True
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"mib": int(mib), "when": int(now())}, f)
+        return True
+    except Exception:
+        return False
+
+
+def known_inside(build_dir):
+    """The size in MB of the Flex drive this computer knows to be inside the MX5's drive, or None."""
+    try:
+        with open(os.path.join(build_dir, INSIDE_NOTE), encoding="utf-8") as f:
+            mib = int(json.load(f)["mib"])
+        return mib if 0 < mib < 10 ** 6 else None
+    except Exception:
+        return None
 
 
 class Storage:
@@ -791,6 +836,9 @@ def storage_step(ui, *, build_dir, backup_dir=None, vols=None, sleep=time.sleep,
         back, sure = ui.t("back", "Go back"), ui.t("skip", "Skip without a backup")
         if ui.ask_word(ui.t('  Type "back" or "skip": ', "  Go back, or skip? "), [back, sure]) == sure:
             ui.say("  Flex Prime's drive: Alongside. No backup was made.")
+            known = (read_hint(build_dir, now=now) or {}).get("alongside_mib") or 0
+            if 0 < known < ALONGSIDE_SMALL_MIB:
+                ui.say(f"  A {known} MB drive is tight: if saving a rig fails, delete the demo song or models.")
             return out
 
     try:
@@ -802,10 +850,13 @@ def storage_step(ui, *, build_dir, backup_dir=None, vols=None, sleep=time.sleep,
         ui.say("  " + line)
     rec = st.recommend()
     why = ""
+    small = st.alongside is not None and 0 < st.alongside < ALONGSIDE_SMALL_MIB
     if rec == "alongside" and (st.alongside or 0) >= ALONGSIDE_ENOUGH_MIB:
         why = " (it gives enough, and there is nothing to do)"
     elif rec == "alongside":
         why = " (Inside would not give more)"
+    elif small:
+        why = f" (Alongside's {st.alongside} MB is too small to save rigs reliably)"
     ui.say("  " + ui.bold("Recommended: " + ("Inside" if rec == "inside" else "Alongside")) + why)
     if st.alongside is None and rec == "inside":
         ui.say("  Why: the size of Inside is certain from here; Alongside's is not. If the")
@@ -824,6 +875,8 @@ def storage_step(ui, *, build_dir, backup_dir=None, vols=None, sleep=time.sleep,
 
     choice, new_mib = _mode_choice(ui, st, rec)
     out["mode"] = "inside" if choice in ("keep", "new", "old") else "alongside"
+    if out["mode"] == "alongside" and small:
+        ui.say(f"  A {st.alongside} MB drive is tight: if saving a rig fails, delete the demo song or models.")
 
     # ---- backup, from a read-only mount where this computer can make one
     readonly = False
@@ -878,6 +931,9 @@ def storage_step(ui, *, build_dir, backup_dir=None, vols=None, sleep=time.sleep,
                 ui.say("  The FLEX folder could not be marked hidden. It works the same; just leave it alone.")
     elif choice == "keep":
         out["mib"] = st.flex
+    # what is inside the MX5's drive now: the drive in use, or one that was set aside or left
+    left = out["mib"] if out["mode"] == "inside" else (st.flex if choice == "to-alongside" and not st.flex_bad else st.old)
+    note_inside(build_dir, left or 0, now=now)
     if out["mode"] == "inside":
         for line in SWITCH_TO_INSIDE:
             ui.say("  " + line)
@@ -927,17 +983,22 @@ def _mode_choice(ui, st, rec):
 
 
 # --------------------------------------------------------------------------- after a Revert
-def offer_delete(ui, *, vols=None, sleep=time.sleep, now=time.time, find_kwargs=None):
-    """After a Revert: offer to delete the FLEX folder from the MX5's own drive, or keep it.
-    Returns "none" (not looked, or nothing there), "kept" or "deleted"."""
+def offer_delete(ui, *, build_dir=None, known=None, vols=None, sleep=time.sleep, now=time.time, find_kwargs=None):
+    """After a Revert, and only when this computer knows of a Flex drive inside the MX5's drive
+    (known_inside): say so, and keep it or delete it. Says and asks nothing otherwise.
+    Returns "none" (nothing known, or nothing there), "kept" or "deleted"."""
+    if known is None and build_dir:
+        known = known_inside(build_dir)
+    if not known:
+        return "none"
     vols = vols or Volumes(gui=ui.in_app)
     ui.say("")
-    ui.say("  If Flex Prime's drive was Inside the MX5's drive, it is still there (a hidden")
-    ui.say("  folder named FLEX) and still takes its space. You can keep it for a later")
-    ui.say("  install, or delete it now: start the MX5, open USB Transfer, then choose.")
-    look, leave = ui.t("look", "Look for it"), ui.t("leave", "Leave it")
-    if ui.ask_word(ui.t('  Type "look" or "leave": ', "  Look for the FLEX folder? "), [leave, look]) == leave:
-        return "none"
+    size = f"{known} MB drive" if known > 1 else "drive"
+    ui.say(f"  Flex Prime's {size} is still inside the MX5's drive, ready for your next install.")
+    dele, keep = ui.t("delete", "Delete it now"), ui.t("keep", "Keep it")
+    if ui.ask_word(ui.t('  Type "keep" or "delete": ', "  Keep it, or delete it? "), [keep, dele]) == keep:
+        return "kept"
+    ui.say("  To delete it: start the MX5 and open USB Transfer.")
     drive = _find_one(ui, vols, sleep=sleep, now=now, **(find_kwargs or {}))
     if drive is None:
         ui.say("  I couldn't find the MX5's drive, so nothing was changed.")
@@ -946,14 +1007,12 @@ def offer_delete(ui, *, vols=None, sleep=time.sleep, now=time.time, find_kwargs=
     folder = os.path.join(drive.mount, FOLDER)
     if not os.path.isdir(folder):
         ui.say("  There is no FLEX folder on the MX5's drive. Nothing to do.")
+        if build_dir:
+            note_inside(build_dir, 0)
         _eject_and_sync(ui, vols, drive, sleep=sleep, now=now)
         return "none"
-    ui.say(f"  The FLEX folder takes {st.flex + st.old} MB.")
-    dele, keep = ui.t("delete", "Delete the FLEX folder"), ui.t("keep", "Keep it")
-    ans = ui.ask_word(ui.t('  Type "keep" or "delete" (deleting erases the Flex files in it): ',
-                           "  Keep it, or delete it? Deleting erases the Flex files in it. "), [keep, dele])
     result = "kept"
-    if ans == dele:
+    if True:
         try:
             for name in os.listdir(folder):
                 if name in (FILE, OLD_FILE) or _is_junk(name):
@@ -962,7 +1021,9 @@ def offer_delete(ui, *, vols=None, sleep=time.sleep, now=time.time, find_kwargs=
             os.rmdir(folder)
             clean_junk(drive.mount)
             result = "deleted"
-            ui.say("  The FLEX folder was deleted.")
+            if build_dir:
+                note_inside(build_dir, 0)
+            ui.say(f"  Deleted. That frees {st.flex + st.old} MB on the MX5's drive.")
         except OSError:
             ui.say("  The FLEX folder could not be deleted (it holds something else, or the drive")
             ui.say("  is read-only). Nothing else was changed.")

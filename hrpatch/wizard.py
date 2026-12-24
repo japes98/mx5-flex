@@ -22,7 +22,7 @@ BANNER = r"""
 /_/  /_//_/|_/_____/     /_/   /_____/_____//_/|_|
 
       run HeadRush Flex Prime on the HeadRush MX5
-   unofficial  .  at your own risk  .  tested on one unit  .  no warranty
+unofficial  .  at your own risk  .  tested on several MX5s  .  no warranty
 """
 
 

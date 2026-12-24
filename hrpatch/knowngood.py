@@ -38,11 +38,16 @@ KNOWN_GOOD = {
         # The tree last changed with the builder itself (the Alongside drive is put back after a
         # failed format and before create_usb_img can meet a dangling link; the data partition's
         # free space and the scan time are logged): same entries, same size, same hardlinks.
+        # Then three files changed and nothing else (same entries, size and hardlinks; checked
+        # file by file against the build before): the builder (it saves its map and uses it
+        # again while every byte it was read from is unchanged, and reads the FAT in whole
+        # entries), the free-space guard (what Flex's own files already take counts as free;
+        # new words on the screen) and one more line in Flex's create_usb_img (the same sum).
         # Measured on a Linux build from the official updaters (twice, the same). When this was
         # written no macOS or Windows build had made it yet (CI's compare job does that on the
         # next run) and it had not run on an MX5.
         "entries": 7957,
-        "tree_sha256": "a0b80bafb738f75c6715cb355761c750f73b7c159565d9c6b52a5bea1c0d0bc4",
+        "tree_sha256": "f07c3326239815d0c4327687b230fc200fa1800ab6091cc158631f2c6b0f5960",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
     # The TEST image of "Install Hardware Test" (stage1-diag-rootfs): the same base with the Flex
@@ -57,8 +62,11 @@ KNOWN_GOOD = {
         # and then by the probe alone: its three read-only dual boot questions (kexec looked at,
         # the footswitch question, the system slot's room). The firmware image above did not
         # change with those.
+        # Then four files changed and nothing else: the three of the firmware image above (the
+        # test image carries the same builder, guard and create_usb_img) and the probe (the
+        # guard's new sum, and what the saved map's lines mean).
         "entries": 7960,
-        "tree_sha256": "3859095f638fa4fe04984963244dda3e95892498b30bddb3d33eaa4f82535bf0",
+        "tree_sha256": "6ce2e59aad3a8967aed7ecfb885763284ff008ed3bed1d9f2192384d4929bdd6",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
 }
@@ -94,19 +102,19 @@ KNOWN_GOOD_51 = {
     "live": {
         "size": 469762048,                         # 448 MiB
         "entries": 7956,                           # 5.2.0's 7957 less ReleaseNotes/5.2.0.md
-        "tree_sha256": "46f7e5c75890ee4f35c9f1c2fafd84f9408666962df8b456c5a8be41144a07a7",
+        "tree_sha256": "daa94931be4369f8d2716a947220692617f0a3410bb04304b6f56f37e80365f1",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
     "diag": {
         "size": 469762048,                         # 448 MiB
         "entries": 7959,                           # 5.2.0's test image (7960) less ReleaseNotes/5.2.0.md
-        "tree_sha256": "bbdf4fa65b301a8ccfa38fc08c88b5802c1868cbd1c7bd9f6c392fdef9f5f476",
+        "tree_sha256": "08ade2175416e85c3d76340577a51ecc69e1cea0b5a83d69247574c5d1e0e9a1",
         "hardlinks_sha256": "711caddcc9d8d289c429692ae394a74c79a8560d80b83d603ff581b52230cc3d",
     },
 }
 KNOWN_GOOD_51_MADE_WITH = {
-    "live_5_2_0_tree_sha256": "a0b80bafb738f75c6715cb355761c750f73b7c159565d9c6b52a5bea1c0d0bc4",
-    "diag_5_2_0_tree_sha256": "3859095f638fa4fe04984963244dda3e95892498b30bddb3d33eaa4f82535bf0",
+    "live_5_2_0_tree_sha256": "f07c3326239815d0c4327687b230fc200fa1800ab6091cc158631f2c6b0f5960",
+    "diag_5_2_0_tree_sha256": "6ce2e59aad3a8967aed7ecfb885763284ff008ed3bed1d9f2192384d4929bdd6",
     "specifics_sha256": "caac052a53d52b7bf87df5c53aa609929cedeab2ac3645990d9ce3aaa081a1df",
 }
 
