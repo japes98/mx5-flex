@@ -14,7 +14,10 @@
 # app-begin (the app's script needs a moment: modprobe, a one second sleep).
 #
 # The network: this side is ADDR; the computer needs a fixed address in the same range (there is no
-# DHCP server in the firmware). No routing, no DNS, no IPv6. Nothing is written to the storage.
+# DHCP server in the firmware). No IPv6. Nothing is written to the storage. No way out of the cable
+# either, except in a firmware installed with --usb-internet: its service sets GW, the computer's
+# address, and the MX5 then uses that computer as its way to the internet and for looking up names.
+# Whether anything gets out is up to the computer: it has to share its connection.
 #
 # Switch it off without reinstalling: put a file named usb-network-off.txt on the HeadRush drive.
 # There is no `timeout` command here (Flex BusyBox has no such applet). POSIX sh (busybox ash).
@@ -26,6 +29,7 @@ RUN="${AZ01_USB_NET_RUN:-/run}"
 OFF_FILE="${AZ01_USB_NET_OFF:-/data/Evil/usb_mnt/usb-network-off.txt}"
 IPV6_CONF="${AZ01_IPV6_CONF:-/proc/sys/net/ipv6/conf}"
 ADDR="${AZ01_USB_NET_ADDR:-10.77.7.1/24}"
+GW="${AZ01_USB_NET_GW:-}"                            # empty: no internet
 POLL="${AZ01_USB_NET_POLL:-3}"                       # seconds between two looks
 HOLD="${AZ01_USB_NET_HOLD:-5}"                       # looks to stay away after an app-begin
 PAUSE="${AZ01_USB_NET_PAUSE:-40}"                    # looks to stay away after 3 failures
@@ -87,6 +91,16 @@ make_gadget() {
     ) 2>/dev/null
 }
 
+# The kernel drops the route with the address, so both are set again every time the network comes up.
+# If this fails the network stays up: the editor does not need the internet.
+way_out() {
+    if ip route replace default via "$GW" dev "$ifname" 2>/dev/null && resolvectl dns "$ifname" "$GW" 2>/dev/null; then
+        log "internet: through $GW, if that computer shares its connection"
+    else
+        log "Failed: could not set up the way to the internet through $GW"
+    fi
+}
+
 bring_up() {
     make_gadget || { log "Failed: could not make the USB network gadget"; return 1; }
     echo "$UDC_NAME" 2>/dev/null > "$G/UDC"
@@ -104,6 +118,7 @@ bring_up() {
         log "Failed: could not set up $ifname"; release; return 1
     fi
     log "USB network up: http://${ADDR%/*} ($ifname)"
+    [ -z "$GW" ] || way_out
     return 0
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The optional network over USB (install --usb-net): the on-device script run for real against a
+"""The optional network over USB (install --usb-net, --usb-internet): the on-device script run for real against a
 made-up configfs, the image changes, the flash gate and the front-end. No firmware, no network, no root.
 
     python3 tests/test_usb_net.py
@@ -11,7 +11,7 @@ import os, re, shutil, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT); sys.path.insert(0, HERE)
-from hrpatch import app as A, build as B, hybrid, recon as R, slim, stage1 as S1
+from hrpatch import app as A, backup, build as B, hybrid, recon as R, slim, stage1 as S1
 import test_roundtrip as T
 
 SCRIPT = os.path.join(ROOT, "hrpatch", "assets", "az01-usb-net.sh")
@@ -36,8 +36,10 @@ def shells():
 
 
 class Pedal:
-    """A made-up MX5: a folder that stands for configfs, one for /run, and `ip` / `logger` that
-    write down how they were called."""
+    """A made-up MX5: a folder that stands for configfs, one for /run, and `ip`, `resolvectl` and
+    `logger` that write down how they were called."""
+    TOOLS = ("ip", "resolvectl", "logger")
+
     def __init__(self, work, sh):
         self.sh = sh
         self.root = tempfile.mkdtemp(dir=work)
@@ -49,18 +51,18 @@ class Pedal:
         for d in (self.cfg, self.run_dir, bindir, os.path.join(self.v6, "usb0")):
             os.makedirs(d)
         self.write(os.path.join(self.v6, "usb0", "disable_ipv6"), "0\n")
-        for tool in ("ip", "logger"):
+        for tool in self.TOOLS:
             p = os.path.join(bindir, tool)
             self.write(p, f'#!/bin/sh\necho "{tool} $*" >> "{self.calls}"\n'
                           + ('case "$FAKE_IP_FAIL" in "") exit 0 ;; esac\ncase "$*" in *"$FAKE_IP_FAIL"*) exit 1 ;; esac\n'
-                             if tool == "ip" else ""))
+                             if tool != "logger" else ""))
             os.chmod(p, 0o755)
         # BusyBox's shell prefers its OWN ip and logger to the ones on PATH, so the script under
-        # test gets both as functions right after its first line; the rest of it is as shipped
+        # test gets them as functions right after its first line; the rest of it is as shipped
         self.path = os.path.join(self.root, "az01-usb-net.sh")
         with open(SCRIPT, encoding="utf-8") as f:
             first, rest = f.read().split("\n", 1)
-        self.write(self.path, first + "\n" + "".join(f'{t}() {{ "{bindir}/{t}" "$@"; }}\n' for t in ("ip", "logger")) + rest)
+        self.write(self.path, first + "\n" + "".join(f'{t}() {{ "{bindir}/{t}" "$@"; }}\n' for t in self.TOOLS) + rest)
         os.chmod(self.path, 0o755)
         # the kernel makes these two files; here they have to be there already
         self.ours = os.path.join(self.cfg, "az01net")
@@ -128,12 +130,35 @@ def test_network_comes_up_on_a_free_port(new):
     said = p.said()
     ok([l for l in said.splitlines() if l.startswith("ip ")] == ["ip addr flush dev usb0", "ip addr add 10.77.7.1/24 dev usb0", "ip link set usb0 up"], said)
     ok(f"USB network up: {S1.USB_NET_URL} (usb0)" in said, f"the address in stage1.py is the script's: {said}")
+    ok("route" not in said and "resolvectl" not in said and "internet" not in said, f"no way to the internet: {said}")
     ok(open(os.path.join(p.v6, "usb0", "disable_ipv6")).read() == "1\n", "no IPv6 on it")
     p.ticks(4)
     ok(p.said() == said, "once up, nothing more is done")
     r = p.script("stop")
     ok(r.returncode == 0 and p.holder() == "", "stop lets go of the port")
     ok(p.script().returncode == 2 and p.script("x").returncode == 2, "anything else is refused")
+
+
+@each_pedal("--usb-internet: the computer is the way out, and a failure there leaves the network up")
+def test_way_to_the_internet(new):
+    # the address comes from the service, exactly as systemd hands it to the script
+    unit = S1._usb_net_service_body(S1.USB_INTERNET)
+    env = dict(re.findall(r"^Environment=(\w+)=(\S+)$", unit, re.M))
+    ok(env == {"AZ01_USB_NET_GW": S1.USB_NET_COMPUTER}, f"one setting: {env}")
+    ok(unit.replace(f"Environment=AZ01_USB_NET_GW={S1.USB_NET_COMPUTER}\n", "") == S1._usb_net_service_body(True)
+       and "Environment" not in S1._usb_net_service_body(True), "the only difference between the two services")
+    p = new(); p.ticks(1, **env)
+    done = lambda: [l for l in p.said().splitlines() if not l.startswith("logger ")]
+    want = ["ip addr flush dev usb0", "ip addr add 10.77.7.1/24 dev usb0", "ip link set usb0 up",
+            "ip route replace default via 10.77.7.2 dev usb0", "resolvectl dns usb0 10.77.7.2"]
+    ok(done() == want and "internet: through 10.77.7.2" in p.said() and "Failed" not in p.said(), p.said())
+    p.ticks(3, **env); ok(done() == want, "once up, nothing more is done")
+    p.script("app-begin", **env); p.ticks(6, **env)
+    ok(p.holder() == UDC and done() == want * 2, f"set again when the network comes back: {p.said()}")
+    for bad in ("route replace", "dns usb0"):
+        p = new(); p.ticks(5, FAKE_IP_FAIL=bad, **env)
+        ok(p.holder() == UDC and p.said().count("Failed: could not set up the way to the internet") == 1
+           and "USB network up" in p.said(), f"{bad} fails: said once, the editor's network stays: {p.said()}")
 
 
 @each_pedal("Flex holds the port: the network stays away")
@@ -250,7 +275,7 @@ def _flex_tree_with_usb(orig):
             p = os.path.join(tree, "usr/Evil/Scripts", name)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             Pedal.write(p, body); os.chmod(p, 0o755)
-        for name in ("flock", "ip", "logger"):
+        for name in ("flock", "ip", "logger", "resolvectl"):
             Pedal.write(os.path.join(tree, "usr/bin", name), "tool\n")
         sd = os.path.join(tree, "etc/systemd/system")
         Pedal.write(os.path.join(sd, "sshd.service"), "[Service]\nExecStart=/usr/bin/ip\n")
@@ -281,7 +306,7 @@ def test_image_and_flash_gate():
         S1.KNOWN_FLEX_ROOTFS_SHA256 = flex_sha
         R.register_known_stock_rootfs(mx5_sha)
         img = {}
-        for net in (False, True):
+        for net in (False, True, S1.USB_INTERNET):
             out = os.path.join(work, f"net-{net}.img")
             B.build_one(flex, mx5, out, "live", usb_net=net)
             img[net] = out + ".rootfs.img"
@@ -303,7 +328,19 @@ def test_image_and_flash_gate():
         _refused(lambda: gate(img[True], False), "UNEXPECTED")
         _refused(lambda: gate(img[False], True), "Missing")
         _refused(lambda: B.build_one(flex, mx5, os.path.join(work, "d.img"), "diag", usb_net=True), "live image only")
-        print("ok   the image holds exactly the listed changes, and the flash gate tells the two firmwares apart")
+        inet, unit = img[S1.USB_INTERNET], f"/etc/systemd/system/{S1.USB_NET_SERVICE}"
+        meta = slim.capture_metadata(inet)
+        files = lambda i, m: {p: backup._dump_bytes(i, p) for p, (_u, _g, mode) in m.items() if (mode & 0o170000) == 0o100000}
+        a, b = files(img[True], net), files(inet, meta)
+        ok(meta == net and sorted(p for p in a if a[p] != b[p]) == sorted([unit, S1.BUILD_ID_PATH]), "--usb-internet: only the service and the build id differ")
+        ok(len({ident(i) for i in img.values()}) == 3 and R.read_flash_sidecar(inet).get("usb_net") == S1.USB_INTERNET, "its own build id and sidecar")
+        gate(inet, S1.USB_INTERNET)
+        _refused(lambda: gate(inet, True), unit)
+        _refused(lambda: gate(img[True], S1.USB_INTERNET), unit)
+        _refused(lambda: gate(inet, False), "UNEXPECTED")
+        _refused(lambda: S1.assert_usb_net(inet), "not the shipped service")
+        _refused(lambda: S1.assert_usb_net(img[True], S1.USB_INTERNET), "not the shipped service")
+        print("ok   the image holds exactly the listed changes, and the flash gate tells the three firmwares apart")
 
         def tampered(lines):
             bad = os.path.join(work, "bad.img"); shutil.copyfile(img[True], bad)
@@ -323,7 +360,7 @@ def test_image_and_flash_gate():
         shutil.rmtree(work, ignore_errors=True)
 
 
-def test_front_end_keeps_the_two_firmwares_apart():
+def test_front_end_keeps_the_three_firmwares_apart():
     """Its own file, its own receipt name, usb_net handed to the build AND the gate; and a normal
     install asks for none of it."""
     from hrpatch import receipt as RC
@@ -337,20 +374,22 @@ def test_front_end_keeps_the_two_firmwares_apart():
         B.assert_stage1_matches_reference = lambda img, *a, **k: seen.append(("gate", os.path.basename(img), k["usb_net"]))
         RC.save_receipt = lambda img, mode, *a: seen.append(("receipt", os.path.basename(img), mode))
         ui = A.UI(logger=None)
-        for net in (False, True):
-            A._build_or_reuse(ui, "flex", "mx5", work, "live", **({"usb_net": True} if net else {}))
+        for net in (False, True, S1.USB_INTERNET):
+            A._build_or_reuse(ui, "flex", "mx5", work, "live", **({"usb_net": net} if net else {}))
     finally:
         B.build_one, B.assert_stage1_matches_reference, RC.save_receipt = saved
         shutil.rmtree(work, ignore_errors=True)
     ok(seen == [("build", "live.img", False), ("gate", "live.img.rootfs.img", False), ("receipt", "live.img.rootfs.img", "live"),
                 ("build", "live-usb-net.img", True), ("gate", "live-usb-net.img.rootfs.img", True),
-                ("receipt", "live-usb-net.img.rootfs.img", "live+usb-net")], seen)
-    print("ok   the two firmwares have their own file and receipt")
+                ("receipt", "live-usb-net.img.rootfs.img", "live+usb-net"),
+                ("build", "live-usb-internet.img", "internet"), ("gate", "live-usb-internet.img.rootfs.img", "internet"),
+                ("receipt", "live-usb-internet.img.rootfs.img", "live+usb-internet")], seen)
+    print("ok   the three firmwares have their own file and receipt")
 
 
 def test_install_asks_for_it_only_with_the_option():
-    """The real install flow up to the build: --usb-net is said on screen and handed on; without
-    it the call is exactly what it always was."""
+    """The real install flow up to the build: --usb-net or --usb-internet is said on screen and handed
+    on; without them the call is exactly what it always was."""
     import contextlib, io
     names = ("_confirm_headrush_updater_ran", "_ensure_tools", "_get_both_installers", "_check_free_space", "_build_or_reuse")
     saved = {n: getattr(A, n) for n in names}
@@ -365,20 +404,22 @@ def test_install_asks_for_it_only_with_the_option():
         A._get_both_installers = lambda ui: ("flex", "mx5")
         A._build_or_reuse = build
         A.UI.ask_word = lambda self, *a, **k: "skip"
-        out = {}
-        for args in (["--build-dir", work], ["--usb-net", "--build-dir", work]):
+        out = []
+        for opts in ([], ["--usb-net"], ["--usb-internet"], ["--usb-net", "--usb-internet"]):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                ok(A.install(args) == 1, "stopped at the build")
-            out[len(args)] = buf.getvalue()
+                ok(A.install(opts + ["--build-dir", work]) == 1, "stopped at the build")
+            out.append(buf.getvalue())
     finally:
         for n, f in saved.items():
             setattr(A, n, f)
         A.UI.ask_word = saved_ask
         shutil.rmtree(work, ignore_errors=True)
-    ok(got == [(("live",), {}), (("live",), {"usb_net": True})], got)
-    ok("EXPERIMENTAL" in out[3] and "EXPERIMENTAL" not in out[2] and "usb-net" not in out[2], "said only when asked for")
-    print("ok   install hands --usb-net to the build, and a normal install is unchanged")
+    inet = (("live",), {"usb_net": S1.USB_INTERNET})
+    ok(got == [(("live",), {}), (("live",), {"usb_net": True}), inet, inet], got)
+    ok("EXPERIMENTAL" not in out[0] and "--usb-" not in out[0], "a normal install says nothing about it")
+    ok("EXPERIMENTAL" in out[1] and "internet" not in out[1] and all("With --usb-internet" in o for o in out[2:]), "each says what it is")
+    print("ok   install hands the option to the build, and a normal install is unchanged")
 
 
 def test_docs_say_what_the_script_does():
@@ -388,7 +429,8 @@ def test_docs_say_what_the_script_does():
         v = re.search(rf'^{name}="?(?:\$\{{\w+:-)?([^"}}\n]+)', sh, re.M).group(1)
         v = {"OFF_FILE": os.path.basename(v), "ADDR": v.split("/")[0]}.get(name, v)
         ok(v.lower() in doc.lower(), f"docs/USB-NETWORK.md does not mention {name} = {v}")
-    ok(S1.USB_NET_URL in doc and "--usb-net" in doc, "the address and the option")
+    ok(S1.USB_NET_URL in doc and "--usb-net" in doc and "--usb-internet" in doc, "the address and the options")
+    ok(f"ipv4.addresses {S1.USB_NET_COMPUTER}/24" in doc, "the computer's address is the one the MX5 goes out through")
     print("ok   the documentation has the script's own addresses and file name")
 
 

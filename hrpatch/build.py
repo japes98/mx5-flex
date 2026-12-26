@@ -282,7 +282,7 @@ def _finish_mode(base_img, out_img, ctx, mode, *, make_update_img=True, timer=No
     shutil.copyfile(mode_img, rootfs_out)
     extra = {"logo_swapped": True} if swap_logo else {}
     if usb_net:
-        extra["usb_net"] = True
+        extra["usb_net"] = usb_net
     recon.write_flash_sidecar(rootfs_out, kind=STAGE1_KIND[mode], flash_ready=False, extra=extra)
 
     update_img_mib = None
@@ -371,7 +371,8 @@ def build_one(flex_installer, mx5_installer, out_img, mode, *, work=None,
     Same pipeline and gates as build_stage1, but only the one mode is finished — the usability
     front-end uses this to build ONLY the live image for a normal install, and the
     diagnostic image for the diagnose flow. swap_logo defaults True: the MX5-flex lock-screen
-    logo is always installed. usb_net adds the optional network over USB (live image only).
+    logo is always installed. usb_net adds the optional network over USB (live image only;
+    stage1.USB_INTERNET instead of True: with the way to the internet).
     Nothing is flashed."""
     if mode not in _stage1.MODES:
         raise ValueError(f"unknown Stage 1 mode {mode!r}")

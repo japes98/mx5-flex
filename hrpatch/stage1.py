@@ -588,7 +588,7 @@ def assert_live(img: str):
 
 
 # ---------------------------------------------------------------- command-existence gate (mode-aware)
-def assert_stage1_scripts_stock(img: str, mode: str, usb_net: bool = False):
+def assert_stage1_scripts_stock(img: str, mode: str, usb_net: bool | str = False):
     """Run the command-existence gate over exactly the Stage 1 shell assets + units that this mode
     installs, PLUS the data-bind and (diagnostic) backup scripts + their units read FROM THE IMAGE
     (v7.0 review items 2, 5/7). Checks against the Flex rootfs's own busybox + PATH."""
@@ -607,7 +607,7 @@ def assert_stage1_scripts_stock(img: str, mode: str, usb_net: bool = False):
             items.append((ipath.basename(p), hybrid._cat(img, p), kind))
     if usb_net:
         items.append((USB_NET_ASSET, open(os.path.join(ASSETS, USB_NET_ASSET), encoding="utf-8").read(), "shell"))
-        items.append((USB_NET_SERVICE, _USB_NET_SERVICE_BODY, "unit"))
+        items.append((USB_NET_SERVICE, _usb_net_service_body(usb_net), "unit"))
     if mode == "diag":
         items.append((STAGE1_PROBE_ASSET, open(os.path.join(ASSETS, STAGE1_PROBE_ASSET)).read(), "shell"))
         items.append((STAGE1_PROBE_SERVICE, _STAGE1_PROBE_SERVICE_BODY, "unit"))
@@ -620,10 +620,10 @@ def assert_stage1_scripts_stock(img: str, mode: str, usb_net: bool = False):
 
 
 # ---------------------------------------------------------------- orchestration
-def build_id_for(mode: str, flex_rootfs_sha: str, usb_net: bool = False) -> str:
+def build_id_for(mode: str, flex_rootfs_sha: str, usb_net: bool | str = False) -> str:
     """Deterministic per (mode, Flex rootfs, USB network) so the diagnostic and live images differ (the
     overlay freshener wipes on the diag->live change) and a rebuild of the same image reproduces it."""
-    variant = ":usb-net" if usb_net else ""
+    variant = f":{usb_net_tag(usb_net)}" if usb_net else ""
     return f"{mode}-" + hashlib.sha256(f"{mode}:{flex_rootfs_sha}{variant}".encode()).hexdigest()[:12]
 
 
@@ -757,31 +757,49 @@ def assert_release_notes_notice(img: str):
 #             always gets it (USB Audio, USB Transfer)
 #   removed:  the enable link of Flex's SSH server. It accepts HeadRush's own certificates; without
 #             a network nobody can reach it, and with one it has no business being there.
+# `--usb-internet` is the same firmware with one more line in the service: the computer's address, which
+# makes the script use that computer as the way to the internet. A third value of `usb_net`, so that
+# every place that builds, checks or names a firmware has to say which of the three it means.
 USB_NET_PATH = "/usr/local/sbin/az01-usb-net.sh"
 USB_NET_ASSET = "az01-usb-net.sh"
 USB_NET_SERVICE = "az01-usb-net.service"
 USB_NET_LINK = f"/etc/systemd/system/multi-user.target.wants/{USB_NET_SERVICE}"
 USB_NET_URL = "http://10.77.7.1"                 # ADDR in the script; the test keeps them in step
+USB_NET_COMPUTER = "10.77.7.2"                   # the address docs/USB-NETWORK.md gives the computer
+USB_INTERNET = "internet"                        # usb_net: False, True, or this
+_USB_NET_TAGS = {True: "usb-net", USB_INTERNET: "usb-internet"}
 USB_PORT_SCRIPTS = ("/usr/Evil/Scripts/usb-otg-audio-start.sh", "/usr/Evil/Scripts/setup-mass-storage.sh")
 _USB_PORT_TAKE = b"echo ff580000.usb >UDC"       # how both of them take the port
 _USB_NET_HOOK = (f"[ -x {USB_NET_PATH} ] && {USB_NET_PATH} app-begin"
                  "   # mx5-flex: the USB network lets go of the port\n").encode()
-_USB_NET_SERVICE_BODY = (
-    "[Unit]\n"
-    "Description=mx5-flex: network over USB for the Remote Editor, while Flex is not using the port\n"
-    # ordering only: nothing waits for this service, and it needs nothing that could hold it up
-    f"After=sys-kernel-config.mount {APP_UNIT}\n"
-    "[Service]\n"
-    "Type=simple\n"
-    f"ExecStart={USB_NET_PATH} daemon\n"
-    f"ExecStopPost={USB_NET_PATH} stop\n"
-    "Restart=on-failure\n"
-    "RestartSec=30\n"
-    "Nice=19\n"
-    "TimeoutStopSec=10\n"
-    "[Install]\n"
-    "WantedBy=multi-user.target\n"
-)
+
+
+def usb_net_tag(usb_net: bool | str) -> str:
+    """What a firmware with this network is called in file names, receipts and build ids."""
+    return _USB_NET_TAGS[usb_net]
+
+
+def _usb_net_service_body(usb_net: bool | str) -> str:
+    way_out = f"Environment=AZ01_USB_NET_GW={USB_NET_COMPUTER}\n" if usb_net == USB_INTERNET else ""
+    return (
+        "[Unit]\n"
+        "Description=mx5-flex: network over USB for the Remote Editor, while Flex is not using the port\n"
+        # ordering only: nothing waits for this service, and it needs nothing that could hold it up
+        f"After=sys-kernel-config.mount {APP_UNIT}\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"{way_out}"
+        f"ExecStart={USB_NET_PATH} daemon\n"
+        f"ExecStopPost={USB_NET_PATH} stop\n"
+        "Restart=on-failure\n"
+        "RestartSec=30\n"
+        "Nice=19\n"
+        "TimeoutStopSec=10\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
 _SSH_UNITS = ("sshd.service", "sshd.socket", "ssh.service", "ssh.socket")
 
 
@@ -803,7 +821,7 @@ def hook_usb_port_script(official: bytes) -> bytes:
     return first + _USB_NET_HOOK + official[len(first):]
 
 
-def install_usb_net(img: str, report: dict):
+def install_usb_net(img: str, report: dict, usb_net: bool | str = True):
     meta = slim.capture_metadata(img)
     for p in (USB_NET_PATH, f"/etc/systemd/system/{USB_NET_SERVICE}", USB_NET_LINK):
         if p in meta:
@@ -816,20 +834,21 @@ def install_usb_net(img: str, report: dict):
                            mode=mode, uid=uid, gid=gid)
     script = open(os.path.join(ASSETS, USB_NET_ASSET), encoding="utf-8").read()
     hybrid._write_file(img, USB_NET_PATH, script, mode=0o100755)
-    hybrid._write_file(img, f"/etc/systemd/system/{USB_NET_SERVICE}", _USB_NET_SERVICE_BODY)
+    hybrid._write_file(img, f"/etc/systemd/system/{USB_NET_SERVICE}", _usb_net_service_body(usb_net))
     hybrid._mkdir_p(img, ipath.dirname(USB_NET_LINK))
     hybrid._symlink(img, USB_NET_LINK, f"../{USB_NET_SERVICE}")
     ssh = _ssh_enable_links(meta)
     if ssh:
         slim._run_debugfs_script(img, [f'rm "{p}"' for p in ssh])
-    report["usb_net"] = True
+    report["usb_net"] = usb_net
     report.setdefault("changes", []).append(
-        f"usb network: {USB_NET_SERVICE} ({USB_NET_URL}); hook line in {list(USB_PORT_SCRIPTS)}; "
+        f"usb network: {USB_NET_SERVICE} ({usb_net_tag(usb_net)}, {USB_NET_URL}); hook line in {list(USB_PORT_SCRIPTS)}; "
         f"SSH server no longer started ({ssh or 'was not enabled'})")
 
 
-def assert_usb_net(img: str):
-    """FAIL unless the USB network is complete: the script is the shipped one, the service is enabled
+def assert_usb_net(img: str, usb_net: bool | str = True):
+    """FAIL unless the USB network is complete: the script is the shipped one, the service is the one
+    for this firmware (with or without the way to the internet) and enabled
     and nothing depends on it, BOTH Flex scripts that take the port let us go first, and no SSH
     server is started."""
     meta = slim.capture_metadata(img)
@@ -841,7 +860,7 @@ def assert_usb_net(img: str):
         raise RuntimeError(f"usb network: {USB_NET_PATH} has owner/mode {meta[USB_NET_PATH]}.")
     if backup._dump_bytes(img, USB_NET_PATH) != open(os.path.join(ASSETS, USB_NET_ASSET), "rb").read():
         raise RuntimeError(f"usb network: {USB_NET_PATH} is not the shipped script.")
-    if backup._dump_bytes(img, unit) != _USB_NET_SERVICE_BODY.encode():
+    if backup._dump_bytes(img, unit) != _usb_net_service_body(usb_net).encode():
         raise RuntimeError(f"usb network: {unit} is not the shipped service.")
     for p in USB_PORT_SCRIPTS:
         body = backup._dump_bytes(img, p) if p in meta else b""
@@ -856,7 +875,7 @@ def assert_usb_net(img: str):
 
 def apply_stage1(img: str, data_mp: str, mode: str, flex_rootfs_sha: str,
                  report: dict | None = None, swap_logo: bool = False,
-                 logo_png: str | None = None, usb_net: bool = False) -> dict:
+                 logo_png: str | None = None, usb_net: bool | str = False) -> dict:
     """Apply the shared Stage 1 pieces (cap, guard, overlay freshener, build-id) + the mode image
     (diagnostic or live) to the slimmed+neutralised+isolated+feature-stripped base IN PLACE. The
     caller runs e2fsck afterwards and then the asserts. Returns the report.
@@ -864,7 +883,7 @@ def apply_stage1(img: str, data_mp: str, mode: str, flex_rootfs_sha: str,
     swap_logo: also replace the rootfs lock-screen logo with the bundled mx5-flex PNG and inject the
     release-notes notice (always True for an mx5-flex build as of v7.7; see item 19 note above).
     usb_net: also add the optional network over USB (live image only: the test image has its own
-    use for the USB port)."""
+    use for the USB port); USB_INTERNET instead of True adds the way to the internet to it."""
     if mode not in MODES:
         raise ValueError(f"unknown Stage 1 mode {mode!r} (expected one of {MODES})")
     if usb_net and mode != "live":
@@ -883,14 +902,14 @@ def apply_stage1(img: str, data_mp: str, mode: str, flex_rootfs_sha: str,
         swap_lockscreen_logo(img, report, logo_png)
         inject_release_notes_notice(img, report)
     if usb_net:
-        install_usb_net(img, report)
+        install_usb_net(img, report, usb_net)
     report["logo_swapped"] = bool(swap_logo)
     report["relnotes_notice"] = bool(swap_logo)
     return report
 
 
 def assert_stage1(img: str, mode: str, swap_logo: bool = False, logo_png: str | None = None,
-                  usb_net: bool = False):
+                  usb_net: bool | str = False):
     """Every Stage 1 gate for the given mode."""
     assert_usb_img_capped(img)
     assert_usb_guard(img)
@@ -899,7 +918,7 @@ def assert_stage1(img: str, mode: str, swap_logo: bool = False, logo_png: str | 
     assert_controller_flash_blocked(img)
     assert_stage1_scripts_stock(img, mode, usb_net)
     if usb_net:
-        assert_usb_net(img)
+        assert_usb_net(img, usb_net)
     if swap_logo:
         assert_logo_swapped(img, logo_png)
         assert_release_notes_notice(img)

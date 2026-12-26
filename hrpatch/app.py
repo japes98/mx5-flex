@@ -1049,8 +1049,14 @@ def _confirm_headrush_updater_ran(ui):
 
 USB_NET_NOTICE = (
     "With --usb-net: this firmware also makes a network over the USB cable, for the",
-    "Remote Editor. EXPERIMENTAL: it has not been tried on an MX5 yet. If anything is",
-    "wrong with it, install again without --usb-net. See docs/USB-NETWORK.md.",
+    "Remote Editor. EXPERIMENTAL: it has been tried on one MX5. If anything is wrong",
+    "with it, install again without --usb-net. See docs/USB-NETWORK.md.",
+)
+USB_INTERNET_NOTICE = (
+    "With --usb-internet: this firmware also makes a network over the USB cable, for the",
+    "Remote Editor, and reaches the internet through your computer if you share its",
+    "connection. EXPERIMENTAL: it has been tried on one MX5. If anything is wrong with",
+    "it, install again without it. See docs/USB-NETWORK.md.",
 )
 
 
@@ -1058,9 +1064,10 @@ def install(args):
     ui, logger = _start("install", args)
     try:
         _intro(ui, "Install Flex Prime on your HeadRush MX5", ui.t(INSTALL_INTRO, APP_INSTALL_INTRO))
-        usb_net = "--usb-net" in args
+        from . import stage1 as S1
+        usb_net = S1.USB_INTERNET if "--usb-internet" in args else "--usb-net" in args
         if usb_net:
-            for line in USB_NET_NOTICE:
+            for line in USB_INTERNET_NOTICE if usb_net == S1.USB_INTERNET else USB_NET_NOTICE:
                 ui.say("  " + line)
             ui.say("")
 
@@ -1087,7 +1094,7 @@ def install(args):
         build_dir = _build_dir(args)
         _check_free_space(ui, build_dir)
         live_img, ref_sha, exp_size = _build_or_reuse(ui, flex, mx5, build_dir, "live",
-                                                      **({"usb_net": True} if usb_net else {}))
+                                                      **({"usb_net": usb_net} if usb_net else {}))
 
         ui.say("")
         ui.say(ui.bold("4 of 4 - Install"))
@@ -1114,9 +1121,10 @@ def install(args):
         ui.say(ui.t("  To go back to the original firmware: ./mx5-flex restore",
                     "  To go back to the original firmware, choose Revert."))
         if usb_net:
-            from . import stage1 as S1
             ui.say(f"  Remote Editor over USB: {S1.USB_NET_URL} (first set up your computer, see")
             ui.say("  docs/USB-NETWORK.md).")
+        if usb_net == S1.USB_INTERNET:
+            ui.say("  Internet: share your computer's connection with the MX5, see the same page.")
         return 0
     except (AppAbort, KeyboardInterrupt):
         return _on_abort(ui, "install")
@@ -1282,13 +1290,14 @@ def usb_test(args):
 def _build_or_reuse(ui, flex, mx5, build_dir, mode, usb_net=False):
     """Build the live/diag image (or reuse a finished one proven by a valid receipt AND the
     current logo), run the full flash gate, and return (img, ref_sha, exp_size). With usb_net the
-    firmware also has the optional network over USB: its own file and its own receipt, so neither
-    firmware can ever be taken for the other."""
+    firmware also has the optional network over USB: each kind has its own file and its own receipt,
+    so no firmware can ever be taken for another."""
     from . import build as B, recon as R, receipt as RC, stage1 as S1
     # the same rules for both images; only the words differ for the test image
     built = "firmware" if mode == "live" else "test system"
-    variant = f"{mode}+usb-net" if usb_net else mode           # what a receipt or a pin vouches for
-    out_base = os.path.join(build_dir, f"{mode}{'-usb-net' if usb_net else ''}.img")
+    tag = S1.usb_net_tag(usb_net) if usb_net else ""
+    variant = f"{mode}+{tag}" if tag else mode                 # what a receipt or a pin vouches for
+    out_base = os.path.join(build_dir, f"{mode}{'-' + tag if tag else ''}.img")
     img = out_base + ".rootfs.img"
 
     # reuse?  only with a valid receipt (same installers + code, incl. the logo asset) AND

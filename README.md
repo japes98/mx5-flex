@@ -308,8 +308,9 @@ the individual steps. See [docs/](docs/) for the detail: `PORTABILITY.md`,
 
 **Experimental: the Remote Editor over USB.** `./mx5-flex install --usb-net` adds a network over the
 USB cable, so Flex's web editor can be opened without Wi-Fi. It works on the one MX5 it has been tried
-on, with Linux. See [docs/USB-NETWORK.md](docs/USB-NETWORK.md) for how to set up the computer and what
-has not been tried yet.
+on, with Linux. `--usb-internet` instead also lets the pedal reach the internet through the computer,
+for TONE3000 and HeadRush Cloud in the editor. See [docs/USB-NETWORK.md](docs/USB-NETWORK.md) for how to
+set up the computer and what has not been tried yet.
 
 ## See also
 
