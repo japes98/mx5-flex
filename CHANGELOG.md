@@ -3,6 +3,15 @@
 Unofficial. Tested on one HeadRush MX5. Nothing is flashed, pushed or published by
 the toolkit — you do those steps yourself.
 
+## Unreleased
+- **Optional, experimental: the Remote Editor over USB** (`./mx5-flex install --usb-net`,
+  [docs/USB-NETWORK.md](docs/USB-NETWORK.md)). Adds a service that makes a network over the USB cable
+  while Flex is not using the port for USB Audio or USB Transfer, and stops starting Flex's SSH server
+  in that firmware. Tried on one MX5 with Linux: the editor opens over the cable and shows the pedal's
+  rig. Saving from the editor, and the hand-over to USB Audio and USB Transfer, have not been tried on
+  a pedal yet. Off by default: without the option the firmware is the same as before (the known-good
+  pins are unchanged).
+
 ## v7.9 — fixes the hang on the MX5 logo, "Install Hardware Test", and no personal details in logs
 - **The az01b board overlay is now in the image.** The MX5 2.7 `/boot` has four files; the
   build copied three and left out `rk3288-az01b.dtbo`. The MX5 boot script applies that overlay

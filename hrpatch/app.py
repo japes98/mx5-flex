@@ -1047,10 +1047,22 @@ def _confirm_headrush_updater_ran(ui):
     return True
 
 
+USB_NET_NOTICE = (
+    "With --usb-net: this firmware also makes a network over the USB cable, for the",
+    "Remote Editor. EXPERIMENTAL: it has not been tried on an MX5 yet. If anything is",
+    "wrong with it, install again without --usb-net. See docs/USB-NETWORK.md.",
+)
+
+
 def install(args):
     ui, logger = _start("install", args)
     try:
         _intro(ui, "Install Flex Prime on your HeadRush MX5", ui.t(INSTALL_INTRO, APP_INSTALL_INTRO))
+        usb_net = "--usb-net" in args
+        if usb_net:
+            for line in USB_NET_NOTICE:
+                ui.say("  " + line)
+            ui.say("")
 
         if not _confirm_headrush_updater_ran(ui):
             return 1
@@ -1074,7 +1086,8 @@ def install(args):
         ui.say("  This takes a few minutes. You don't need to do anything.")
         build_dir = _build_dir(args)
         _check_free_space(ui, build_dir)
-        live_img, ref_sha, exp_size = _build_or_reuse(ui, flex, mx5, build_dir, "live")
+        live_img, ref_sha, exp_size = _build_or_reuse(ui, flex, mx5, build_dir, "live",
+                                                      **({"usb_net": True} if usb_net else {}))
 
         ui.say("")
         ui.say(ui.bold("4 of 4 - Install"))
@@ -1100,6 +1113,10 @@ def install(args):
                     " on the MX5-flex page on GitHub."))
         ui.say(ui.t("  To go back to the original firmware: ./mx5-flex restore",
                     "  To go back to the original firmware, choose Revert."))
+        if usb_net:
+            from . import stage1 as S1
+            ui.say(f"  Remote Editor over USB: {S1.USB_NET_URL} (first set up your computer, see")
+            ui.say("  docs/USB-NETWORK.md).")
         return 0
     except (AppAbort, KeyboardInterrupt):
         return _on_abort(ui, "install")
@@ -1262,13 +1279,16 @@ def usb_test(args):
 
 
 # --------------------------------------------------------------------------- build helpers
-def _build_or_reuse(ui, flex, mx5, build_dir, mode):
+def _build_or_reuse(ui, flex, mx5, build_dir, mode, usb_net=False):
     """Build the live/diag image (or reuse a finished one proven by a valid receipt AND the
-    current logo), run the full flash gate, and return (img, ref_sha, exp_size)."""
+    current logo), run the full flash gate, and return (img, ref_sha, exp_size). With usb_net the
+    firmware also has the optional network over USB: its own file and its own receipt, so neither
+    firmware can ever be taken for the other."""
     from . import build as B, recon as R, receipt as RC, stage1 as S1
     # the same rules for both images; only the words differ for the test image
     built = "firmware" if mode == "live" else "test system"
-    out_base = os.path.join(build_dir, f"{mode}.img")
+    variant = f"{mode}+usb-net" if usb_net else mode           # what a receipt or a pin vouches for
+    out_base = os.path.join(build_dir, f"{mode}{'-usb-net' if usb_net else ''}.img")
     img = out_base + ".rootfs.img"
 
     # reuse?  only with a valid receipt (same installers + code, incl. the logo asset) AND
@@ -1278,7 +1298,7 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
     reuse_ok = False
     if os.path.isfile(img):
         try:
-            ok, _why, _s, _z = RC.check_receipt(img, mode, flex, mx5)
+            ok, _why, _s, _z = RC.check_receipt(img, variant, flex, mx5)
             logo_ok = True
             try:
                 S1.assert_logo_swapped(img)
@@ -1288,7 +1308,7 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
         except Exception:
             reuse_ok = False  # fall through to a clean rebuild
     if reuse_ok:
-        when = _receipt_when(img, mode, flex, mx5)
+        when = _receipt_when(img, variant, flex, mx5)
         # ask OUTSIDE the try: AppAbort / KeyboardInterrupt here must propagate and leave the
         # existing image untouched.
         a = ui.ask_word(f"  A ready {FIRMWARE if mode == 'live' else built} from {when} is here. " +
@@ -1303,7 +1323,7 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
         # pinned description (hrpatch/knowngood.py). An exact match needs no build and no gate;
         # anything else is rebuilt and gated as usual. Stop here still means stop.
         from . import knowngood as KG
-        if mode in KG.KNOWN_GOOD:
+        if variant in KG.KNOWN_GOOD:
             # The hash is taken BEFORE the check and again after it: only if both are the same
             # is the file that was checked provably the file whose hash goes to the flash (which
             # compares the file with that hash once more right before it writes).
@@ -1336,14 +1356,14 @@ def _build_or_reuse(ui, flex, mx5, build_dir, mode):
     try:
         with Stage(ui, "Building"):
             B.build_one(flex, mx5, out_base, mode, swap_logo=True, make_update_img=False,
-                        cache_dir=cache, print_timings=False, work=work)
+                        cache_dir=cache, print_timings=False, work=work, usb_net=usb_net)
     finally:
         tmpdirs.remove_tree(work)                     # the unpacked updaters: GBs, and only an input
     _prune_cache(cache)
     # build_one wrote out_base + ".rootfs.img" (and a sidecar). Prove it, then receipt.
     with Stage(ui, f"Checking the {built} is correct"):
-        B.assert_stage1_matches_reference(img, flex, mx5, mode, swap_logo=True)
-        RC.save_receipt(img, mode, flex, mx5)
+        B.assert_stage1_matches_reference(img, flex, mx5, mode, swap_logo=True, usb_net=usb_net)
+        RC.save_receipt(img, variant, flex, mx5)
     return img, R.sha256_file(img), os.path.getsize(img)
 
 

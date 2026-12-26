@@ -258,7 +258,7 @@ def _build_base(flex_installer, mx5_installer, work, *, include_optional=False,
 
 # ------------------------------------------------------------------ per-mode finish
 def _finish_mode(base_img, out_img, ctx, mode, *, make_update_img=True, timer=None,
-                 swap_logo=False, logo_png=None):
+                 swap_logo=False, logo_png=None, usb_net=False):
     """Copy the base, apply the Stage 1 mode (diag/live), assert every gate, write the raw
     rootfs + a sidecar carrying the mode KIND, and (unless make_update_img is False) wrap an
     MX5 Update.img. Returns a report."""
@@ -269,19 +269,21 @@ def _finish_mode(base_img, out_img, ctx, mode, *, make_update_img=True, timer=No
     report = dict(ctx.get("neutral", {}))
     with timer.step(f"apply Stage 1 ({mode})"):
         _stage1.apply_stage1(mode_img, data_mp, mode, ctx["flex_sha"], report,
-                             swap_logo=swap_logo, logo_png=logo_png)
+                             swap_logo=swap_logo, logo_png=logo_png, usb_net=usb_net)
     with timer.step(f"e2fsck ({mode})"):
         rc = subprocess.run(["e2fsck", "-fy", mode_img], capture_output=True, text=True, env=hostos.c_env()).returncode
         if rc != 0:
             raise RuntimeError(f"e2fsck not clean after Stage 1 {mode} edits (rc={rc})")
     with timer.step(f"assert gates ({mode})"):
-        _stage1.assert_stage1(mode_img, mode, swap_logo=swap_logo, logo_png=logo_png)
+        _stage1.assert_stage1(mode_img, mode, swap_logo=swap_logo, logo_png=logo_png, usb_net=usb_net)
 
     raw = open(mode_img, "rb").read()
     rootfs_out = out_img + ".rootfs.img"
     shutil.copyfile(mode_img, rootfs_out)
-    recon.write_flash_sidecar(rootfs_out, kind=STAGE1_KIND[mode], flash_ready=False,
-                              extra={"logo_swapped": bool(swap_logo)} if swap_logo else None)
+    extra = {"logo_swapped": True} if swap_logo else {}
+    if usb_net:
+        extra["usb_net"] = True
+    recon.write_flash_sidecar(rootfs_out, kind=STAGE1_KIND[mode], flash_ready=False, extra=extra)
 
     update_img_mib = None
     if make_update_img:
@@ -364,12 +366,13 @@ def build_stage1(flex_installer, mx5_installer, out_diag, out_live, *, work=None
 @owned_work("hrstage1-")
 def build_one(flex_installer, mx5_installer, out_img, mode, *, work=None,
               include_optional=False, make_update_img=False, cache_dir=None, print_timings=False,
-              swap_logo=True, logo_png=None):
+              swap_logo=True, logo_png=None, usb_net=False):
     """Build ONE Stage 1 image (just the slim base + the given mode) and return its report.
     Same pipeline and gates as build_stage1, but only the one mode is finished — the usability
     front-end uses this to build ONLY the live image for a normal install, and the
     diagnostic image for the diagnose flow. swap_logo defaults True: the MX5-flex lock-screen
-    logo is always installed. Nothing is flashed."""
+    logo is always installed. usb_net adds the optional network over USB (live image only).
+    Nothing is flashed."""
     if mode not in _stage1.MODES:
         raise ValueError(f"unknown Stage 1 mode {mode!r}")
     if not mx5_installer:
@@ -379,7 +382,7 @@ def build_one(flex_installer, mx5_installer, out_img, mode, *, work=None,
                                 include_optional=include_optional, strip_features=True,
                                 cache_dir=cache_dir, timer=timer)
     rep = _finish_mode(base_img, out_img, ctx, mode, make_update_img=make_update_img,
-                       timer=timer, swap_logo=swap_logo, logo_png=logo_png)
+                       timer=timer, swap_logo=swap_logo, logo_png=logo_png, usb_net=usb_net)
     rep["base_from_cache"] = ctx.get("from_cache", False)
     rep["flex_sha"] = ctx["flex_sha"]
     return rep
@@ -416,7 +419,8 @@ def _say(progress, msg):
 
 @owned_work("hrs1gate-")
 def assert_stage1_matches_reference(candidate_rootfs_img, flex_installer, mx5_installer, mode,
-                                    work=None, progress=False, swap_logo=False, logo_png=None):
+                                    work=None, progress=False, swap_logo=False, logo_png=None,
+                                    usb_net=False):
     """THE STAGE 1 FLASH GATE (v7.0 review item 1). Prove `candidate_rootfs_img` is the official
     Flex rootfs plus ONLY the enumerated slim/neutralise/boot/isolation/feature/Stage-1 changes —
     by rebuilding a reference from the user's OWN official installers and comparing them
@@ -450,9 +454,9 @@ def assert_stage1_matches_reference(candidate_rootfs_img, flex_installer, mx5_in
     ref_rootfs = os.path.join(work, "ref-stage1.img")
     shutil.copyfile(base_img, ref_rootfs)
     _stage1.apply_stage1(ref_rootfs, ctx.get("data_mp", "/data"), mode, ctx["flex_sha"], {},
-                         swap_logo=swap_logo, logo_png=logo_png)
+                         swap_logo=swap_logo, logo_png=logo_png, usb_net=usb_net)
     subprocess.run(["e2fsck", "-fy", ref_rootfs], capture_output=True, text=True, env=hostos.c_env())
-    _stage1.assert_stage1(ref_rootfs, mode, swap_logo=swap_logo, logo_png=logo_png)
+    _stage1.assert_stage1(ref_rootfs, mode, swap_logo=swap_logo, logo_png=logo_png, usb_net=usb_net)
 
     # 2b. the candidate's ext4 FEATURE SET must itself match stock exactly (v7.1.2 review finding 2):
     #     _walk_ext4 compares file contents/metadata, NOT the superblock, so without this a candidate
